@@ -46,32 +46,51 @@ end
 
 function M.home(snapshot, goals, state)
     local en = state.lang == "en-US"
-    local shortages, total = {}, 0
+    local shortages, keyResources, total, met = {}, {}, 0, 0
     for item, target in pairs(goals) do
         local stock = snapshot.stock[item] or 0
-        if not snapshot.incomplete and stock < target then
-            shortages[#shortages + 1] = {
-                item = item, stock = stock, target = target,
-                review = snapshot.manualReview and snapshot.manualReview[item] == true or false,
-            }
+        local review = snapshot.manualReview and snapshot.manualReview[item] == true or false
+        local entry = { item = item, stock = stock, target = target, review = review }
+        keyResources[#keyResources + 1] = entry
+        if not snapshot.incomplete then
+            if stock >= target and not review then
+                met = met + 1
+            else
+                shortages[#shortages + 1] = entry
+            end
         end
         total = total + 1
     end
-    table.sort(shortages, function(a, b)
+    local function sortStock(a, b)
         if a.review ~= b.review then return a.review end
         local ratioA, ratioB = a.stock / a.target, b.stock / b.target
         return ratioA < ratioB or (ratioA == ratioB and a.item < b.item)
-    end)
+    end
+    table.sort(shortages, sortStock)
+    table.sort(keyResources, sortStock)
     local list = {}
-    for index = 1, math.min(4, #shortages) do
-        local entry = shortages[index]
+    local sourceList = #shortages > 0 and shortages or keyResources
+    for index = 1, math.min(8, #sourceList) do
+        local entry = sourceList[index]
         entry.label = state.itemLabel(entry.item)
         list[index] = entry
     end
+
+    -- Active / review production orders for left queue card on Overview
+    local prodData = M.production(snapshot, state.deliveries or {}, state.itemLabel, state.lang)
+    local queuePreview = {}
+    for i = 1, math.min(8, #(prodData.rows or {})) do
+        queuePreview[i] = prodData.rows[i]
+    end
+    local busyStations = 0
+    for _, st in ipairs(snapshot.stations or {}) do
+        if not st.idle then busyStations = busyStations + 1 end
+    end
+
     local reviewOrders, reviewSection = collectReviewOrders(snapshot, state.deliveries, state.itemLabel, en)
     local headline, detail
     if state.blocked then
-        headline = en and "Order needs your review" or "有待核验的订单"
+        headline = en and "Order needs your review" or "据点工业 · 待人工核验"
         if #reviewOrders > 0 then
             detail = reviewOrders[1]
             if #reviewOrders > 1 then
@@ -85,31 +104,31 @@ function M.home(snapshot, goals, state)
             end
         end
     elseif snapshot.incomplete then
-        headline = en and "Reading base inventory" or "正在读取据点库存"
+        headline = en and "Reading base inventory" or "据点工业 · 正在同步"
         detail = en and "Orders wait until the inventory scan completes." or "库存同步完成后才会自动下单。"
     elseif total == 0 then
-        headline = en and "Set your first stock target" or "先设一个库存目标"
-        detail = en and "Open Inventory to pick an item and set how many to keep." or "进入库存页选择物品并设定目标数量，再启动自动补货。"
+        headline = en and "Set your first stock target" or "据点工业 · 等待配置"
+        detail = en and "Click '+ Set target' to pick an item and set how many to keep." or "点下方「+ 设目标」或左侧「库存」设定常备数量。"
     elseif #shortages == 0 then
-        headline = state.automation and (en and "All stock targets met" or "库存目标都达成了")
-            or (en and "All targets met · Paused" or "目标已达标 · 当前暂停")
-        detail = en and "Nothing needs replenishing right now." or "当前库存充足，如需持续盯库可保持启动。"
+        headline = state.automation and (en and "Base Industry · Running" or "据点工业 · 运行中")
+            or (en and "Base Industry · Paused" or "据点工业 · 已暂停")
+        detail = en and "All stock targets are currently met." or "全部库存目标已达标，当前无需补货。"
     else
-        headline = state.automation and (en and "Restock is running" or "自动补货运行中")
-            or (en and "Restock is paused" or "自动补货已暂停")
-        detail = state.status
+        headline = state.automation and (en and "Base Industry · Running" or "据点工业 · 运行中")
+            or (en and "Base Industry · Paused" or "据点工业 · 已暂停")
+        detail = state.status or (en and "Automated production & resource dispatch" or "自动化生产与资源调度")
         if state.automation then
             local general = {
-                energy = en and "Restore power at the affected base" or "先恢复据点供电",
-                path = en and "Clear the path to the station" or "先清理设备周围的通道",
-                access = en and "Move to the target base to dispatch" or "进入对应据点后继续下单",
+                energy = en and "Base Industry · No power" or "据点工业 · 请先恢复供电",
+                path = en and "Base Industry · Path blocked" or "据点工业 · 设备路径受阻",
+                access = en and "Base Industry · Enter target base" or "据点工业 · 等待进入目标据点",
             }
             local issue = general[state.diagnostic and state.diagnostic.code]
             if issue then headline = issue end
         end
     end
     return {
-        heading = en and "Restock overview" or "补货总览",
+        heading = en and "Overview" or "工业总览",
         headline = headline,
         detail = detail,
         warning = state.blocked ~= nil,
@@ -122,10 +141,14 @@ function M.home(snapshot, goals, state)
         shortages = list,
         shortageCount = #shortages,
         targetCount = total,
+        metCount = met,
+        queuePreview = queuePreview,
+        queueCount = #(prodData.rows or {}),
+        busyStations = busyStations,
         unread = snapshot.incomplete,
         campCount = #snapshot.camps,
         chestCount = snapshot.chests,
-        stationCount = #snapshot.stations,
+        stationCount = #(snapshot.stations or {}),
         currentCamp = state.currentCamp and M.campLabel(snapshot, state.currentCamp),
     }
 end

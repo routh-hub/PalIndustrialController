@@ -1,9 +1,76 @@
 local M = {}
 
+local ueHelpersOk, UEHelpers = pcall(require, "UEHelpers")
+local scriptCache = {}
+local recipeCache = {}
+local playerCache = nil
+
 function M.valid(object)
     if not object then return false end
     local ok, valid = pcall(function() return object:IsValid() end)
     return ok and valid == true
+end
+
+function M.resetCaches()
+    scriptCache = {}
+    recipeCache = {}
+    playerCache = nil
+end
+
+local function findScript(path)
+    local cached = scriptCache[path]
+    if cached and M.valid(cached) then return cached end
+    local found = StaticFindObject(path)
+    if M.valid(found) then
+        scriptCache[path] = found
+    else
+        scriptCache[path] = nil
+    end
+    return found
+end
+
+local function fullNameOf(object)
+    if not object then return nil end
+    local ok, name = pcall(function() return object.GetFullName and object:GetFullName() end)
+    return ok and type(name) == "string" and name ~= "" and name or nil
+end
+
+function M.localPlayerController()
+    if ueHelpersOk and UEHelpers and UEHelpers.GetEngine then
+        local ok, pc = pcall(function()
+            local engine = UEHelpers.GetEngine()
+            if not M.valid(engine) then return nil end
+            local vp = engine.GameViewport
+            if not M.valid(vp) then return nil end
+            local gi = (M.valid(vp.World) and vp.World.OwningGameInstance) or vp.GameInstance
+            if not M.valid(gi) then return nil end
+            local locals = gi.LocalPlayers
+            if not locals or #locals < 1 then return nil end
+            local lp = locals[1]
+            if not M.valid(lp) then return nil end
+            return lp.PlayerController
+        end)
+        if ok and M.valid(pc) then
+            local pcPath = fullNameOf(pc)
+            if playerCache and pcPath and playerCache.pcPath == pcPath then
+                return pc
+            end
+            local okPal = pcall(function() return pc:GetPlayerUId() end)
+            if okPal then return pc end
+        end
+    end
+    if ueHelpersOk and UEHelpers and UEHelpers.GetPlayerController then
+        local ok, pc = pcall(UEHelpers.GetPlayerController)
+        if ok and M.valid(pc) then
+            local okPal = pcall(function() return pc:GetPlayerUId() end)
+            if okPal then return pc end
+        end
+    end
+    if FindFirstOf then
+        local pc = FindFirstOf("PalPlayerController")
+        if M.valid(pc) then return pc end
+    end
+    return nil
 end
 
 function M.guid(value)
@@ -19,22 +86,31 @@ function M.name(value)
 end
 
 function M.player()
-    local pc = FindFirstOf("PalPlayerController")
+    local pc = M.localPlayerController()
     if not M.valid(pc) or not pc:IsLocalController() then return nil, "请先进入本地世界" end
     local pawn = pc:K2_GetPawn()
     if not M.valid(pawn) then return nil, "正在加载角色" end
     if not pc:HasAuthority() then return nil, "请在单人或房主模式下使用" end
-    local utility = StaticFindObject("/Script/Pal.Default__PalUtility")
+    local utility = findScript("/Script/Pal.Default__PalUtility")
     local playerState = utility:GetLocalPlayerState(pc)
     if not M.valid(playerState) or not M.valid(playerState.GuildBelongTo) then return nil, "正在加载公会" end
     local guild = M.guid(playerState.GuildBelongTo:GetId())
     if not guild then return nil, "正在加载公会" end
-    local gameState = FindFirstOf("PalGameStateInGame")
-    if not M.valid(gameState) then return nil, "世界尚未就绪" end
-    local world = gameState:GetWorldSaveDirectoryName():ToString():upper()
-    if not world:match("^[%w_%-]+$") then return nil, "无法识别存档目录" end
-    local playerId = M.guid(pc:GetPlayerUId())
-    if not playerId then return nil, "玩家尚未就绪" end
+    local pcPath = fullNameOf(pc)
+    local world, playerId
+    if playerCache and pcPath and playerCache.pcPath == pcPath then
+        world, playerId = playerCache.world, playerCache.playerId
+    else
+        local gameState = FindFirstOf("PalGameStateInGame")
+        if not M.valid(gameState) then return nil, "世界尚未就绪" end
+        world = gameState:GetWorldSaveDirectoryName():ToString():upper()
+        if not world:match("^[%w_%-]+$") then return nil, "无法识别存档目录" end
+        playerId = M.guid(pc:GetPlayerUId())
+        if not playerId then return nil, "玩家尚未就绪" end
+        if pcPath then
+            playerCache = { pcPath = pcPath, world = world, playerId = playerId }
+        end
+    end
     local manager = utility:GetBaseCampManager(pc)
     local mapManager = utility:GetMapObjectManager(pc)
     if not M.valid(manager) or not M.valid(mapManager) then return nil, "据点正在加载" end
@@ -208,20 +284,26 @@ local function readStationRuntime(model, parent, station)
 end
 
 local function readStations(context, camps, snapshot)
-    local utility = StaticFindObject("/Script/Pal.Default__PalMasterDataTablesUtility")
+    local utility = findScript("/Script/Pal.Default__PalMasterDataTablesUtility")
     local access = utility:GetItemRecipeDataTableAccess(context.pc)
     if not M.valid(access) then error("配方表还未就绪") end
     local technology = context.playerState:GetTechnologyData()
     if not M.valid(technology) then error("科技列表还未就绪") end
-    local checkedRecipe = {}
     local craftable = {}
+    local missingRecipes = {}
     local function recipe(id)
-        if not id then return nil end
-        if not checkedRecipe[id] then
-            checkedRecipe[id] = true
-            snapshot.recipes[id] = unpackRecipe(access, id)
+        if not id or missingRecipes[id] then return nil end
+        local cached = recipeCache[id]
+        if cached == nil then
+            cached = unpackRecipe(access, id)
+            if not cached then
+                missingRecipes[id] = true
+                return nil
+            end
+            recipeCache[id] = cached
         end
-        return snapshot.recipes[id]
+        snapshot.recipes[id] = cached
+        return cached
     end
     for _, model in ipairs(FindAllOf("PalMapObjectConvertItemModel") or {}) do
         local camp, id, parent = registeredCamp(context, model, camps)
@@ -307,7 +389,7 @@ end
 function M.itemLabel(context, id)
     local ok, label = pcall(function()
         local output = {}
-        local utility = StaticFindObject("/Script/Pal.Default__PalUIUtility")
+        local utility = findScript("/Script/Pal.Default__PalUIUtility")
         utility:GetItemName(context.pc, FName(id), output)
         local value = output.outName or output.OutName
         if value then return value:ToString() end
@@ -317,7 +399,7 @@ end
 
 local function prepareOrder(context, station, recipe, batches)
     local factory = station.model
-    local convertClass = StaticFindObject("/Script/Pal.PalUIConvertItemModel")
+    local convertClass = findScript("/Script/Pal.PalUIConvertItemModel")
     local view = StaticConstructObject(convertClass, context.pc)
     if not M.valid(view) then return nil, "无法创建生产请求" end
     view:Initialize(factory)
@@ -378,11 +460,11 @@ function M.move(context, snapshot, request, beforeRequest)
     if not source or not destination or source.id == destination.id then return nil, "调拨路径不可用" end
     if context.currentCamp ~= destination.id then return nil, "等待进入调拨目标据点", "access" end
     local item = FName(request.item)
-    local utility = StaticFindObject("/Script/Pal.Default__PalUtility")
+    local utility = findScript("/Script/Pal.Default__PalUtility")
     local transmitter = utility:GetNetworkTransmitter(context.pc)
     local network = M.valid(transmitter) and transmitter:GetItem()
     if not M.valid(network) then return nil, "物品移动接口尚未就绪" end
-    local guidLibrary = StaticFindObject("/Script/Engine.Default__KismetGuidLibrary")
+    local guidLibrary = findScript("/Script/Engine.Default__KismetGuidLibrary")
     for _, from in ipairs(source.containers) do
         if from:GetItemStackCount64(item) > 0 then
             local slots = from.ItemSlotArray

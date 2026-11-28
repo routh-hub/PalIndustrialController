@@ -421,8 +421,11 @@ test("Read-only diagnostics identify evidence and avoid attributing queue waits 
     local result = advisor.describe({ code = "queue", message = "等待设备空闲", goal = product,
         camp = "b" }, {}, { campById = { b = { name = "测试据点" } }, at = 200 }, function(_, item) return item end)
     equal(result[1], "等待设备空闲")
-    assert(table.concat(result, "\n"):find("测试据点", 1, true))
-    assert(table.concat(result, "\n"):find("无法判断帕鲁是否缺员", 1, true))
+    local joined = table.concat(result, "\n")
+    assert(joined:find("测试据点", 1, true))
+    assert(joined:find("安全模式", 1, true))
+    assert(joined:find("内置帕鲁基线数据", 1, true))
+    assert(joined:find("无法判断帕鲁是否缺员", 1, true))
 end)
 
 test("P0 planner surfaces power outage, blocked path, and full destination chest cleanly", function()
@@ -469,102 +472,109 @@ test("P0 planner surfaces power outage, blocked path, and full destination chest
     equal(moveCalls, 0)
 end)
 
-test("P1 workforce adapter reads workers, disabled preferences, and Palbox strictly read-only", function()
+test("P1 workforce adapter safely degrades without traversing Pal containers or DataTable rows", function()
     local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
     local function valid() return true end
     local function asName(v) return { ToString = function() return v end } end
     local campGuid, ownerGuid = guid(10), guid(77)
     local campId = game.guid(campGuid)
-    local function mockPal(cid, suits, offSuits, san, sick, curSuit)
-        local param = {
+    local dangerousCalls = 0
+    local function trapSlot()
+        return {
             IsValid = valid,
-            SaveParameter = {
-                CharacterID = asName(cid),
-                CurrentWorkSuitability = curSuit or 0,
-                WorkSuitabilityOptionInfo = { OffWorkSuitabilityList = offSuits or {} },
-            },
-            GetLevel = function() return 30 end,
-            GetRank = function() return 2 end,
-            GetSanityValue = function() return san or 95 end,
-            GetFullStomachRate = function() return 0.8 end,
-            GetWorkerSick = function() return sick or 0 end,
-            IsSleeping = function() return false end,
-            IsNocturnal = function() return false end,
-            IsDead = function() return false end,
-            GetWorkSuitabilityRankWithCharacterRank = function(_, s) return suits[s] or 0 end,
-            GetPassiveSkillList = function() return { asName("CraftSpeed_up2") } end,
+            GetHandle = function()
+                dangerousCalls = dangerousCalls + 1
+                return {
+                    IsValid = valid,
+                    TryGetIndividualParameter = function()
+                        dangerousCalls = dangerousCalls + 1
+                        return nil
+                    end,
+                }
+            end,
         }
-        return { IsValid = valid, GetHandle = function()
-            return { IsValid = valid, TryGetIndividualParameter = function() return param end }
-        end }
     end
     local campModel = {
         IsValid = valid,
         WorkerDirector = {
             IsValid = valid,
-            CharacterContainer = { IsValid = valid, SlotArray = {
-                mockPal("VioletFairy", { [3] = 3, [5] = 3 }, { 5 }, 85, 0, 3),
-            } },
+            CharacterContainer = { IsValid = valid, SlotArray = { trapSlot(), trapSlot() } },
         },
     }
-    local palboxSlots = {}
-    for i = 1, 600 do
-        palboxSlots[i] = { IsValid = valid, GetHandle = function() return nil end }
-    end
-    palboxSlots[1] = mockPal("Anubis", { [5] = 4, [8] = 3, [12] = 2 }, {}, 100, 0, 0)
-    palboxSlots[600] = mockPal("CatMage", { [5] = 2, [10] = 2, [12] = 2 }, {}, 95, 0, 0)
     local palbox = {
         IsValid = valid,
         OwnerPlayerUId = ownerGuid,
-        PageNum = 32,
-        SlotNumInPage = 30,
-        TargetContainer = { IsValid = valid, SlotArray = palboxSlots },
+        TargetContainer = { IsValid = valid, SlotArray = { trapSlot() } },
     }
     local mockDb = {
         IsValid = valid,
-        GetLocalizedCharacterName = function(_, name, out) out.OutText = name end,
+        GetLocalizedCharacterName = function(_, name, out)
+            dangerousCalls = dangerousCalls + 1
+            out.OutText = name
+        end,
         MonsterParameterDataTable = {
             IsValid = valid,
-            ForEachRow = function(_, cb)
-                cb(asName("NPC_Merchant"), { IsUncapturable = true, WorkSuitability_Handcraft = 3, FoodAmount = 2 })
-                cb(asName("TestNewPal"), { IsUncapturable = false, WorkSuitability_EmitFlame = 3, FoodAmount = 5, Nocturnal = true })
+            ForEachRow = function()
+                dangerousCalls = dangerousCalls + 1
             end,
         },
     }
     FName = asName
-    FindAllOf = function(cls) return cls == "PalPlayerDataPalStorage" and { palbox } or {} end
+    FindAllOf = function(cls)
+        if cls == "PalPlayerDataPalStorage" then
+            dangerousCalls = dangerousCalls + 1
+            return { palbox }
+        end
+        return {}
+    end
     StaticFindObject = function()
-        return { IsValid = valid, GetDatabaseCharacterParameter = function() return mockDb end }
+        return {
+            IsValid = valid,
+            GetDatabaseCharacterParameter = function()
+                dangerousCalls = dangerousCalls + 1
+                return mockDb
+            end,
+        }
     end
     local ctx = {
         playerId = game.guid(ownerGuid),
         pawn = {
             IsValid = valid,
             GetCharacterParameterComponent = function()
+                dangerousCalls = dangerousCalls + 1
                 return { IsValid = valid, GetLevel = function() return 25 end }
             end,
         },
         playerState = { GuildBelongTo = { BaseCampIds = { campGuid } } },
-        baseManager = { TryGetModel = function(_, _, out) out.OutModel = campModel; return true end },
+        baseManager = {
+            TryGetModel = function(_, _, out)
+                dangerousCalls = dangerousCalls + 1
+                out.OutModel = campModel
+                return true
+            end,
+        },
     }
     local snap = { campById = { [campId] = { id = campId, name = "主基地" } } }
     local wf = workforce.scan(ctx, snap)
-    equal(wf.readable, true)
-    equal(wf.playerLevel, 25)
-    equal(wf.totalWorkers, 1)
-    equal(wf.camps[campId][1].disabled[5], true)
-    equal(#wf.palbox, 2)
-    equal(wf.palbox[1].characterId, "Anubis")
-    equal(wf.palbox[1].suitabilities[5], 4)
-    equal(wf.palbox[2].characterId, "CatMage")
+    equal(dangerousCalls, 0)
+    equal(wf.readable, false)
+    equal(wf.playerLevel, nil)
+    equal(wf.totalWorkers, 0)
+    equal(next(wf.camps), nil)
+    equal(#wf.palbox, 0)
+    equal(next(wf.ownedSpecies), nil)
     local byId = {}
     for _, sp in ipairs(wf.species) do byId[sp.id] = sp end
     equal(byId.Anubis_Alt, nil)
-    equal(byId.NPC_Merchant, nil)
-    assert(byId.LeafMonkey and byId.CatMage and byId.DarkScorpion and byId.HadesBird and byId.TestNewPal)
+    assert(byId.LeafMonkey and byId.CatMage and byId.DarkScorpion and byId.HadesBird)
     equal(byId.DarkScorpion.suits[8], 3)
     equal(byId.DarkScorpion.suits[5], nil)
     equal(byId.HadesBird.suits[12], 3)
+
+    local wfNil = workforce.scan(nil, nil)
+    equal(wfNil.readable, false)
+    equal(wfNil.totalWorkers, 0)
+    equal(dangerousCalls, 0)
 end)
 
 test("P1 advisor separates non-labor blockers, prioritizes owned Palbox, respects locks and strategies", function()
@@ -694,56 +704,230 @@ test("Stock history has a fixed bound and resets after gaps, changes and incompl
     equal(#samples, 1)
 end)
 
-test("P2 UMG panel enforces clipping, auto-wrap, real UButton hit targets, and non-overlapping layout across all 7 tabs", function()
+local function newPanelHarness(harnessOpts)
     local panel = require("industrial_panel")
-    local widgets, objs, nextId = {}, {}, 1
-    local inputModeLog = {}
-    local function makeObj(cls)
+    if panel.resetCaches then panel.resetCaches() end
+    local objs, nextId = {}, 1
+    local viewportWidgets = {}
+    local widgetSlots = {}
+    local rootWidget = nil
+    local log = {}
+    local counts = {
+        staticFind = 0,
+        staticConstruct = 0,
+        clearChildren = 0,
+        getAllWidgetsOfClass = 0,
+        slotAsCanvasSlot = 0,
+    }
+    local function resetCounts()
+        for k in pairs(counts) do counts[k] = 0 end
+    end
+    local function clearFocus()
+        for _, existing in pairs(objs) do existing._focused = false end
+    end
+    local function removeValue(list, target)
+        for i = #list, 1, -1 do
+            if list[i] == target then table.remove(list, i) end
+        end
+    end
+    local function makeObj(cls, fixedPath)
         local id = cls .. "_" .. nextId
         nextId = nextId + 1
+        local path = fixedPath or ("/Transient." .. id)
+        local setFocusableMember = function(self, f) self._focusable = f end
+        if harnessOpts and harnessOpts.stubSetIsFocusable and cls:find("UserWidget", 1, true) then
+            -- Simulates UE4SS missing-member userdata: truthy, non-function value
+            setFocusableMember = { IsValid = function() return false end }
+        end
         local o = {
-            _cls = cls, _full = cls .. " /Transient." .. id, Font = { Size = 14 },
+            _cls = cls, _full = cls .. " " .. path, _valid = true, Font = { Size = 14 },
             _hovered = false, _pressed = false, _focused = false, _text = "",
-            IsValid = function() return true end,
+            _children = {}, _slots = {},
+            IsValid = function(self) return self._valid end,
             GetFullName = function(self) return self._full end,
             SetVisibility = function(self, v) self._vis = v end,
-            SetBrushColor = function() end,
-            SetBackgroundColor = function() end,
+            SetBrushColor = function(self, c) self._brushColor = c end,
+            SetBackgroundColor = function(self, c) self._bgColor = c end,
             SetFont = function(self, f) self._fontSize = f.Size end,
-            SetColorAndOpacity = function() end,
+            SetColorAndOpacity = function(self, c) self._color = c end,
             SetText = function(self, t) self._text = type(t) == "table" and t.v or tostring(t) end,
             GetText = function(self) return { ToString = function() return self._text end } end,
             SetHintText = function(self, t) self._hint = type(t) == "table" and t.v or tostring(t) end,
-            SetIsReadOnly = function() end,
-            SetForegroundColor = function() end,
-            SetKeyboardFocus = function(self) self._focused = true end,
-            HasKeyboardFocus = function(self) return self._focused end,
-            IsHovered = function(self) return self._hovered end,
-            IsPressed = function(self) return self._pressed end,
+            SetIsReadOnly = function(self, ro) self._readOnly = ro end,
+            SetForegroundColor = function(self, c) self._fgColor = c end,
+            SetIsFocusable = setFocusableMember,
+            SetUserFocus = function(self) clearFocus(); self._focused = true end,
+            SetKeyboardFocus = function(self) clearFocus(); self._focused = true end,
+            HasKeyboardFocus = function(self) return self._focused == true end,
+            IsHovered = function(self) return self._hovered == true end,
+            IsPressed = function(self) return self._pressed == true end,
             SetClipping = function(self, c) self._clip = c end,
             SetAutoWrapText = function(self, w) self._wrap = w end,
             SetTextOverflowPolicy = function(self, p) self._overflow = p end,
-            RemoveFromParent = function() end,
-            AddToViewport = function() end,
-            ClearChildren = function() widgets = {} end,
-            AddChildToCanvas = function(_, child)
-                local slot = { _widget = child }
-                slot.SetAnchors = function() end
-                slot.SetPosition = function(s, p) s.x = p.X + 490; s.y = p.Y + 310 end
+            AddToViewport = function(self, z)
+                self._viewportZ = z
+                rootWidget = self
+                for _, existing in ipairs(viewportWidgets) do
+                    if existing == self then return end
+                end
+                viewportWidgets[#viewportWidgets + 1] = self
+            end,
+            RemoveFromParent = function(self)
+                removeValue(viewportWidgets, self)
+                if rootWidget == self then rootWidget = nil end
+                local parent = self._parentCanvas
+                if parent then
+                    removeValue(parent._children, self)
+                    for i = #parent._slots, 1, -1 do
+                        if parent._slots[i]._widget == self then table.remove(parent._slots, i) end
+                    end
+                    self._parentCanvas = nil
+                end
+            end,
+            ClearChildren = function(self)
+                counts.clearChildren = counts.clearChildren + 1
+                for _, child in ipairs(self._children) do child._parentCanvas = nil end
+                self._children = {}
+                self._slots = {}
+            end,
+            GetChildrenCount = function(self) return #self._children end,
+            GetChildAt = function(self, index) return self._children[index + 1] end,
+            AddChildToCanvas = function(self, child)
+                local slot = { _widget = child, _parent = self, x = 0, y = 0, w = 0, h = 0, z = 0 }
+                slot.SetAnchors = function(s, a) s.anchors = a end
+                slot.SetPosition = function(s, p) s.x = p.X + 860; s.y = p.Y + 470 end
                 slot.SetSize = function(s, sz) s.w = sz.X; s.h = sz.Y end
-                slot.SetZOrder = function() end
-                widgets[#widgets + 1] = slot
+                slot.SetZOrder = function(s, z) s.z = z end
+                widgetSlots[child] = slot
+                child._parentCanvas = self
+                self._children[#self._children + 1] = child
+                self._slots[#self._slots + 1] = slot
                 return slot
             end,
-            SetInputMode_UIOnlyEx = function(_, _, _, _, flush) inputModeLog[#inputModeLog + 1] = "UIOnly:" .. tostring(flush) end,
-            SetInputMode_GameOnly = function() inputModeLog[#inputModeLog + 1] = "GameOnly" end,
+            SlotAsCanvasSlot = function(_, widget)
+                counts.slotAsCanvasSlot = counts.slotAsCanvasSlot + 1
+                return widgetSlots[widget] or (widget and widget.Slot) or nil
+            end,
+            GetAllWidgetsOfClass = function(_, _, outTable)
+                counts.getAllWidgetsOfClass = counts.getAllWidgetsOfClass + 1
+                for _, w in ipairs(viewportWidgets) do
+                    if w._valid then outTable[#outTable + 1] = w end
+                end
+            end,
+            SetEnableCommonUIInput = function(_, _, _, enabled)
+                log[#log + 1] = "CommonUI:" .. tostring(enabled)
+            end,
+            SetInputMode_UIOnlyEx = function(_, _, focusWidget, _, flush)
+                log[#log + 1] = "UIOnly:" .. tostring(flush)
+                if focusWidget and focusWidget.SetKeyboardFocus then focusWidget:SetKeyboardFocus() end
+            end,
+            SetInputMode_GameOnly = function(_, _, flush)
+                log[#log + 1] = "GameOnly:" .. tostring(flush)
+            end,
+            SetInputMode_GameAndUIEx = function()
+                log[#log + 1] = "GameAndUI"
+            end,
+            SetFocusToGameViewport = function()
+                log[#log + 1] = "FocusViewport"
+                clearFocus()
+            end,
         }
-        objs["/Transient." .. id] = o
+        objs[path] = o
         return o
     end
+    local function makePawn(tag)
+        local path = "/Transient." .. tag
+        local p = {
+            _valid = true,
+            IsValid = function(self) return self._valid end,
+            GetFullName = function() return "PalPlayerCharacter " .. path end,
+            DisableInput = function() log[#log + 1] = tag .. "Disable" end,
+            EnableInput = function() log[#log + 1] = tag .. "Enable" end,
+            SetDisablePlayerInput = function(_, _, on) log[#log + 1] = tag .. "Flag:" .. tostring(on) end,
+        }
+        objs[path] = p
+        return p
+    end
+    local function makeHUD(overlayState)
+        return {
+            _valid = true,
+            _overlayActive = overlayState,
+            IsValid = function(self) return self._valid end,
+            IsAnyOverlayUIActive = function(self)
+                if type(self._overlayActive) == "function" then
+                    return self._overlayActive(self)
+                end
+                return self._overlayActive == true
+            end,
+        }
+    end
+    local function makePC(tag, initialPawn, showCursor, opts)
+        local path = "/Transient." .. tag
+        local p = {
+            _valid = true,
+            _pawn = initialPawn,
+            _defaultChar = opts and opts.defaultChar or nil,
+            MyHUD = opts and opts.hud or nil,
+            bShowMouseCursor = showCursor == true,
+            IsValid = function(self) return self._valid end,
+            GetFullName = function() return "PalPlayerController " .. path end,
+            K2_GetPawn = function(self) return self._pawn end,
+            GetDefaultPlayerCharacter = function(self) return self._defaultChar end,
+            GetHUD = function(self) return self.MyHUD end,
+            SetIgnoreMoveInput = function(_, on) log[#log + 1] = tag .. "IgnoreMove:" .. tostring(on) end,
+            SetIgnoreLookInput = function(_, on) log[#log + 1] = tag .. "IgnoreLook:" .. tostring(on) end,
+            ResetIgnoreMoveInput = function() log[#log + 1] = tag .. "ResetIgnoreMove" end,
+            ResetIgnoreLookInput = function() log[#log + 1] = tag .. "ResetIgnoreLook" end,
+            DisableInput = function() log[#log + 1] = tag .. "Disable" end,
+            EnableInput = function() log[#log + 1] = tag .. "Enable" end,
+            SetDisableInputFlag = function(_, _, on) log[#log + 1] = tag .. "DisableFlag:" .. tostring(on) end,
+        }
+        objs[path] = p
+        return p
+    end
+    local function rootSlots()
+        local canvas = rootWidget and rootWidget.WidgetTree and rootWidget.WidgetTree.RootWidget
+        return canvas and canvas._slots or {}
+    end
+    local function activeSlots()
+        local out = {}
+        for _, s in ipairs(rootSlots()) do
+            if s._widget and s._widget._vis ~= 1 then
+                out[#out + 1] = s
+            end
+        end
+        return out
+    end
     FText = function(v) return { v = tostring(v) } end
-    StaticFindObject = function(path) return objs[path] or makeObj(path) end
-    StaticConstructObject = function(cls) return makeObj(cls._cls or "Widget") end
+    FName = function(v) return { ToString = function() return tostring(v) end } end
+    StaticFindObject = function(path)
+        counts.staticFind = counts.staticFind + 1
+        if objs[path] ~= nil then return objs[path] end
+        if type(path) == "string" and path:sub(1, 8) == "/Script/" then return makeObj(path, path) end
+        return nil
+    end
+    StaticConstructObject = function(cls)
+        counts.staticConstruct = counts.staticConstruct + 1
+        return makeObj(cls._cls or "Widget")
+    end
+    return {
+        panel = panel,
+        root = function() return rootWidget end,
+        widgets = rootSlots,
+        activeWidgets = activeSlots,
+        counts = counts,
+        resetCounts = resetCounts,
+        log = log,
+        clearLog = function() for i = #log, 1, -1 do log[i] = nil end end,
+        makePawn = makePawn,
+        makeHUD = makeHUD,
+        makePC = makePC,
+    }
+end
+
+test("P2 UMG panel enforces clipping, explicit wrap, real UButton hit targets, and non-overlapping layout across all 7 tabs", function()
+    local h = newPanelHarness()
+    local panel = h.panel
 
     local snap = {
         at = 1000, chests = 4, stock = { [product] = 10 },
@@ -751,8 +935,9 @@ test("P2 UMG panel enforces clipping, auto-wrap, real UButton hit targets, and n
         campById = { abcdef1234567890abcdef1234567890 = { id = "abcdef1234567890abcdef1234567890", name = "据点甲" } },
         stations = { { id = "11111122222233333344444455555566", camp = "abcdef1234567890abcdef1234567890", queueItem = product, queueCount = 5, outputCount = 0 } },
     }
-    local pc = { IsValid = function() return true end, bShowMouseCursor = false }
-    local ctx = { pc = pc, currentCamp = "abcdef1234567890abcdef1234567890" }
+    local pawn = h.makePawn("TestPawn")
+    local pc = h.makePC("TestPC", pawn, false)
+    local ctx = { pc = pc, pawn = pawn, currentCamp = "abcdef1234567890abcdef1234567890" }
     local advDetails = advisor.describe(
         { code = "queue", message = "原版生产排队中", item = product, goal = product, camp = ctx.currentCamp, suitability = 5 },
         ctx, snap, function(_, id) return id end,
@@ -766,7 +951,7 @@ test("P2 UMG panel enforces clipping, auto-wrap, real UButton hit targets, and n
     settings.first, settings.last, settings.page, settings.pages = 1, #settings.rows, 1, 1
     local stockRow = { label = "产品", stock = 10, target = 50, queued = 5, buffered = 2, inTransit = "?" }
     local stockRows = {}
-    for i = 1, 6 do stockRows[i] = stockRow end
+    for i = 1, 16 do stockRows[i] = stockRow end
     local transfers = {
         { item = product, amount = 3, source = ctx.currentCamp, destination = ctx.currentCamp, at = 1000 },
     }
@@ -782,48 +967,67 @@ test("P2 UMG panel enforces clipping, auto-wrap, real UButton hit targets, and n
         inventory = { heading = "库存与目标", scope = "goals", query = "产品", rows = stockRows, selection = 2 },
         production = dashboard.production(snap, manualDeliveries, function(id) return id end, "zh-CN", { canAcknowledge = true }),
         logistics = dashboard.logistics(snap, nil, transfers, nil, function(id) return id end),
-        advisor = { heading = "帕鲁顾问", advisorEnabled = true, canLiveScan = true, strategyButton = "策略：综合收益", details = advDetails, liveNotice = "手动读取可能导致游戏退出。" },
+        advisor = { heading = "帕鲁顾问", advisorEnabled = true, strategyButton = "策略：综合收益", details = advDetails },
         history = dashboard.stockTrend(stockRow, history.metrics(obs, product), nil, "zh-CN"),
         settings = settings,
     }
     views.history.itemCount = 2
+    advDetails[#advDetails + 1] = "这是一条足够长的帕鲁顾问测试说明文本，用来验证在 UE5.1 环境下禁用自动换行后依然可以通过显式换行符正确折行显示而不会裁切丢失内容；在大屏 1720x940 布局下即使单行超过一百个中文字符也能稳定自动折行分页并保持卡片完整清晰不裁切。"
     for i = 1, 20 do advDetails[#advDetails + 1] = "Additional recommendation " .. tostring(i) end
     for _, tab in ipairs(dashboard.tabs) do
         panel.show(ctx, { tabs = dashboard.tabs, section = tab.id, automation = true, content = views[tab.id] })
         equal(pc.bShowMouseCursor, true)
-        local labels, wrappedCount, buttons, textBoxes = {}, 0, 0, 0
-        for _, s in ipairs(widgets) do
-            assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 980 and s.y + s.h <= 620, "out of bounds in " .. tab.id)
+        local labels, wrappedCount, multilineWrapped, buttons, textBoxes = {}, 0, 0, 0, 0
+        for _, s in ipairs(h.widgets()) do
             local w = s._widget
-            if w._cls:find("Button", 1, true) then
-                buttons = buttons + 1
-                equal(w._vis, 0)
-            elseif w._cls:find("EditableTextBox", 1, true) then
-                textBoxes = textBoxes + 1
-                equal(w._vis, 0)
-            elseif w._cls:find("TextBlock", 1, true) then
-                equal(w._clip, 1)
-                equal(w._vis, 3) -- HitTestInvisible so clicks reach underlying UButton
-                for _, other in ipairs(labels) do
-                    local overlapX = s.x < other.x + other.w and other.x < s.x + s.w
-                    local overlapY = s.y < other.y + other.h and other.y < s.y + s.h
-                    assert(not (overlapX and overlapY), tab.id .. ": overlapping labels " .. w._text .. " / " .. other._widget._text)
+            if w._vis ~= 1 then -- inspect active visible widgets only (skip collapsed pool slots)
+                assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940, "out of bounds in " .. tab.id)
+                if w._cls:find("Button", 1, true) then
+                    buttons = buttons + 1
+                    equal(w._vis, 0)
+                elseif w._cls:find("EditableTextBox", 1, true) then
+                    textBoxes = textBoxes + 1
+                    equal(w._vis, 0)
+                elseif w._cls:find("TextBlock", 1, true) then
+                    equal(w._clip, 1)
+                    equal(w._vis, 3) -- HitTestInvisible so clicks reach underlying UButton
+                    equal(w._wrap, false) -- UE5.1 AutoWrapText stays false
+                    equal(w.WrapTextAt, 0) -- Keep WrapTextAt=0 across pool reuse; explicit \n drives wrapping
+                    for _, other in ipairs(labels) do
+                        local overlapX = s.x < other.x + other.w and other.x < s.x + s.w
+                        local overlapY = s.y < other.y + other.h and other.y < s.y + s.h
+                        assert(not (overlapX and overlapY), tab.id .. ": overlapping labels " .. w._text .. " / " .. other._widget._text)
+                    end
+                    labels[#labels + 1] = s
+                    if w._overflow == 0 then
+                        wrappedCount = wrappedCount + 1
+                        if w._text:find("\n", 1, true) then multilineWrapped = multilineWrapped + 1 end
+                    end
                 end
-                labels[#labels + 1] = s
-                if w._wrap then wrappedCount = wrappedCount + 1 end
             end
         end
         assert(buttons >= 8, tab.id .. ": expected real clickable UButtons (7 nav + close + page controls)")
-        if tab.id == "inventory" then assert(textBoxes == 2, "inventory must expose inline search + target EditableTextBoxes") end
-        if tab.id == "advisor" then assert(wrappedCount >= 2) end
+        if tab.id == "inventory" then
+            equal(textBoxes, 2)
+        else
+            equal(textBoxes, 0)
+        end
+        if tab.id == "advisor" then
+            assert(wrappedCount >= 2, "advisor must render wrapped Clip labels with WrapTextAt == 0")
+            assert(multilineWrapped >= 1, "advisor must wrap long lines with explicit newline breaks")
+        end
     end
     views.advisor.page = 100
     local lastPage = panel.show(ctx, { tabs = dashboard.tabs, section = "advisor", content = views.advisor })
     assert(lastPage > 1 and lastPage < 100)
+    equal(h.counts.clearChildren, 0)
     panel.close(ctx)
     equal(pc.bShowMouseCursor, false)
-    equal(inputModeLog[1], "UIOnly:true")
-    equal(inputModeLog[#inputModeLog], "GameOnly")
+    local joined = table.concat(h.log, ",")
+    assert(joined:find("TestPCDisable", 1, true) and joined:find("TestPawnDisable", 1, true) and joined:find("UIOnly:true", 1, true))
+    assert(joined:find("CommonUI:false", 1, true) and joined:find("TestPCDisableFlag:true", 1, true))
+    assert(joined:find("TestPCEnable", 1, true) and joined:find("TestPawnEnable", 1, true) and joined:find("GameOnly:true", 1, true) and joined:find("FocusViewport", 1, true))
+    assert(joined:find("CommonUI:true", 1, true) and joined:find("TestPCDisableFlag:false", 1, true))
 end)
 
 test("P0 config persistence, hysteresis, camp roles, disabled stations, and inventory summary", function()
@@ -1009,6 +1213,943 @@ test("P3 simulator, global planner, adaptive feedback, blueprints, and extension
     local pub = extApi.installGlobal()
     equal(pub.version, "1.0.0")
     equal(_G.PalIndustrialControllerAPI.getStatus().version, "0.4.0-rc.1")
+end)
+
+test("Panel releaseInput and suppressGameplay recover across nil game.player(), invalid PC, and pawn switches", function()
+    local h = newPanelHarness()
+    local panel = h.panel
+    local prevFindFirstOf = FindFirstOf
+
+    -- 1. Pawn switch while panel is open must unlock BOTH old and new pawns
+    local pawn1 = h.makePawn("Pawn1")
+    local pawn2 = h.makePawn("Pawn2")
+    local pc1 = h.makePC("PC1", pawn1, false)
+    panel.show({ pc = pc1, pawn = pawn1 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    pc1._pawn = pawn2
+    h.clearLog()
+    panel.close({ pc = pc1, pawn = pawn2 })
+    local joined = table.concat(h.log, ",")
+    assert(joined:find("PC1Enable", 1, true) and joined:find("PC1IgnoreMove:false", 1, true) and joined:find("PC1IgnoreLook:false", 1, true))
+    assert(joined:find("Pawn1Enable", 1, true) and joined:find("Pawn1Flag:false", 1, true), "old pawn must be unlocked on close")
+    assert(joined:find("Pawn2Enable", 1, true) and joined:find("Pawn2Flag:false", 1, true), "new pawn must be unlocked on close")
+
+    -- 2. game.player() returning nil while cached PC/Pawn are still valid must still recover input
+    pc1._pawn = pawn1
+    panel.show({ pc = pc1, pawn = pawn1 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    FindFirstOf = function() return nil end
+    h.clearLog()
+    panel.close(nil)
+    joined = table.concat(h.log, ",")
+    assert(joined:find("PC1Enable", 1, true) and joined:find("Pawn1Enable", 1, true) and joined:find("Pawn1Flag:false", 1, true))
+    equal(pc1.bShowMouseCursor, false)
+
+    -- 3. game.player() returning nil AND old PC/Pawn invalidated (map unload) must reset gameplaySuppressed
+    panel.show({ pc = pc1, pawn = pawn1 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    pc1._valid = false
+    pawn1._valid = false
+    FindFirstOf = function() return nil end
+    h.clearLog()
+    panel.close(nil)
+
+    local pawn3 = h.makePawn("Pawn3")
+    local pc3 = h.makePC("PC3", pawn3, false)
+    h.clearLog()
+    panel.show({ pc = pc3, pawn = pawn3 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    joined = table.concat(h.log, ",")
+    assert(joined:find("PC3Disable", 1, true) and joined:find("Pawn3Disable", 1, true),
+        "gameplaySuppressed must reset after nil/invalid close so subsequent open suppresses normally")
+    panel.close({ pc = pc3, pawn = pawn3 })
+
+    -- Close on a replacement controller must balance only the original controller's hold.
+    panel.show({ pc = pc3, pawn = pawn3 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    local pc4 = h.makePC("PC4", pawn3, false)
+    h.clearLog()
+    panel.close({ pc = pc4, pawn = pawn3 })
+    joined = table.concat(h.log, ",")
+    assert(joined:find("PC3IgnoreMove:false", 1, true) and joined:find("PC3IgnoreLook:false", 1, true))
+    assert(joined:find("PC3DisableFlag:false", 1, true) and joined:find("PC3Enable", 1, true))
+    assert(not joined:find("PC4Ignore", 1, true))
+    FindFirstOf = prevFindFirstOf
+end)
+
+test("Panel preserves cursor and skips GameOnly when oldCursor was true", function()
+    local h = newPanelHarness()
+    local panel = h.panel
+    local pawn = h.makePawn("CursorPawn")
+    local pc = h.makePC("CursorPC", pawn, true)
+    panel.show({ pc = pc, pawn = pawn }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    equal(pc.bShowMouseCursor, true)
+    h.clearLog()
+    panel.close({ pc = pc, pawn = pawn })
+    equal(pc.bShowMouseCursor, true)
+    local joined = table.concat(h.log, ",")
+    assert(not joined:find("GameOnly", 1, true), "must not force GameOnly when oldCursor was already true")
+    assert(joined:find("GameAndUI", 1, true))
+    assert(joined:find("CursorPCEnable", 1, true) and joined:find("CursorPawnEnable", 1, true))
+end)
+
+test("Panel IME anti-penetration requires pressed button while text focused, honors searchDraft, and supports clearTextFocus", function()
+    local h = newPanelHarness()
+    local panel = h.panel
+    local pawn = h.makePawn("ImePawn")
+    local pc = h.makePC("ImePC", pawn, false)
+    local ctx = { pc = pc, pawn = pawn }
+    local stockRow = { label = "铁矿石", stock = 10, target = 50, queued = 0, buffered = 0, inTransit = 0 }
+    panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "inventory",
+        content = { heading = "库存与目标", scope = "goals", query = "old", searchDraft = "铁矿", rows = { stockRow }, selection = 1 },
+    })
+
+    local searchBox, someButton
+    for _, slot in ipairs(h.activeWidgets()) do
+        local w = slot._widget
+        if not searchBox and w._cls:find("EditableTextBox", 1, true) then
+            searchBox = w
+        elseif not someButton and w._cls:find("Button", 1, true) then
+            someButton = w
+        end
+    end
+    assert(searchBox and someButton)
+    equal(searchBox._text, "铁矿")
+
+    -- Empty string searchDraft must take precedence over non-empty committed query
+    panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "inventory",
+        content = { heading = "库存与目标", scope = "goals", query = "old", searchDraft = "", rows = { stockRow }, selection = 1 },
+    })
+    searchBox, someButton = nil, nil
+    for _, slot in ipairs(h.activeWidgets()) do
+        local w = slot._widget
+        if not searchBox and w._cls:find("EditableTextBox", 1, true) then
+            searchBox = w
+        elseif not someButton and w._cls:find("Button", 1, true) then
+            someButton = w
+        end
+    end
+    equal(searchBox._text, "")
+
+    -- Focus search box: hover-only button beneath floating IME candidate window must NOT trigger hitTest
+    assert(panel.focusSearch(ctx))
+    equal(panel.isTextFocused(), true)
+    equal(panel.focusedInput(), "search")
+    someButton._hovered = true
+    someButton._pressed = false
+    equal(panel.hitTest(), nil)
+
+    -- Real button press while text focused MUST register
+    someButton._pressed = true
+    assert(panel.hitTest() ~= nil)
+
+    -- clearTextFocus blurs the search box cleanly; hover-only hitTest works again afterward
+    assert(panel.clearTextFocus(ctx))
+    equal(panel.isTextFocused(), false)
+    someButton._pressed = false
+    assert(panel.hitTest() ~= nil)
+
+    panel.close(ctx)
+end)
+
+test("Panel advisor tolerates invalid UTF-8 bytes and clamps pages across advisor, production, and logistics", function()
+    local h = newPanelHarness()
+    local panel = h.panel
+    local pawn = h.makePawn("UtfPawn")
+    local pc = h.makePC("UtfPC", pawn, false)
+    local ctx = { pc = pc, pawn = pawn }
+
+    local badDetails = {
+        "正常中文建议说明",
+        "非法字节\255\254\128截断\228\184测试",
+        string.char(0xC0, 0xAF, 0xFE, 0xFF) .. " invalid utf8 sequence",
+    }
+    local ok, advPage = pcall(panel.show, ctx, {
+        tabs = dashboard.tabs,
+        section = "advisor",
+        content = { heading = "帕鲁顾问", advisorEnabled = true, details = badDetails, page = 99 },
+    })
+    equal(ok, true)
+    equal(advPage, 1)
+
+    -- Structured 3-zone First-Principles Advisor dashboard renders cleanly inside 1720x940 with zero overlap
+    local vm = advisor.viewModel(
+        { code = "covered", message = "库存已达目标" },
+        ctx,
+        { at = 1000, camps = { { id = "c1", name = "主基地" } }, campById = { c1 = { id = "c1", name = "主基地" } }, stations = { { id = "s1", camp = "c1", idle = true, workSuitability = 5 } }, chests = 4 },
+        function(_, id) return id end,
+        require("industrial_workforce").scan(ctx, {}),
+        { strategy = "balanced", advanced = true }
+    )
+    assert(vm and vm.headline and #vm.suitGroups == 4 and #vm.passiveBuilds == 3 and #vm.actionSteps == 3)
+    local vmPage = panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "advisor",
+        content = { heading = "帕鲁顾问", advisorEnabled = true, structured = vm, details = badDetails, page = 1 },
+    })
+    equal(vmPage, 1)
+    local vmLabels = {}
+    for _, s in ipairs(h.widgets()) do
+        local w = s._widget
+        if w._vis ~= 1 then
+            assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940, "structured advisor out of bounds")
+            if w._cls:find("TextBlock", 1, true) then
+                for _, other in ipairs(vmLabels) do
+                    local ox = s.x < other.x + other.w and other.x < s.x + s.w
+                    local oy = s.y < other.y + other.h and other.y < s.y + s.h
+                    assert(not (ox and oy), "structured advisor overlapping labels: " .. w._text .. " / " .. other._widget._text)
+                end
+                vmLabels[#vmLabels + 1] = s
+            end
+        end
+    end
+    assert(#vmLabels >= 25, "structured advisor must render rich multi-zone cards on one page")
+
+    local rows = {}
+    for i = 1, 12 do
+        rows[i] = { cells = { "物品" .. i, "据点A", "据点B", tostring(i), "0", "进行中" }, warning = false }
+    end
+    local prodPage = panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "production",
+        content = { heading = "生产队列", rows = rows, page = 99, pages = 2, first = 11, last = 12 },
+    })
+    equal(prodPage, 2)
+
+    local logPage = panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "logistics",
+        content = { heading = "跨据点调拨", rows = rows, page = 99, pages = 2, first = 11, last = 12 },
+    })
+    equal(logPage, 2)
+
+    panel.close(ctx)
+end)
+
+test("Panel reuses pooled widgets with zero ClearChildren/rebuild/StaticFindObject in steady state and protects IME text", function()
+    local h = newPanelHarness()
+    local panel = h.panel
+    local pawn = h.makePawn("PoolPawn")
+    local pc = h.makePC("PoolPC", pawn, false)
+    local ctx = { pc = pc, pawn = pawn, currentCamp = "abcdef1234567890abcdef1234567890" }
+
+    local snap = {
+        at = 1000, chests = 2, stock = { [product] = 10 },
+        camps = { { id = ctx.currentCamp, name = "主基地", chestCount = 2, stationCount = 1 } },
+        campById = { [ctx.currentCamp] = { id = ctx.currentCamp, name = "主基地" } },
+        stations = { { id = "11111122222233333344444455555566", camp = ctx.currentCamp, queueItem = product, queueCount = 5, outputCount = 0 } },
+    }
+    local row1 = { label = "铁矿石", stock = 10, target = 50, queued = 3, buffered = 1, inTransit = 0 }
+    local row2 = { label = "金属铸块", stock = 20, target = 40, queued = 2, buffered = 1, inTransit = 0 }
+    local invContent = {
+        heading = "库存与目标", scope = "goals", query = "铁",
+        searchDraft = "铁", rows = { row1, row2 }, selection = 1,
+    }
+    local cfg = require("industrial_config").defaults()
+    local settings = dashboard.settings(cfg, 1, {}, nil)
+    settings.first, settings.last, settings.page, settings.pages = 1, #settings.rows, 1, 1
+    local obs = {}
+    for i = 1, 3 do history.record(obs, { at = 100 + i * 10, stock = { [product] = i * 5 }, storage = { s1 = true } }, { [product] = 50 }) end
+    local views = {
+        overview = dashboard.home(snap, { [product] = 50 }, { currentCamp = ctx.currentCamp, itemLabel = function(id) return id end }),
+        inventory = invContent,
+        production = dashboard.production(snap, {}, function(id) return id end),
+        logistics = dashboard.logistics(snap, nil, {}, nil, function(id) return id end),
+        advisor = { heading = "帕鲁顾问", advisorEnabled = true, strategyButton = "策略：综合收益", details = { "建议一", "建议二" } },
+        history = dashboard.stockTrend(row1, history.metrics(obs, product), nil, "zh-CN"),
+        settings = settings,
+    }
+
+    -- Pass 1: warm up widget pools across all 7 tabs
+    for _, tab in ipairs(dashboard.tabs) do
+        panel.show(ctx, { tabs = dashboard.tabs, section = tab.id, automation = false, content = views[tab.id] })
+    end
+    equal(h.counts.clearChildren, 0)
+    assert(h.counts.staticConstruct > 0, "pass 1 should construct initial pooled widgets")
+
+    -- Pass 2: switching across all 7 tabs again must cause ZERO ClearChildren, ZERO rebuilds, ZERO StaticFindObject
+    h.resetCounts()
+    for _, tab in ipairs(dashboard.tabs) do
+        panel.show(ctx, { tabs = dashboard.tabs, section = tab.id, automation = false, content = views[tab.id] })
+    end
+    equal(h.counts.clearChildren, 0)
+    equal(h.counts.staticConstruct, 0)
+    equal(h.counts.staticFind, 0)
+
+    -- Inspect persistent searchBox & targetBox UObject identity across inventory clicks and tab switches
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    local function findActiveTextBoxes()
+        local boxes = {}
+        for _, slot in ipairs(h.activeWidgets()) do
+            if slot._widget._cls:find("EditableTextBox", 1, true) then
+                boxes[#boxes + 1] = slot._widget
+            end
+        end
+        return boxes
+    end
+    local boxes1 = findActiveTextBoxes()
+    equal(#boxes1, 2)
+    local initialSearchBox, initialTargetBox = boxes1[1], boxes1[2]
+
+    -- Simulate selectRow & stepTarget redraws in steady state
+    h.resetCounts()
+    invContent.selection = 2
+    invContent.forceTargetText = true
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    row2.target = 50
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    equal(h.counts.clearChildren, 0)
+    equal(h.counts.staticConstruct, 0)
+    equal(h.counts.staticFind, 0)
+    local boxes2 = findActiveTextBoxes()
+    equal(#boxes2, 2)
+    equal(boxes2[1], initialSearchBox)
+    equal(boxes2[2], initialTargetBox)
+    equal(initialTargetBox._text, "50")
+
+    -- Steady-state hitTest(ctx) must perform ZERO StaticFindObject calls
+    local clickableButton
+    for _, slot in ipairs(h.activeWidgets()) do
+        if slot._widget._cls:find("Button", 1, true) then
+            clickableButton = slot._widget
+            break
+        end
+    end
+    assert(clickableButton)
+    clickableButton._pressed = true
+    h.resetCounts()
+    local hit = panel.hitTest(ctx)
+    assert(hit ~= nil)
+    equal(h.counts.staticFind, 0)
+    clickableButton._pressed = false
+
+    -- IME focus protection: focused searchBox keeps live text unless forceSearchText == true
+    assert(panel.focusSearch(ctx))
+    initialSearchBox._text = "正在输入铁矿"
+    invContent.query = "old"
+    invContent.searchDraft = "old"
+    invContent.forceSearchText = false
+    invContent.forceTargetText = false
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    equal(initialSearchBox._text, "正在输入铁矿")
+    equal(panel.focusedInput(ctx), "search")
+
+    -- Explicit forceSearchText == true overwrites focused searchBox (e.g. Clear button)
+    invContent.query = ""
+    invContent.searchDraft = nil
+    invContent.forceSearchText = true
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    equal(initialSearchBox._text, "")
+
+    -- IME focus protection on targetBox as well
+    assert(panel.focusTarget(ctx))
+    initialTargetBox._text = "128"
+    invContent.forceSearchText = false
+    invContent.forceTargetText = false
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    equal(initialTargetBox._text, "128")
+    invContent.forceTargetText = true
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    equal(initialTargetBox._text, "50")
+
+    -- Tab round-trip (inventory -> overview -> inventory) preserves persistent text box UObject identity
+    h.resetCounts()
+    panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = views.overview })
+    equal(#findActiveTextBoxes(), 0)
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    equal(h.counts.clearChildren, 0)
+    equal(h.counts.staticConstruct, 0)
+    equal(h.counts.staticFind, 0)
+    local boxes3 = findActiveTextBoxes()
+    equal(boxes3[1], initialSearchBox)
+    equal(boxes3[2], initialTargetBox)
+
+    -- P1-4: SlotAsCanvasSlot fallback works cleanly when widget.Slot is nil, invalid UE4SS stub, or missing SetPosition
+    h.resetCounts()
+    initialSearchBox.Slot = nil
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    assert(h.counts.slotAsCanvasSlot >= 1, "expected SlotAsCanvasSlot fallback when widget.Slot is nil")
+
+    h.resetCounts()
+    initialSearchBox.Slot = { IsValid = function() return false end }
+    initialTargetBox.Slot = {}
+    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    assert(h.counts.slotAsCanvasSlot >= 2, "expected validSlot to reject invalid/missing-SetPosition slots and fall through to SlotAsCanvasSlot")
+
+    panel.close(ctx)
+end)
+
+test("Panel suppresses CommonUI and mounted default character, and uses live MyHUD:IsAnyOverlayUIActive anti-lock on close", function()
+    local h = newPanelHarness()
+    local panel = h.panel
+    local mountPawn = h.makePawn("MountPawn")
+    local defaultChar = h.makePawn("DefaultChar")
+    local overlayOpen = false
+    local hudQueries = 0
+    local hud = h.makeHUD(function()
+        hudQueries = hudQueries + 1
+        equal(panel.isOpen(), false) -- rootPath must already be cleared so overlay hooks cannot self-pollute
+        return overlayOpen
+    end)
+    -- Stale oldCursor == true when opening, while live MyHUD:IsAnyOverlayUIActive() reports false
+    local pc = h.makePC("MountPC", mountPawn, true, { defaultChar = defaultChar, hud = hud })
+    local ctx = { pc = pc, pawn = mountPawn }
+
+    panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = {} })
+    local openLog = table.concat(h.log, ",")
+    assert(openLog:find("CommonUI:false", 1, true), "open must suppress CommonUI input")
+    assert(openLog:find("MountPCDisableFlag:true", 1, true), "open must set PC disable input flag")
+    assert(openLog:find("MountPawnDisable", 1, true) and openLog:find("MountPawnFlag:true", 1, true), "open must lock mounted pawn")
+    assert(openLog:find("DefaultCharDisable", 1, true) and openLog:find("DefaultCharFlag:true", 1, true), "open must lock default player character")
+
+    -- Case 1: Close when oldCursor was stale true BUT live MyHUD:IsAnyOverlayUIActive() returns false
+    overlayOpen = false
+    h.clearLog()
+    panel.close(ctx)
+    assert(hudQueries >= 1, "close must query live MyHUD:IsAnyOverlayUIActive()")
+    equal(pc.bShowMouseCursor, false)
+    local closeGameLog = table.concat(h.log, ",")
+    assert(closeGameLog:find("GameOnly:true", 1, true), "close must call SetInputMode_GameOnly(pc, true)")
+    assert(not closeGameLog:find("GameAndUI", 1, true), "close must not stay in GameAndUI when live overlay is false")
+    assert(closeGameLog:find("FocusViewport", 1, true), "close must restore focus to game viewport")
+    assert(closeGameLog:find("MountPCIgnoreMove:false", 1, true) and closeGameLog:find("MountPCIgnoreLook:false", 1, true))
+    assert(not closeGameLog:find("MountPCResetIgnore", 1, true), "close must preserve other input holds")
+    assert(closeGameLog:find("CommonUI:true", 1, true) and closeGameLog:find("MountPCDisableFlag:false", 1, true))
+    assert(closeGameLog:find("MountPCEnable", 1, true))
+    assert(closeGameLog:find("MountPawnEnable", 1, true) and closeGameLog:find("MountPawnFlag:false", 1, true))
+    assert(closeGameLog:find("DefaultCharEnable", 1, true) and closeGameLog:find("DefaultCharFlag:false", 1, true))
+
+    -- Case 2: Close when live MyHUD:IsAnyOverlayUIActive() returns true (vanilla inventory open)
+    panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = {} })
+    overlayOpen = true
+    h.clearLog()
+    panel.close(ctx)
+    equal(pc.bShowMouseCursor, true)
+    local closeUiLog = table.concat(h.log, ",")
+    assert(closeUiLog:find("GameAndUI", 1, true), "close with active vanilla overlay must keep GameAndUI")
+    assert(not closeUiLog:find("GameOnly", 1, true), "close with active vanilla overlay must not force GameOnly")
+    assert(closeUiLog:find("CommonUI:true", 1, true) and closeUiLog:find("MountPCDisableFlag:false", 1, true))
+    assert(closeUiLog:find("MountPCEnable", 1, true))
+    assert(closeUiLog:find("MountPawnEnable", 1, true) and closeUiLog:find("MountPawnFlag:false", 1, true))
+    assert(closeUiLog:find("DefaultCharEnable", 1, true) and closeUiLog:find("DefaultCharFlag:false", 1, true))
+end)
+
+test("Advisor safe-mode covered and queue responses are dense, non-empty, strategy-sensitive, and panel fallback renders enableAdvisor", function()
+    local wf = workforce.scan()
+    equal(wf.readable, false)
+    local campId = "abcdef1234567890abcdef1234567890"
+    local snap = {
+        at = 1000, chests = 3,
+        camps = { { id = campId, name = "主基地", chestCount = 3, stationCount = 2 } },
+        campById = { [campId] = { id = campId, name = "主基地" } },
+        stations = {
+            { id = "s1", camp = campId, idle = false, workSuitability = 1 },
+            { id = "s2", camp = campId, idle = true, workSuitability = 5 },
+        },
+        stationIds = {
+            s1 = { id = "s1", camp = campId, idle = false, workSuitability = 1 },
+            s2 = { id = "s2", camp = campId, idle = true, workSuitability = 5 },
+        },
+    }
+    local function assertDenseNonEmpty(lines, tag)
+        assert(type(lines) == "table" and #lines >= 1, tag .. ": expected non-empty array")
+        local keyCount = 0
+        for _ in pairs(lines) do keyCount = keyCount + 1 end
+        equal(keyCount, #lines)
+        for i = 1, #lines do
+            assert(type(lines[i]) == "string" and lines[i] ~= "", tag .. ": empty entry at index " .. i)
+        end
+        local joined = table.concat(lines, "\n")
+        assert(not joined:find("未检出合适的空余候补", 1, true),
+            tag .. ": safe-mode (readable=false) must NOT falsely claim no owned reserve candidates")
+        return joined
+    end
+    local function extractRecLines(lines)
+        local picks = {}
+        for _, line in ipairs(lines) do
+            local body = line:match("图鉴推荐%[.-%]%s*·%s*(.+)$")
+            if body then picks[#picks + 1] = body end
+        end
+        return table.concat(picks, "|")
+    end
+
+    -- 1. code = "covered" (plus empty message & nil diagnostic) with workforce.scan()
+    local coveredByStrategy = {}
+    for _, strat in ipairs(advisor.strategies) do
+        local lines = advisor.describe({ code = "covered", message = "" }, {}, snap, function(_, id) return id end, wf, {
+            strategy = strat, advanced = false, currentCamp = campId,
+        })
+        assertDenseNonEmpty(lines, "covered/" .. strat)
+        coveredByStrategy[strat] = extractRecLines(lines)
+        assert(coveredByStrategy[strat] ~= "", "covered must include strategy species recommendations")
+    end
+    assert(coveredByStrategy.low_cost ~= coveredByStrategy.balanced, "covered: low_cost and balanced recommendations must differ")
+    assert(coveredByStrategy.balanced ~= coveredByStrategy.max_throughput, "covered: balanced and max_throughput recommendations must differ")
+    assert(coveredByStrategy.low_cost ~= coveredByStrategy.max_throughput, "covered: low_cost and max_throughput recommendations must differ")
+
+    local coveredNil = advisor.describe(nil, {}, snap, function(_, id) return id end, wf, { strategy = "balanced", currentCamp = campId })
+    assertDenseNonEmpty(coveredNil, "covered/nil")
+
+    local coveredBasic = advisor.describe({ code = "covered" }, {}, snap, function(_, id) return id end, wf, {
+        strategy = "balanced", advanced = false, currentCamp = campId,
+    })
+    local coveredAdv = advisor.describe({ code = "covered" }, {}, snap, function(_, id) return id end, wf, {
+        strategy = "balanced", advanced = true, currentCamp = campId,
+    })
+    local coveredAdvText = assertDenseNonEmpty(coveredAdv, "covered/advanced")
+    assert(#coveredAdv > #coveredBasic, "advanced=true must expand cultivation tips in covered mode")
+    assert(coveredAdvText:find("高级培养", 1, true) and coveredAdvText:find("词条方向", 1, true) and coveredAdvText:find("浓缩/强化", 1, true))
+
+    -- 2. code = "queue" with workforce.scan() (readable = false)
+    local queueByStrategy = {}
+    for _, strat in ipairs(advisor.strategies) do
+        local lines = advisor.describe(
+            { code = "queue", message = "", item = ingot, goal = product, camp = campId, suitability = 1 },
+            {}, snap, function(_, id) return id end, wf,
+            { strategy = strat, advanced = false, currentCamp = campId }
+        )
+        assertDenseNonEmpty(lines, "queue/" .. strat)
+        queueByStrategy[strat] = extractRecLines(lines)
+        assert(queueByStrategy[strat] ~= "", "queue must include strategy species recommendations")
+    end
+    assert(queueByStrategy.low_cost ~= queueByStrategy.balanced, "queue: low_cost and balanced recommendations must differ")
+    assert(queueByStrategy.balanced ~= queueByStrategy.max_throughput, "queue: balanced and max_throughput recommendations must differ")
+    assert(queueByStrategy.low_cost ~= queueByStrategy.max_throughput, "queue: low_cost and max_throughput recommendations must differ")
+
+    local queueBasic = advisor.describe(
+        { code = "queue", message = "排队中", item = ingot, camp = campId, suitability = 1 },
+        {}, snap, function(_, id) return id end, wf,
+        { strategy = "balanced", advanced = false, currentCamp = campId }
+    )
+    local queueAdv = advisor.describe(
+        { code = "queue", message = "排队中", item = ingot, camp = campId, suitability = 1 },
+        {}, snap, function(_, id) return id end, wf,
+        { strategy = "balanced", advanced = true, currentCamp = campId }
+    )
+    local queueAdvText = assertDenseNonEmpty(queueAdv, "queue/advanced")
+    assert(#queueAdv > #queueBasic, "advanced=true must expand cultivation tips in queue mode")
+    assert(queueAdvText:find("高级培养", 1, true) and queueAdvText:find("安全模式不扫描实时帕鲁词条", 1, true))
+
+    -- 3. Panel advisor fallback: advisorEnabled == false exposes enableAdvisor button + non-empty fallback when details == {}
+    local h = newPanelHarness()
+    local panel = h.panel
+    local pawn = h.makePawn("AdvPawn")
+    local pc = h.makePC("AdvPC", pawn, false)
+    local ctx = { pc = pc, pawn = pawn }
+
+    panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "advisor",
+        content = { heading = "帕鲁顾问", advisorEnabled = false, details = {} },
+    })
+    local foundEnableBtn, foundFallbackLabel = false, false
+    for _, slot in ipairs(h.activeWidgets()) do
+        local w = slot._widget
+        if w._cls:find("Button", 1, true) then
+            w._pressed = true
+            local hit = panel.hitTest(ctx)
+            w._pressed = false
+            if hit and hit.action == "enableAdvisor" then foundEnableBtn = true end
+        elseif w._cls:find("TextBlock", 1, true) and w._text:find("正在汇总当前据点与设备状态", 1, true) then
+            foundFallbackLabel = true
+        end
+    end
+    assert(foundEnableBtn, "advisorEnabled=false must render an interactive enableAdvisor button")
+    assert(foundFallbackLabel, "details={} must render non-empty fallback text")
+
+    -- Enabled advisor with empty details {} or sparse details table still renders non-empty text
+    panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "advisor",
+        content = { heading = "帕鲁顾问", advisorEnabled = true, details = {} },
+    })
+    local enabledFallback = false
+    for _, slot in ipairs(h.activeWidgets()) do
+        local w = slot._widget
+        if w._cls:find("TextBlock", 1, true) and w._text:find("正在汇总当前据点与设备状态", 1, true) then
+            enabledFallback = true
+        end
+    end
+    assert(enabledFallback, "advisorEnabled=true with details={} must render non-empty fallback text")
+
+    panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "advisor",
+        content = { heading = "帕鲁顾问", advisorEnabled = true, details = { [2] = "稀疏条目二", [5] = "稀疏条目五" } },
+    })
+    local seenSparse2, seenSparse5 = false, false
+    for _, slot in ipairs(h.activeWidgets()) do
+        local w = slot._widget
+        if w._cls:find("TextBlock", 1, true) then
+            if w._text:find("稀疏条目二", 1, true) then seenSparse2 = true end
+            if w._text:find("稀疏条目五", 1, true) then seenSparse5 = true end
+        end
+    end
+    assert(seenSparse2 and seenSparse5, "advisor must normalize sparse numeric details tables")
+
+    panel.close(ctx)
+end)
+
+test("Game adapter caches CDO and recipes across calls and resetCaches clears caches cleanly", function()
+    local prevFind, prevAll, prevName = StaticFindObject, FindAllOf, FName
+    game.resetCaches()
+
+    local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+    local function valid() return true end
+    local findCounts = {}
+    local rowChecks = 0
+    local recipeReady = true
+
+    FName = function(value) return { ToString = function() return tostring(value) end } end
+    local uiUtility = {
+        IsValid = valid,
+        GetItemName = function(_, _, name, out)
+            out.outName = { ToString = function() return "物品:" .. name:ToString() end }
+        end,
+    }
+    local access = {
+        IsValid = valid,
+        BP_FindRow = function()
+            rowChecks = rowChecks + 1
+            if not recipeReady then return { Product_Id = FName("None"), Product_Count = 0 } end
+            return { Product_Id = FName(product), Product_Count = 2 }
+        end,
+    }
+    local masterUtility = {
+        IsValid = valid,
+        GetItemRecipeDataTableAccess = function() return access end,
+    }
+    StaticFindObject = function(path)
+        findCounts[path] = (findCounts[path] or 0) + 1
+        if path == "/Script/Pal.Default__PalUIUtility" then return uiUtility end
+        if path == "/Script/Pal.Default__PalMasterDataTablesUtility" then return masterUtility end
+        return nil
+    end
+
+    -- 10 itemLabel calls must invoke StaticFindObject("/Script/Pal.Default__PalUIUtility") only once
+    for i = 1, 10 do
+        equal(game.itemLabel({ pc = {} }, "Item_" .. i), "物品:Item_" .. i)
+    end
+    equal(findCounts["/Script/Pal.Default__PalUIUtility"], 1)
+
+    -- Repeated snapshots must reuse cached masterUtility CDO and recipeCache entries
+    local camp, guild, stId = guid(11), guid(22), guid(33)
+    local base = { IsValid = valid, IsAvailable = valid, GetGroupIdBelongTo = function() return guild end }
+    local model = {
+        IsValid = valid, GetBaseCampIdBelongTo = function() return camp end,
+        GetInstanceId = function() return stId end, GetModelInstanceId = function() return stId end,
+        RecipeIds = { FName("cached_recipe") }, GetCurrentRecipeId = function() return FName("None") end,
+        GetRemainCreateNum = function() return 0 end, GetProductSlot = function() return nil end,
+    }
+    local tech = { IsValid = valid, IsUnlockCraftRecipe = function() return true end, IsDeniedRecipe = function() return false end }
+    local snapCtx = {
+        pc = {},
+        guild = game.guid(guild),
+        playerState = { GuildBelongTo = { BaseCampIds = { camp } }, GetTechnologyData = function() return tech end },
+        baseManager = { TryGetModel = function(_, _, out) out.OutModel = base; return true end },
+        mapManager = { FindConcreteModel = function() return base end, FindModel = function() return base end },
+    }
+    FindAllOf = function(cls) return cls == "PalMapObjectConvertItemModel" and { model } or {} end
+
+    local snap1 = game.snapshot(snapCtx)
+    equal(snap1.recipes.cached_recipe.output, product)
+    equal(findCounts["/Script/Pal.Default__PalMasterDataTablesUtility"], 1)
+    equal(rowChecks, 1)
+
+    local snap2 = game.snapshot(snapCtx)
+    equal(snap2.recipes.cached_recipe.output, product)
+    equal(findCounts["/Script/Pal.Default__PalMasterDataTablesUtility"], 1)
+    equal(rowChecks, 1)
+
+    -- resetCaches() must clear both CDO scriptCache and recipeCache cleanly
+    game.resetCaches()
+    equal(game.itemLabel({ pc = {} }, "Item_1"), "物品:Item_1")
+    equal(findCounts["/Script/Pal.Default__PalUIUtility"], 2)
+
+    local snap3 = game.snapshot(snapCtx)
+    equal(snap3.recipes.cached_recipe.output, product)
+    equal(findCounts["/Script/Pal.Default__PalMasterDataTablesUtility"], 2)
+    equal(rowChecks, 2)
+
+    -- A temporarily unavailable row gets retried on the next scan.
+    game.resetCaches()
+    recipeReady = false
+    equal(game.snapshot(snapCtx).recipes.cached_recipe, nil)
+    recipeReady = true
+    equal(game.snapshot(snapCtx).recipes.cached_recipe.output, product)
+    equal(rowChecks, 4)
+
+    game.resetCaches()
+    StaticFindObject, FindAllOf, FName = prevFind, prevAll, prevName
+end)
+
+test("P1-1 Panel sets bIsFocusable when SetIsFocusable is a non-function stub and clearTextFocus blurs cleanly", function()
+    local h = newPanelHarness({ stubSetIsFocusable = true })
+    local panel = h.panel
+    local pawn = h.makePawn("FocusPawn")
+    local pc = h.makePC("FocusPC", pawn, false)
+    local ctx = { pc = pc, pawn = pawn }
+    local stockRow = { label = "铁矿石", stock = 10, target = 50, queued = 0, buffered = 0, inTransit = 0 }
+
+    panel.show(ctx, {
+        tabs = dashboard.tabs,
+        section = "inventory",
+        content = { heading = "库存与目标", scope = "goals", query = "", rows = { stockRow }, selection = 1 },
+    })
+    local root = h.root()
+    assert(root and type(root.SetIsFocusable) ~= "function", "expected truthy non-function SetIsFocusable stub")
+    equal(root.bIsFocusable, true)
+
+    local searchBox
+    for _, slot in ipairs(h.activeWidgets()) do
+        if slot._widget._cls:find("EditableTextBox", 1, true) then
+            searchBox = slot._widget
+            break
+        end
+    end
+    assert(searchBox)
+    assert(panel.focusSearch(ctx))
+    equal(panel.isTextFocused(ctx), true)
+    equal(searchBox._focused, true)
+
+    root.bIsFocusable = false
+    assert(panel.clearTextFocus(ctx))
+    equal(root.bIsFocusable, true)
+    equal(panel.isTextFocused(ctx), false)
+    equal(searchBox._focused, false)
+
+    panel.close(ctx)
+end)
+
+test("P1-2 Panel LoadMapPreHook timer safety skips deferred timers and resetCaches cancels pending callbacks", function()
+    local prevDelay, prevGameThread = ExecuteWithDelay, ExecuteInGameThread
+    local timers = {}
+    ExecuteWithDelay = function(ms, fn)
+        timers[#timers + 1] = { ms = ms, fn = fn }
+    end
+    ExecuteInGameThread = function(fn) fn() end
+
+    local ok, err = pcall(function()
+        local h = newPanelHarness()
+        local panel = h.panel
+        local pawn = h.makePawn("TimerPawn")
+        local pc = h.makePC("TimerPC", pawn, false)
+        local ctx = { pc = pc, pawn = pawn }
+
+        -- 1. Closing when panel was never opened must NOT schedule ExecuteWithDelay timers
+        equal(panel.isOpen(), false)
+        panel.close(ctx)
+        equal(#timers, 0)
+
+        -- 2. Closing with skipDeferred=true (LoadMapPreHook) must NOT schedule ExecuteWithDelay timers
+        panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = {} })
+        panel.close(nil, { skipDeferred = true })
+        equal(#timers, 0)
+
+        -- 3. Normal close schedules deferred timers, and resetCaches() cancels all pending timers cleanly
+        panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = {} })
+        panel.close(ctx)
+        equal(#timers, 2)
+        equal(timers[1].ms, 60)
+        equal(timers[2].ms, 180)
+
+        panel.resetCaches()
+        h.clearLog()
+        pc.bShowMouseCursor = true -- canary: cancelled timer must NOT touch PC or call input-mode APIs
+        for _, t in ipairs(timers) do t.fn() end
+        equal(#h.log, 0)
+        equal(pc.bShowMouseCursor, true)
+    end)
+
+    ExecuteWithDelay, ExecuteInGameThread = prevDelay, prevGameThread
+    if not ok then error(err, 0) end
+end)
+
+test("P1-3 game.localPlayerController resolves fast local PC and panel uses it without FindFirstOf", function()
+    local prevFindFirst = FindFirstOf
+    local prevUeHelpers = package.loaded["UEHelpers"]
+    local prevLocalPcFn = game.localPlayerController
+
+    local ok, err = pcall(function()
+        local h = newPanelHarness()
+        local panel = h.panel
+        local pawn = h.makePawn("FastPawn")
+        local fastPc = h.makePC("FastPC", pawn, false)
+        fastPc.GetPlayerUId = function() return { A = 1, B = 2, C = 3, D = 4 } end
+
+        local valid = function() return true end
+        local engineAvailable = true
+        local mockEngine = {
+            IsValid = valid,
+            GameViewport = {
+                IsValid = valid,
+                World = {
+                    IsValid = valid,
+                    OwningGameInstance = {
+                        IsValid = valid,
+                        LocalPlayers = { { IsValid = valid, PlayerController = fastPc } },
+                    },
+                },
+            },
+        }
+        package.loaded["UEHelpers"] = {
+            GetEngine = function() return engineAvailable and mockEngine or nil end,
+            GetPlayerController = function() return fastPc end,
+        }
+
+        local findFirstCalls = 0
+        FindFirstOf = function()
+            findFirstCalls = findFirstCalls + 1
+            return nil
+        end
+
+        local freshGame = assert(loadfile("PalIndustrialController/Scripts/industrial_game.lua"))()
+        equal(freshGame.localPlayerController(), fastPc)
+        equal(findFirstCalls, 0)
+
+        -- Also verify GetPlayerController() fallback without FindFirstOf when GetEngine() returns nil
+        engineAvailable = false
+        equal(freshGame.localPlayerController(), fastPc)
+        equal(findFirstCalls, 0)
+        engineAvailable = true
+
+        -- Verify panel routes nil-context calls through game.localPlayerController() without FindFirstOf
+        local localPcCalls = 0
+        game.localPlayerController = function()
+            localPcCalls = localPcCalls + 1
+            return freshGame.localPlayerController()
+        end
+        panel.show({ pc = fastPc, pawn = pawn }, { tabs = dashboard.tabs, section = "overview", content = {} })
+        h.clearLog()
+        h.resetCounts()
+        equal(panel.isTextFocused(nil), false)
+        equal(panel.hitTest(nil), nil)
+        equal(findFirstCalls, 0)
+        equal(h.counts.staticFind, 0)
+        assert(localPcCalls >= 1, "panel must query game.localPlayerController()")
+
+        panel.close(nil)
+        equal(findFirstCalls, 0)
+        equal(fastPc.bShowMouseCursor, false)
+        local joined = table.concat(h.log, ",")
+        assert(joined:find("FastPCEnable", 1, true) and joined:find("CommonUI:true", 1, true))
+    end)
+
+    game.localPlayerController = prevLocalPcFn
+    FindFirstOf = prevFindFirst
+    package.loaded["UEHelpers"] = prevUeHelpers
+    if not ok then error(err, 0) end
+end)
+
+test("P1-5 Panel hitTest deferred quick-click recovery blocks IME clicks, recovers real clicks, and drops stale generations", function()
+    local prevDelay, prevGameThread = ExecuteWithDelay, ExecuteInGameThread
+    local timers = {}
+    ExecuteWithDelay = function(ms, fn)
+        timers[#timers + 1] = { ms = ms, fn = fn }
+    end
+    ExecuteInGameThread = function(fn) fn() end
+
+    local ok, err = pcall(function()
+        local h = newPanelHarness()
+        local panel = h.panel
+        local pawn = h.makePawn("HitPawn")
+        local pc = h.makePC("HitPC", pawn, false)
+        local ctx = { pc = pc, pawn = pawn }
+        local stockRow = { label = "铁矿石", stock = 10, target = 50, queued = 0, buffered = 0, inTransit = 0 }
+        local invView = {
+            tabs = dashboard.tabs,
+            section = "inventory",
+            content = { heading = "库存与目标", scope = "goals", query = "", rows = { stockRow }, selection = 1 },
+        }
+
+        panel.show(ctx, invView)
+        local searchBox, targetBtn
+        for _, slot in ipairs(h.activeWidgets()) do
+            local w = slot._widget
+            if not searchBox and w._cls:find("EditableTextBox", 1, true) then
+                searchBox = w
+            elseif not targetBtn and w._cls:find("Button", 1, true) then
+                targetBtn = w
+            end
+        end
+        assert(searchBox and targetBtn)
+
+        -- Determine targetBtn's expected action via normal unfocused hover
+        targetBtn._hovered = true
+        local expectedHit = panel.hitTest(ctx)
+        assert(expectedHit and expectedHit.action, "expected valid action from active UButton")
+        targetBtn._hovered = false
+
+        local deferredHits = {}
+        local function onDeferred(act) deferredHits[#deferredHits + 1] = act end
+
+        -- Case A (IME candidate click): searchBox stays focused & btn.pressed == false at 25ms -> MUST NOT fire
+        assert(panel.focusSearch(ctx))
+        targetBtn._hovered = true
+        targetBtn._pressed = false
+        timers = {}
+        deferredHits = {}
+        equal(panel.hitTest(ctx, onDeferred), nil)
+        equal(#timers, 1)
+        equal(timers[1].ms, 25)
+        equal(searchBox._focused, true)
+        timers[1].fn()
+        equal(#deferredHits, 0)
+
+        -- Case B1 (real quick click): searchBox loses focus by 25ms while btn.hovered == true -> MUST fire
+        timers = {}
+        deferredHits = {}
+        equal(panel.hitTest(ctx, onDeferred), nil)
+        equal(#timers, 1)
+        searchBox._focused = false
+        targetBtn._hovered = true
+        targetBtn._pressed = false
+        timers[1].fn()
+        equal(#deferredHits, 1)
+        equal(deferredHits[1].action, expectedHit.action)
+
+        -- Case B2 (real quick click): btn.pressed == true by 25ms -> MUST fire even if box still reports focused
+        assert(panel.focusSearch(ctx))
+        timers = {}
+        deferredHits = {}
+        targetBtn._hovered = true
+        targetBtn._pressed = false
+        equal(panel.hitTest(ctx, onDeferred), nil)
+        equal(#timers, 1)
+        targetBtn._pressed = true
+        timers[1].fn()
+        equal(#deferredHits, 1)
+        equal(deferredHits[1].action, expectedHit.action)
+        targetBtn._pressed = false
+
+        -- Case C1 (stale generation via redraw): panel.show before 25ms callback -> MUST NOT fire
+        assert(panel.focusSearch(ctx))
+        timers = {}
+        deferredHits = {}
+        targetBtn._hovered = true
+        targetBtn._pressed = false
+        equal(panel.hitTest(ctx, onDeferred), nil)
+        equal(#timers, 1)
+        panel.show(ctx, invView)
+        searchBox._focused = false
+        timers[1].fn()
+        equal(#deferredHits, 0)
+
+        -- Case C2 (stale generation via close): panel.close before 25ms callback -> MUST NOT fire
+        assert(panel.focusSearch(ctx))
+        timers = {}
+        deferredHits = {}
+        targetBtn._hovered = true
+        targetBtn._pressed = false
+        equal(panel.hitTest(ctx, onDeferred), nil)
+        equal(#timers, 1)
+        local clickTimer = timers[1]
+        panel.close(ctx, { skipDeferred = true })
+        clickTimer.fn()
+        equal(#deferredHits, 0)
+    end)
+
+    ExecuteWithDelay, ExecuteInGameThread = prevDelay, prevGameThread
+    if not ok then error(err, 0) end
 end)
 
 assert(loadfile("PalIndustrialController/Scripts/main.lua"))

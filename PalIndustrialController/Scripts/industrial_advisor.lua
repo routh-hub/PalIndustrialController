@@ -269,11 +269,94 @@ local function scoreSpecies(entry, suit, strategy, playerLevel, campSummary)
     return score, rank, longTerm
 end
 
+local coreSuitPriority = { 5, 1, 12, 4, 2, 10, 8, 3, 6, 7, 11, 9, 13 }
+
+local function nonEmptyText(value, fallback)
+    if type(value) == "string" and value ~= "" then return value end
+    return fallback
+end
+
+local function buildCultivation(workforce, hasWorkforce)
+    local lines = {}
+    if hasWorkforce then
+        lines[#lines + 1] = "高级培养（结合真实词条与通用规则，不虚构吞吐百分比）："
+        local parents = findBreedingParents(workforce)
+        if #parents > 0 then
+            local pText = {}
+            for i = 1, math.min(2, #parents) do
+                pText[#pText + 1] = ("%s[%s:%s]"):format(parents[i].name, parents[i].where, table.concat(parents[i].labels, "+"))
+            end
+            lines[#lines + 1] = "· 已有优质亲本：" .. table.concat(pText, " / ") .. "（可优先定向配种）"
+        else
+            lines[#lines + 1] = "· 已有亲本：当前未检测到高工作速度/夜行被动词条，建议先捕捉筛选词条。"
+        end
+    else
+        lines[#lines + 1] = "高级培养（基于通用规则，不虚构吞吐百分比）："
+        lines[#lines + 1] = "· 亲本提示：安全模式不扫描实时帕鲁词条，请在终端筛选含「工匠精神/认真/社畜/夜行性」的亲本配种。"
+    end
+    lines[#lines + 1] = "· 词条方向：优先工作速度（工匠精神/认真/社畜）；夜产线配夜行性；长时岗位补节食/稳SAN。"
+    lines[#lines + 1] = "· 浓缩/强化：4星浓缩全工种 +1；帕鲁之魂提工作速度；野生分布请对照原版图鉴。"
+    return lines
+end
+
+local function summarizeSnapshot(snapshot)
+    if not snapshot then return nil end
+    local camps = snapshot.camps and #snapshot.camps or 0
+    if camps == 0 and snapshot.campById then
+        for _ in pairs(snapshot.campById) do camps = camps + 1 end
+    end
+    local stations = snapshot.stations or {}
+    local busy, idle, powerWarn, pathWarn = 0, 0, 0, 0
+    local observed = {}
+    for _, st in ipairs(stations) do
+        if st.idle then idle = idle + 1 else busy = busy + 1 end
+        if st.energyWaiting then powerWarn = powerWarn + 1 end
+        if st.cannotApproach then pathWarn = pathWarn + 1 end
+        if type(st.workSuitability) == "number" and st.workSuitability >= 1 and st.workSuitability <= 13 then
+            observed[st.workSuitability] = true
+        end
+    end
+    local suits = {}
+    for _, sId in ipairs(coreSuitPriority) do
+        if observed[sId] then suits[#suits + 1] = sId end
+    end
+    if #suits == 0 then
+        suits = { 5, 1, 12 }
+    elseif #suits < 3 and not observed[12] then
+        suits[#suits + 1] = 12
+    end
+    return {
+        camps = camps,
+        chests = snapshot.chests or 0,
+        stations = #stations,
+        busy = busy,
+        idle = idle,
+        powerWarnings = powerWarn,
+        pathWarnings = pathWarn,
+        suitabilities = suits,
+    }
+end
+
+local function formatSpeciesPicks(list, limit)
+    local picks = {}
+    for i = 1, math.min(limit or 3, #list) do
+        local sp = list[i]
+        local flags = {}
+        if sp.ownedKnown then flags[#flags + 1] = sp.owned and "已拥有" or "未拥有" end
+        if sp.nocturnal then flags[#flags + 1] = "夜行" end
+        if sp.size == "large" then flags[#flags + 1] = "大体型" end
+        if sp.longTerm then flags[#flags + 1] = "长期" end
+        local suffix = #flags > 0 and ("·" .. table.concat(flags, "/")) or ""
+        picks[#picks + 1] = ("%s(Lv.%d%s)"):format(sp.name, sp.rank, suffix)
+    end
+    return table.concat(picks, " / ")
+end
+
 local function recommendSpecies(workforce, suit, strategy, campSummary, spoilerHide)
     if not suit then return {} end
     local catalog = (workforce and workforce.species and #workforce.species > 0) and workforce.species or defaultCatalog
     local playerLevel = workforce and workforce.playerLevel
-    local ownedMap = workforce and workforce.ownedSpecies or nil
+    local ownedMap = (workforce and workforce.readable == true and workforce.ownedSpecies) or nil
     local ranked = {}
     for _, entry in ipairs(catalog) do
         local owned = ownedMap and (ownedMap[entry.id] or 0) > 0 or false
@@ -342,21 +425,42 @@ function M.analyze(diagnostic, snapshot, workforce, options)
     }
 
     if code == "covered" then
-        analysis.headline = diagnostic and diagnostic.message or "当前规划可执行，没有需要处理的生产瓶颈。"
+        analysis.headline = nonEmptyText(diagnostic and diagnostic.message, "当前规划可执行，没有需要处理的生产瓶颈。")
+        local baseSummary = summarizeSnapshot(snapshot)
+        analysis.baseSummary = baseSummary
+        analysis.suitabilityRecommendations = {}
+        local suits = baseSummary and baseSummary.suitabilities or { 5, 1, 12 }
+        for i = 1, math.min(3, #suits) do
+            local sId = suits[i]
+            local picks = recommendSpecies(workforce, sId, strategy, campSummary, options.spoilerHide)
+            if #picks > 0 then
+                analysis.suitabilityRecommendations[#analysis.suitabilityRecommendations + 1] = {
+                    suitability = sId,
+                    suitabilityName = M.suitabilityName(sId),
+                    species = picks,
+                }
+            end
+        end
+        if options.advanced then
+            analysis.cultivation = buildCultivation(workforce, hasWorkforce)
+        end
         return analysis
     end
 
     -- Strictly avoid attributing non-labor bottlenecks to Pal labor
     if code == "material" or code == "recipe" or code == "transport" or code == "recovery"
         or code == "access" or code == "path" or code == "unknown" then
-        analysis.headline = diagnostic.message
         analysis.nonLaborAdvice = nonLaborReasons[code] or nonLaborReasons.unknown
+        analysis.headline = nonEmptyText(diagnostic and diagnostic.message, analysis.nonLaborAdvice)
+        if options.advanced then
+            analysis.cultivation = buildCultivation(workforce, hasWorkforce)
+        end
         return analysis
     end
 
     -- Energy bottleneck: verify power module first, optionally report electric Pal availability
     if code == "energy" then
-        analysis.headline = diagnostic.message
+        analysis.headline = nonEmptyText(diagnostic and diagnostic.message, "据点供电不足或能源模块异常")
         analysis.nonLaborAdvice = nonLaborReasons.energy
         if hasWorkforce and suit == 4 then
             local elecBucket = campSummary.bySuit[4]
@@ -369,18 +473,38 @@ function M.analyze(diagnostic, snapshot, workforce, options)
                 analysis.laborFinding = ("该据点已有 %d 只发电帕鲁（最高 Lv.%d），请先核查发电机数量与储能。"):format(
                     elecBucket.count, elecBucket.maxRank)
             end
+        elseif not hasWorkforce then
+            analysis.laborFinding = "当前处于安全模式（使用内置帕鲁基线数据，不扫描实时帕鲁容器），无法判断帕鲁是否缺员、休息或生病。"
+            if suit then
+                analysis.isLaborBottleneck = true
+                analysis.speciesCandidates = recommendSpecies(workforce, suit, strategy, nil, options.spoilerHide)
+            end
+        end
+        if options.advanced then
+            analysis.cultivation = buildCultivation(workforce, hasWorkforce)
         end
         return analysis
     end
 
     -- Queue or delivery: check real worker evidence when available
-    analysis.headline = diagnostic.message
+    analysis.headline = nonEmptyText(diagnostic and diagnostic.message,
+        code == "delivery" and "成品等待搬运" or "当前产线正在排队处理中")
     if not hasWorkforce then
-        analysis.laborFinding = "当前未读取到实时帕鲁劳动力快照，无法判断帕鲁是否缺员、休息或生病。"
+        analysis.laborFinding = "当前处于安全模式（使用内置帕鲁基线数据，不扫描实时帕鲁容器），无法判断帕鲁是否缺员、休息或生病。"
+        if suit then
+            analysis.isLaborBottleneck = true
+            analysis.speciesCandidates = recommendSpecies(workforce, suit, strategy, nil, options.spoilerHide)
+        end
+        if options.advanced then
+            analysis.cultivation = buildCultivation(workforce, false)
+        end
         return analysis
     end
     if not suit then
         analysis.laborFinding = "当前设备所需工种未知，请先查看原版设备面板确认所需适应性。"
+        if options.advanced then
+            analysis.cultivation = buildCultivation(workforce, true)
+        end
         return analysis
     end
 
@@ -427,23 +551,7 @@ function M.analyze(diagnostic, snapshot, workforce, options)
     analysis.speciesCandidates = recommendSpecies(workforce, suit, strategy, campSummary, options.spoilerHide)
 
     if options.advanced then
-        local parents = findBreedingParents(workforce)
-        local parentLine
-        if #parents > 0 then
-            local pText = {}
-            for i = 1, math.min(2, #parents) do
-                pText[#pText + 1] = ("%s[%s:%s]"):format(parents[i].name, parents[i].where, table.concat(parents[i].labels, "+"))
-            end
-            parentLine = "· 已有优质亲本：" .. table.concat(pText, " / ") .. "（可优先定向配种）"
-        else
-            parentLine = "· 已有亲本：当前未检测到高工作速度/夜行被动词条，建议先捕捉筛选词条。"
-        end
-        analysis.cultivation = {
-            "高级培养（结合真实词条与通用规则，不虚构吞吐百分比）：",
-            parentLine,
-            "· 词条方向：优先工作速度（工匠精神/认真/社畜）；夜产线配夜行性；长时岗位补节食/稳SAN。",
-            "· 浓缩/强化：4星浓缩全工种 +1；帕鲁之魂提工作速度；野生分布请对照原版图鉴。",
-        }
+        analysis.cultivation = buildCultivation(workforce, true)
     end
     return analysis
 end
@@ -457,8 +565,22 @@ function M.describe(diagnostic, context, snapshot, itemLabel, workforce, options
         return tostring(id)
     end
 
+    local headline = nonEmptyText(analysis.headline, "当前规划可执行，没有需要处理的生产瓶颈。")
+
     if analysis.code == "covered" then
-        result[#result + 1] = analysis.headline
+        result[#result + 1] = headline
+        if analysis.baseSummary then
+            local bs = analysis.baseSummary
+            local baseLine = ("据点观测：%d 座据点 · %d 台设备（运行 %d / 空闲 %d）· %d 个可读仓库"):format(
+                bs.camps, bs.stations, bs.busy, bs.idle, bs.chests)
+            local warns = {}
+            if bs.powerWarnings > 0 then warns[#warns + 1] = ("缺电设备 %d 台"):format(bs.powerWarnings) end
+            if bs.pathWarnings > 0 then warns[#warns + 1] = ("寻路受阻 %d 台"):format(bs.pathWarnings) end
+            if #warns > 0 then
+                baseLine = baseLine .. " · 告警：" .. table.concat(warns, "、")
+            end
+            result[#result + 1] = baseLine
+        end
         if analysis.hasWorkforce and analysis.campSummary then
             local cs = analysis.campSummary
             result[#result + 1] = ("当前据点劳动力：在岗 %d 只 · 健康 %d · 异常/低SAN %d · 睡眠 %d"):format(
@@ -472,17 +594,27 @@ function M.describe(diagnostic, context, snapshot, itemLabel, workforce, options
                 result[#result + 1] = "工种覆盖：" .. table.concat(topSuits, "  ")
             end
         else
-            result[#result + 1] = "没有检测到需要处理的生产瓶颈。"
+            result[#result + 1] = "当前处于安全模式（使用内置帕鲁基线数据，不扫描实时帕鲁容器），下方按当前策略展示核心工种推荐。"
         end
-        result[#result + 1] = ("策略：%s（Ctrl+E 切换）  ·  高级培养：%s（Ctrl+D 展开/折叠）"):format(
-            analysis.strategyLabel, options.advanced and "已展开" or "已折叠")
+        for _, group in ipairs(analysis.suitabilityRecommendations or {}) do
+            result[#result + 1] = ("图鉴推荐[%s] · %s：%s（捕捉分布请对照原版图鉴）"):format(
+                analysis.strategyLabel, group.suitabilityName, formatSpeciesPicks(group.species, 3))
+        end
+        if options.advanced and #analysis.cultivation > 0 then
+            for _, line in ipairs(analysis.cultivation) do
+                result[#result + 1] = line
+            end
+        else
+            result[#result + 1] = ("策略：%s（Ctrl+E 切换）  ·  高级培养：%s（Ctrl+D 展开/折叠）"):format(
+                analysis.strategyLabel, options.advanced and "已展开" or "已折叠")
+        end
         if snapshot and snapshot.at then
             result[#result + 1] = "数据观测于  " .. os.date("%H:%M:%S", snapshot.at)
         end
         return result
     end
 
-    result[#result + 1] = analysis.headline
+    result[#result + 1] = headline
     local chain = {}
     if diagnostic and diagnostic.goal then chain[#chain + 1] = "目标 " .. labelFn(diagnostic.goal) end
     if diagnostic and diagnostic.item and diagnostic.item ~= diagnostic.goal then
@@ -510,24 +642,14 @@ function M.describe(diagnostic, context, snapshot, itemLabel, workforce, options
                 result[#result + 1] = ("备选已有帕鲁：%s（Lv.%d · %s）"):format(
                     second.pal.name, second.rank, second.opportunityCost)
             end
-        else
+        elseif analysis.hasWorkforce then
             result[#result + 1] = "已有帕鲁（终端与其余据点）中未检出合适的空余候补。"
         end
 
         if #analysis.speciesCandidates > 0 then
-            local picks = {}
-            for i = 1, math.min(3, #analysis.speciesCandidates) do
-                local sp = analysis.speciesCandidates[i]
-                local flags = {}
-                if sp.ownedKnown then flags[#flags + 1] = sp.owned and "已拥有" or "未拥有" end
-                if sp.nocturnal then flags[#flags + 1] = "夜行" end
-                if sp.size == "large" then flags[#flags + 1] = "大体型" end
-                if sp.longTerm then flags[#flags + 1] = "长期" end
-                local suffix = #flags > 0 and ("·" .. table.concat(flags, "/")) or ""
-                picks[#picks + 1] = ("%s(Lv.%d%s)"):format(sp.name, sp.rank, suffix)
-            end
-            result[#result + 1] = ("图鉴推荐[%s]：%s（捕捉分布请对照原版图鉴）"):format(
-                analysis.strategyLabel, table.concat(picks, " / "))
+            local suitPart = analysis.suitabilityName and (" · " .. analysis.suitabilityName) or ""
+            result[#result + 1] = ("图鉴推荐[%s]%s：%s（捕捉分布请对照原版图鉴）"):format(
+                analysis.strategyLabel, suitPart, formatSpeciesPicks(analysis.speciesCandidates, 3))
         end
     end
 
@@ -544,6 +666,144 @@ function M.describe(diagnostic, context, snapshot, itemLabel, workforce, options
         result[#result + 1] = "库存读取于  " .. os.date("%H:%M:%S", snapshot.at)
     end
     return result
+end
+
+-- First-principles structured view model for the 1720x940 single-screen Advisor dashboard:
+-- answers "What to do now?", "Which Pals to get?", "Which passives to breed?", and "Step-by-step actions?" at a glance.
+function M.viewModel(diagnostic, context, snapshot, itemLabel, workforce, options)
+    options = options or {}
+    local analysis = M.analyze(diagnostic, snapshot, workforce, options)
+    local labelFn = function(id)
+        if type(itemLabel) == "function" then return itemLabel(context, id) end
+        return tostring(id)
+    end
+    local warning = analysis.code ~= "covered"
+    local headline, subline
+
+    if analysis.code == "covered" then
+        local campN = snapshot and snapshot.camps and #snapshot.camps or 0
+        local stN, busyN = 0, 0
+        for _, st in ipairs(snapshot and snapshot.stations or {}) do
+            stN = stN + 1
+            if not st.idle then busyN = busyN + 1 end
+        end
+        headline = "产线正常 · 按下方工种优先补强高阶专精帕鲁"
+        subline = ("已接入 %d 个据点 / %d 台设备（运行 %d）· 策略「%s」已实时排序"):format(
+            campN, stN, busyN, analysis.strategyLabel)
+    elseif analysis.nonLaborAdvice then
+        headline = ("非劳动力阻塞：%s"):format(analysis.headline)
+        local targetName = diagnostic and diagnostic.item and labelFn(diagnostic.item) or nil
+        subline = (targetName and ("阻塞物品：" .. targetName .. " · ") or "") .. analysis.nonLaborAdvice
+    else
+        local sName = analysis.suitabilityName or "对应工种"
+        headline = ("当前瓶颈：%s → 优先增配高阶「%s」帕鲁"):format(analysis.headline, sName)
+        local parts = {}
+        if diagnostic and diagnostic.goal then parts[#parts + 1] = "目标 " .. labelFn(diagnostic.goal) end
+        if analysis.camp then parts[#parts + 1] = campLabel(snapshot, analysis.camp) end
+        if analysis.laborFinding then parts[#parts + 1] = analysis.laborFinding end
+        subline = table.concat(parts, "  ·  ")
+    end
+
+    -- Build up to 4 structured suitability cards (bottleneck suitability pinned first & highlighted)
+    local suitOrder = {}
+    local seenSuit = {}
+    local function pushSuit(sId)
+        if sId and suitabilityNames[sId] and not seenSuit[sId] then
+            seenSuit[sId] = true
+            suitOrder[#suitOrder + 1] = sId
+        end
+    end
+    if analysis.suitability then pushSuit(analysis.suitability) end
+    for _, st in ipairs(snapshot and snapshot.stations or {}) do
+        if st.workSuitability then pushSuit(st.workSuitability) end
+    end
+    for _, sId in ipairs({ 5, 1, 12, 8, 4, 2 }) do pushSuit(sId) end
+
+    local suitGroups = {}
+    for i = 1, math.min(4, #suitOrder) do
+        local sId = suitOrder[i]
+        local ranked = recommendSpecies(workforce, sId, analysis.strategy, analysis.campSummary, options.spoilerHide)
+        local picks = {}
+        for j = 1, math.min(3, #ranked) do
+            local sp = ranked[j]
+            local tags = { ("Lv.%d"):format(sp.rank) }
+            if sp.nocturnal then tags[#tags + 1] = "夜行" end
+            if sp.size == "small" then tags[#tags + 1] = "小体型"
+            elseif sp.size == "large" then tags[#tags + 1] = "大体型" end
+            if sp.ownedKnown then tags[#tags + 1] = sp.owned and "已有" or "未有" end
+            picks[#picks + 1] = {
+                name = sp.name,
+                rank = sp.rank,
+                tags = table.concat(tags, " · "),
+                note = sp.note or "",
+            }
+        end
+        suitGroups[#suitGroups + 1] = {
+            suitId = sId,
+            suitName = M.suitabilityName(sId),
+            highlight = (analysis.suitability ~= nil and sId == analysis.suitability),
+            picks = picks,
+        }
+    end
+
+    local passiveBuilds = {
+        {
+            title = "极限产能（日夜不停）",
+            tags = "工匠精神 + 社畜 + 认真 + 夜行性",
+            desc = "适用非夜行主力（如阿努比斯/腾炎龙/波鲁杰克斯），消除夜间停工",
+        },
+        {
+            title = "原生夜行（自带夜行）",
+            tags = "工匠精神 + 社畜 + 认真 + 自恋狂",
+            desc = "适用暗巫猫/炎魔羊/雷冥鸟/魔渊龙，把夜行位换成纯工作速度",
+        },
+        {
+            title = "稳 SAN 省粮",
+            tags = "工匠精神 + 认真 + 工作狂 + 节食大师",
+            desc = "减少进食与泡温泉打断，适合高食量大体型或远程无人值守据点",
+        },
+    }
+
+    local actionSteps
+    if analysis.nonLaborAdvice then
+        actionSteps = {
+            "1. 先按顶部提示排除非帕鲁阻塞（原料/配方/供电/箱子空位/寻路）",
+            "2. 阻塞解除后再按左侧工种卡片补强 Top 1 专精帕鲁",
+            "3. 通过配种锁定右侧 4 词条，4 星浓缩全工种 +1、帕鲁之魂加工作速度",
+        }
+    else
+        local firstSuit = suitGroups[1]
+        local topPal = firstSuit and firstSuit.picks[1] and firstSuit.picks[1].name or "高阶专精帕鲁"
+        local topSuitName = firstSuit and firstSuit.suitName or "核心工种"
+        actionSteps = {
+            ("1. 优先获取/部署「%s」补强「%s」（点击上方策略可切低成本/极限产能）"):format(topPal, topSuitName),
+            "2. 配种打词条：优先锁「工匠精神 + 社畜 + 认真」，非夜行补「夜行性」",
+            "3. 后期提速：4 星浓缩全工种等级 +1，帕鲁雕像注入帕鲁之魂提工作速度",
+        }
+    end
+
+    local extraNotes = {}
+    if not analysis.hasWorkforce then
+        extraNotes[#extraNotes + 1] = "安全只读模式：跳过帕鲁容器，野生分布见图鉴。"
+    elseif #analysis.ownedCandidates > 0 then
+        local best = analysis.ownedCandidates[1]
+        extraNotes[#extraNotes + 1] = ("已有优先候补：%s（%s Lv.%d · %s）"):format(
+            best.pal.name, analysis.suitabilityName or "", best.rank, best.opportunityCost)
+    end
+    if snapshot and snapshot.at then
+        extraNotes[#extraNotes + 1] = "最近一次库存观测：" .. os.date("%H:%M:%S", snapshot.at)
+    end
+
+    return {
+        warning = warning,
+        strategyLabel = analysis.strategyLabel,
+        headline = headline,
+        subline = subline,
+        suitGroups = suitGroups,
+        passiveBuilds = passiveBuilds,
+        actionSteps = actionSteps,
+        extraNotes = extraNotes,
+    }
 end
 
 return M

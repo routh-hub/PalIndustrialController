@@ -1,66 +1,91 @@
-# PalIndustrialController v0.3.0-rc.1 审查与测试报告
+# PalIndustrialController 审查与测试报告（至 v0.4.0-rc.3）
 
-## 基线与版本演进
+> 更新时间：2026-11-29（UTC+8）
+> 原则：严格区分 **L1 代码编写 / L2 静态检查 / L3 自动化回归 / L4 隔离存档真机实测**，严禁混淆离线模拟与真机结果。
 
-当前工作区在 `v0.2.0-rc.4` 的 P0 持久化核验基线上完成 **P0 加固 + P1 帕鲁工业顾问 + P2 七页原创界面** 的增量实现。所有游戏引擎接口均以本机 UE4SS 生成的 `CXXHeaderDump/Pal.hpp` 与 `Pal_enums.hpp` 为准，并对核心类完成了实机采样验证。
+---
 
-| 阶段 / 模块 | v0.2.0-rc.4 基线 | v0.3.0-rc.1 实现状态 |
+## 1. 版本演进概览
+
+| 阶段 / 版本 | 核心交付 | 验证级别 |
 | --- | --- | --- |
-| P0 工业总控 | 动态据点增删、跨据点调拨、本地下单、日志 v2 人工核验持久化、共享配方缓存 | 新增设备供电状态（`UPalMapObjectEnergyModule`）与寻路可达（`CannotApproachByWork`）采集；新增缺电/寻路/满仓回归；补齐真实两级递归链实机日志 |
-| P1 帕鲁工业顾问 | 基础静态建议（无实时帕鲁读取） | 新增按需只读适配器 `industrial_workforce.lua` 与纯推荐引擎 `industrial_advisor.lua`：读取在岗帕鲁状态与玩家关闭工种（`OffWorkSuitabilityList`）、帕鲁终端候补、严格隔离非劳动力瓶颈、优先已有帕鲁并标明机会成本、支持 3 种策略（`Ctrl+E`）与折叠式高级培养（`Ctrl+D`） |
-| P2 管理与体验 | 3 视图简化面板 | 基于 rc.4 核验核心整合 7 页暗色原创 UMG 面板（总览/库存/生产/物流/帕鲁顾问/统计/设置），新增真实连续样本库存趋势条形图与双向切页快捷键 |
+| `v0.2.0-rc.4` | P0 动态据点增删、跨据点双端核验调拨、本地下单、日志 v2 人工核验持久化、共享配方缓存 | **L4 已通过**（2026-11-27 隔离单人两级递归与 12 轮 A/B 性能实测） |
+| `v0.3.0-rc.1` | P0 供电/寻路采集加固 + P1 工业顾问 + P2 七页暗色面板与趋势图 | L2/L3 通过（17/17）；核心 SDK 探针已实机采样 |
+| `v0.4.0-rc.1` | 补全 P0 配置/滞回/据点分工、P1 种族 ID 与等级接口修复、P2 需求预测/岗位优化/i18n、P3 模拟/蓝图/开放 API | L2/L3 通过（22/22） |
+| `v0.4.0-rc.2` | 全鼠标可点击 UMG 面板（`UButton` + `EditableTextBox`），已发布 GitHub Prerelease（`bca74a5`） | L2/L3 通过（22/22）；实机发现 4 项严重交互/崩溃问题（见第 3 节） |
+| `v0.4.0-rc.3` | 1720×940 HUD、16 行库存、帕鲁顾问行动看板、输入隔离与手动扫描计时 | **单人隔离存档 L4 已通过，静态检查 17/17，自动回归 34/34** |
 
-## 已执行验证（区分实机实测与独立 Lua 回归）
+---
 
-### A. 独立 Lua 5.4 回归与语法检查（`v0.3.0-rc.1`，全部通过）
-- 全量 9 个模块 + `tests/run.lua` 通过本机 `luac54 -p` 语法校验，无错误。
-- 运行 `lua54.exe tests/run.lua`：**17 项回归全部通过**，覆盖：
-  1. 五据点动态拓扑增删与暂缺模型保护
-  2. 每轮共享配方解锁/禁用检查并在下轮重读
-  3. 三据点跨据点递归上游生产规划
-  4. 共享原料保底库存与批量取整
-  5. 受阻调拨路径自动切换备选来源
-  6. 排队/待搬/未知队列/同步未完成防重复下单
-  7. 循环配方在规划预算内安全终止
-  8. 任务日志 v1/v2 读写与写入中断（`.tmp`）安全拦截
-  9. 订单入库核验与撤站/拓扑变化后人工核验标记持久化
-  10. 原版跨据点调拨双端差额核验与意图先持久化
-  11. 远程执行拒绝与预检失败分类（缺电等）
-  12. 只读诊断在无劳动力数据时诚实标注未知
-  13. **新增（P0）**：设备缺电（`energy`）、路径受阻（`path`）与目的地仓库满格拒单且零扣料
-  14. **新增（P1）**：`industrial_workforce.lua` 只读采集据点工人、`OffWorkSuitabilityList` 玩家锁定项与帕鲁终端候补
-  15. **新增（P1）**：`industrial_advisor.lua` 严格不将缺料归因于劳动力、终端帕鲁优先于其他据点、机会成本展示、三种策略排序差异与玩家等级长期目标标记、可折叠高级培养建议
-  16. **新增（P2）**：`industrial_dashboard.lua` 7 页导航、生产页缺电告警、物流 20 条有界队列、`industrial_history.lua` 返回连续趋势序列
-  17. 库存历史有界采样与断连/拓扑变化/间隔超限重置
+## 2. v0.4.0-rc.3 已执行验证（L2 / L3 / 独立审查）
 
-### B. Windows Steam 隔离单人存档实机实测（`v0.2.0-rc.4` 候选 + SDK 探针，2026-11-27）
-- 环境：Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`，严格使用 `-UserDir="C:\Users\sunyi\AppData\Local\Temp\PalIndustrialP0Acceptance"` 隔离副本（世界 `0F9F4305C0D44909BE7642DAA3401981`）。
-- **P0 动态拓扑与重启核验**（此前实测日志见 `.local/p0-acceptance/`）：第四据点建造/拆除、跨据点调拨、撤站显示 `?` 并写入日志 v2 人工核验标记、重启仍拦截、`Ctrl+Shift+R` 接管后单批生产入库均通过。
-- **P0 完整两级递归实测**（日志保存于 `.local/p0-acceptance/rc4-live-recursive-and-p1-probe-UE4SS.log`）：
-  - `22:39:14` 自动受理 `MachineParts ×1` → `22:42:34` 实机搬运入库确认，钉子 `73 → 78`，金属锭守恒于 `16` 保底，订单日志清空。
-  - `22:44:09` 将钉子目标提至 `83`（金属锭保底仍为 `16`）→ 自动递归触发上游熔炉 `CopperIngot ×1` → `22:46:02` 熔炼完成并搬运入库（`Delivery inferred: CopperIngot`）→ 同秒自动触发下游 `MachineParts ×1`（`CopperIngot` 扣回 `16`，`MachineParts` 排队 `5`）。
-- **P0 扫描性能 12 轮 A/B 对照**（`.local/p0-acceptance/p0-snapshot-comparison.log`）：
-  - 3 据点、24 仓库、14 设备同场景交替实测 12 轮，12/12 `matching=true`。
-  - 原版 `rc.4`：范围 `108–157 ms`，中位数 `134.5 ms`。
-  - 共享配方检查候选版：范围 `99–133 ms`，中位数 `105.5 ms`（单次扫描中位数降低约 21.6%）。
-- **P1 核心 SDK 对象实机探针**（同份 `rc4-live-recursive-and-p1-probe-UE4SS.log`）：
-  - 实机读通 3 个据点的 `UPalBaseCampModel.WorkerDirector.CharacterContainer.SlotArray`（据点1：4 名工人；据点2：13 名工人；据点3：0 名工人），完整读出 `SaveParameter.CharacterID`、等级、星级、SAN、饱食率、生病、睡眠、夜行、死亡、`CurrentWorkSuitability`、1–13 项 `GetWorkSuitabilityRankWithCharacterRank`。
-  - 实机读通 `UPalMapObjectEnergyModule`（`IsRequiredEnergy` / `GetCurrentState`）、`UPalMapObjectWorkeeModule`（`CannotApproachByWork` / `GetWorkProgress`）、`UPalDatabaseCharacterParameter:GetLocalizedCharacterName`（实测 `Anubis → 阿努比斯`）。
+### A. L2 静态检查与 SDK 合约核验（✅ 通过）
+- **工具**：`.local\lua54\native\luac54.exe -p`
+- **范围**：`PalIndustrialController/Scripts/*.lua`（16 个文件）+ `tests/run.lua`（1 个文件）
+- **结果**：**17 / 17 通过，`LUAC_ERRORS=0`**。
+- **SDK 实证核验**：对照 `CXXHeaderDump/Pal.hpp`、`Pal_enums.hpp`、`UMG.hpp`：
+  - `APalCharacter:GetCharacterParameterComponent():GetLevel()`（替代不存在的 `APalPlayerState:GetPlayerLevel()`）；
+  - `UWidgetBlueprintLibrary::SetInputMode_GameAndUIEx` 在 Palworld UE5.1（`UMG.hpp:2005`）为 **5 参数** `(PlayerController, InWidgetToFocus, InMouseLockMode, bHideCursorDuringCapture, bFlushInput)`，已在 `industrial_panel.lua` 补齐 5 参调用与 4 参回退。
 
-### C. 待 Codex 接手完成的真机实测清单（尚未在运行游戏中验证）
-1. 将 `v0.3.0-rc.1` 源码部署到隔离环境启动游戏，逐页检查 **7 页原创 UMG 面板**（总览/库存/生产/物流/帕鲁顾问/统计/设置）在 `1280×800` 与全屏下的排版、中文渲染、翻页及 `Ctrl+F9` / `Ctrl+Shift+F9` 切页流畅度。
-2. 在「帕鲁顾问」页实机核验：
-   - 按需读取在岗帕鲁与帕鲁终端（`PalPlayerDataPalStorage.TargetContainer`）耗时与准确性
-   - 验证 `Ctrl+E` 切换 3 种策略与 `Ctrl+D` 展开/折叠高级培养建议
-   - 核对玩家手动关闭某工种后，顾问是否准确识别并保持只读不改写
-3. 在「统计」页实机观察连续采样 >= 2 次后的趋势条形图渲染。
-4. 实机复核 P0 剩余人工异常边界（游戏内手动取消原版订单、塞满目标箱后触发调拨、断开据点电力）并最终验收 1 小时运行稳定性与帧时间对照。
+### B. L3 离线自动化回归测试（首轮 26 / 26 通过）
+- **工具**：`.local\lua54\native\lua54.exe tests/run.lua`
+- **结果**：**`26 regression cases passed (Lua 5.4)`**（退出码 `0`），完整覆盖：
+  1–17. 完整保留 `v0.3.0-rc.1` 全部 17 项核心 P0/P1/P2 回归（五据点动态拓扑、共享配方缓存、三据点递归、保底库存与批量取整、备选调拨路径、防重复下单、循环配方预算、日志 v1/v2 fail-closed、人工核验持久化、双端差额核验、远程拒单与预检、缺电/寻路/满仓拒单、顾问非劳动力隔离与策略、7 页导航与趋势图、有界历史重置）；
+  18. 7 页 UMG 面板裁剪、自动换行、真实 `UButton` 命中与零重叠排版校验；
+  19. P0 配置持久化、滞回、据点分工、禁用设备与库存拆解；
+  20. P1 顾问已拥有种族、体型惩罚、剧透隐藏与真实配种亲本词条；
+  21. P2 实测产耗/利用率、EWMA 需求预测、双语 i18n 与岗位优化；
+  22. P3 模拟、全局规划、自适应反馈、蓝图与扩展 API；
+  23. **新增（rc.3 P0）**：`releaseInput` / `suppressGameplay` 在 `game.player() == nil`、PC 失效与切换 Pawn 场景下完整解禁旧/新 Pawn 且零 `gameplaySuppressed` 泄漏；
+  24. **新增（rc.3 P1）**：原版菜单已打开（`oldCursor == true`）时关闭面板保留鼠标并走 `SetInputMode_GameAndUIEx`，不强切 `GameOnly`；
+  25. **新增（rc.3 P1/P2）**：中文 IME 防穿透（文本框聚焦时仅采信 `pressed == true`）、`searchDraft`（含空串）保留与 `clearTextFocus` 失焦；
+  26. **新增（rc.3 P2/P3）**：顾问页非法 UTF-8 字节安全兜底，`advisor`/`production`/`logistics` 翻页上限回写，以及 `workforce.scan` 注入高危调用陷阱（`GetHandle`/`TryGetIndividualParameter`/`ForEachRow`/`TryGetModel`/`PalPlayerDataPalStorage`）计数严格为 0。
 
-## 兼容性矩阵
+### C. 独立只读代码审查与复审（✅ P0 全部闭环）
+- 由强制只读 `pic-reviewer` 独立完成两轮审查：
+  - 首轮拦截 **2 项 P0**（退窗/切图输入锁死风险、`Key.RETURN` 非 GameThread 调用与中文 IME 冲突）、**3 项 P1**（IME 候选框穿透、聚焦期快捷键未白名单隔离、`oldCursor` 退出冲突）及 P2/P3 问题；
+  - 修复后独立复审额外发现 UE5.1 `SetInputMode_GameAndUIEx` 少传第 5 参数（已修复），确认全部 P0 与文档漂移闭环，给出 **有条件放行进入隔离存档 L4 实机验收** 结论，并列出 2 项实机重点观察项（聚焦态单次快点按钮时序、`Esc` 失焦后 `HasKeyboardFocus()` 变化）。
 
-| 环境 | 状态与边界 |
+### D. 部署一致性校验（✅ 通过）
+- 仓库 `PalIndustrialController/Scripts/*.lua`（16 个文件）与部署目录 `E:\Steam1\steamapps\common\Palworld\Mods\NativeMods\UE4SS\Mods\PalIndustrialController\Scripts\` 经 SHA-256 逐一比对：**`DEPLOY_SHA256_DIFF=0`**。
+
+---
+
+## 3. 历史实机发现与 L4 验证记录
+
+### A. 2026-11-28 `v0.4.0-rc.2` 实机暴露问题（均已在 `v0.4.0-rc.3` 定位并修复）
+1. 在库存页搜索框输入「钉子」时触发原版背包（`I`）且鼠标失灵 → 原因：`SetInputMode_UIOnlyEx` 未抑制 `PlayerController`/`Pawn` 输入且未调用 `SetDisablePlayerInput`；已通过 `suppressGameplay` + 四级回退解禁修复。
+2. 界面严重卡顿且卡死中文输入法 → 原因：未启动补货时仍每 8 秒执行 `LoopAsync` + `canvas:ClearChildren()` 销毁 `EditableTextBox`，且裸方向键与 `Key.RETURN` 抢占 IME；已改为仅运行态扫库、库存/聚焦期跳过重绘、彻底移除裸方向键与 `Key.RETURN`。
+3. 点击顾问页橙色扫描按钮导致游戏原生崩溃 → 原因：UE4SS `2281fa31` 下 `MonsterParameterDataTable:ForEachRow` 与 `PalPlayerDataPalStorage.TargetContainer` 空槽位遍历触发 C++ 访问冲突；已移除 UI/快捷键触发入口并在 `industrial_workforce.lua` 彻底封堵高危槽位遍历。
+4. 视觉反馈：暗色风格改为用户确认的冰青半透明科幻玻璃 HUD（无复杂背景底图）。
+
+### B. 2026-11-27 `v0.2.0-rc.4` 隔离单人存档实机证据（保留基线）
+- 环境：Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`，`-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"`（世界 `0F9F4305C0D44909BE7642DAA3401981`）。
+- **两级递归实测**（`.local/p0-acceptance/rc4-live-recursive-and-p1-probe-UE4SS.log`）：钉子 `73 → 78` 入库确认、金属锭守恒于 `16`；提目标至 `83` 自动递归熔炼 `CopperIngot ×1` 入库后同秒自动触发 `MachineParts ×1`。
+- **12 轮扫描性能对照**（`.local/p0-acceptance/p0-snapshot-comparison.log`）：3 据点 / 24 仓库 / 14 设备，`12/12 matching=true`，单次扫描中位数 `134.5 ms → 105.5 ms`（降幅约 21.6%）。
+
+### C. 2026-11-28 `v0.4.0-rc.3` 隔离存档加载核查（仅旧版预检，新版交互待测）
+- 运行中隔离进程 `Palworld-Win64-Shipping.exe`（PID `28232`，启动于 `15:12:25`，命令行确认携带 `-UserDir=$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance`）加载旧版 `v0.4.0-rc.3` 时 `UE4SS.log` 记录 `Loaded v0.4.0-rc.3`、`Scan camps=3 chests=24 stations=14 recipes=1063 incomplete=false`，**0 条 Lua 报错**。
+- **待测项（L4 尚未完成）**：需重启游戏或 UE4SS 重载以加载 `15:46` 新部署的 P0 加固脚本，随后完成 `docs/HANDOFF.md` 第 6 节列出的 5 项红线交互验收并回填日志结果。
+
+---
+
+### D. 2026-11-29 `v0.4.0-rc.3` 隔离存档交互验收
+
+- 环境为 Windows Steam `1.0.5.102999`、UE4SS Experimental `2281fa31`。进程命令行确认使用 `-UserDir=…\PalIndustrialP0Acceptance`，隔离世界目录为 `0F9F4305C0D44909BE7642DAA3401981`。游戏窗口截图为 1707×944。部署的 16 个 Lua 文件与仓库 SHA-256 一致。
+- 首轮进程 `13616`。库存「全部物品」首屏 16 行与翻页控件完整可见，搜索栏占位文字、英文输入 `i`、目标数量 `10` 均未裁切。焦点内的 `i` 未打开原版背包。第一次 Esc 保留面板，第二次关闭面板而未弹出原版暂停菜单。之后 `I` 可打开背包，背包打开时可叠加工业总控面板，点关闭后仍能返回原版背包。原版建造键也有响应。
+- 顾问页同时显示行动横幅、四个工种的推荐、三套四词条配方及执行步骤。策略从「极限产能」切到「低成本」时，手工作业首选从阿努比斯改为焰巫狐，执行步骤同步更新。隔离世界与原世界使用相同的 MOD 配置键。测试后从相邻 `.previous` 恢复了原策略，并核对恢复文件与该副本的 SHA-256 一致。
+- 第二轮进程 `27528`。设置页箭头与顾问页缩短的配方标题、只读说明实机显示正常。搜索框聚焦时单击「搜索」和「关闭」各一次生效。鼠标拖动能改变关窗后的镜头朝向。点击一次「刷新库存」，`UE4SS.log` 于 `00:19:12` 记录 `elapsed=142.0 ms camps=3 chests=24 stations=14 incomplete=false`。此计时范围为 `game.snapshot`。
+- L1 补丁同步至部署目录。L2 全部 17 个 Lua 文件通过 `luac54 -p`，核对 `Pal.hpp` 的 `IsAnyOverlayUIActive`、`SetEnableCommonUIInput` 和 `Engine.hpp` 的输入接口。L3 全部 34 个用例通过，扩充了瞬时缺失配方跨扫描重试和控制器切换时释放原控制器输入的回归覆盖。
+- 最终部署进程 `25864`。`00:21:23` 注册 `PalHUDInGame`（`37, 38`）和 `PalHUDService`（`39, 40`）的 `IsAnyOverlayUIActive` 并加载 `v0.4.0-rc.3`。`00:22:48` 手动快照耗时 `131.0 ms`，读取 3 据点、24 仓库和 14 设备，`incomplete=false`。在库存已达标的情况下验证了补货启动与暂停。
+- 最终部署中，微软拼音在搜索和目标框均显示候选。用键盘上屏「钉子」后单击搜索得到匹配项，拼音中的 `i` 没有弹出背包。目标框单击保存无效输入后出现整数限制提示，原目标仍为 10。双 Esc 再次通过，关窗后镜头转动、角色侧移响应和 `I` 打开原版背包可见。
+- 三轮 `UE4SS.log` 均未见 Lua 执行错误或堆栈回溯。PalSchema 另记录了原生签名查找失败，标题页会显示上次异常提示，隔离目录未发现本轮新增 UE 崩溃记录。本机日志位于 `.local/p0-acceptance/` 的 `rc3-l4-first-UE4SS.log`、`rc3-l4-timing-UE4SS.log` 和 `rc3-l4-final-UE4SS.log`。
+- 用户在最终部署中用实体鼠标点击覆盖「保存目标」的第 3 个微软拼音候选「想」。随后截图确认该字已上屏，未出现黄色整数校验提示，已保存目标仍为 10。鼠标候选未穿透到按钮。
+
+## 4. 兼容性矩阵
+
+| 环境 | 当前状态与边界 |
 | --- | --- |
-| Windows Steam 1.0.5.102999 + UE4SS Experimental `2281fa31`（单人） | P0 主线与 SDK 探针已实机验证；`v0.3.0-rc.1` P1/P2 全部通过 Lua 5.4 回归，待真机 UI 验收 |
-| Windows Steam 房主 / 多人客户端 / 专用服务器 | 未验收；当前写入依赖本地权威玩家与 UMG 客户端界面，后续单独验收专服权威执行与并发幂等 |
-| 远征所自动派遣 | 未实现；后续按先只读缺料建议、后受控自动派遣顺序迭代 |
+| Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`（单人） | P0 主线已实机通过。`v0.4.0-rc.3` 通过 L2（17/17）与 L3（34/34），L4 见第 3 节 D。 |
+| Windows Steam 房主 / 多人客户端 / 专用服务器 | 未验收；写入依赖本地权威玩家与客户端 UMG |
 | Steam Deck / Linux Proton / macOS / 主机 | 未验证 |

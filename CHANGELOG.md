@@ -1,5 +1,20 @@
 # 变更日志
 
+## v0.4.0-rc.3
+
+- **冰青半透明科幻玻璃 HUD 与顶栏操作升级**：
+  - [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua) 全面切换为冰青半透明科幻玻璃（ice-cyan）HUD 配色与 1px 描边卡片排版（无复杂背景底图）。
+  - 标题栏右上角新增「刷新库存」（`Refresh`）按钮与「✕ 关闭」按钮，未开启自动补货时也可按需手动同步最新库存快照。
+- **精简快捷键、中文输入法隔离与防误触加固**：
+  - [main.lua](PalIndustrialController/Scripts/main.lua) 彻底移除裸方向键（`←` / `→` / `↑` / `↓`）、裸 `Home`、`PgUp` / `PgDn` 以及底层 `Enter` 键劫持，中文输入法回车完全交还系统输入法（提交搜索或保存目标请点击对应按钮或按 `F4`），仅保留 `Ctrl+F10`、`Ctrl+F9` / `Ctrl+Shift+F9`、`Ctrl+F` / `Ctrl+G`、`Ctrl+Home`、`Ctrl+←/→`、`Ctrl+Shift+←/→`、`Ctrl+E` / `Ctrl+D`、`Ctrl+F8`、`Ctrl+Shift+R`、`F4` 与 `Esc`（文本框聚焦时先失焦退出输入，再次按 `Esc` 关闭面板）。
+  - [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua) 新增 `suppressGameplay`（调用 `SetIgnoreMoveInput`、`SetIgnoreLookInput`、`DisableInput` 与 `SetDisablePlayerInput`），配合 `SetInputMode_UIOnlyEx` 隔离游戏内按键并避免中文输入法组合键/候选框穿透。
+- **空闲零重绘与高危扫描移除**：
+  - 8 秒 `LoopAsync` 后台定时扫描改为仅在开启自动补货时运行，未启动补货时零后台重绘；后台刷新在库存页、输入框聚焦或弹窗编辑期间不重建 UI，防止打断中文输入法。
+  - 移除高危的「顾问页实时帕鲁/终端槽位扫描」按钮与 `Ctrl+F8` 顾问扫描入口（`Ctrl+F8` 仅在设置页导出蓝图），顾问页基于稳定内置帕鲁基线与当前安全只读快照提供建议。
+- 大屏布局为 1720×940，库存每页 16 行，顾问改为显示优先行动、工种推荐、词条组合和执行步骤的一页看板。
+- 手动刷新会记录库存快照耗时。短暂无法读取的配方会在下一次扫描重试。关窗仅释放面板持有的移动与视角输入锁。
+- Windows Steam 单人隔离存档交互验收通过，语法检查 17/17，Lua 5.4 回归 34/34。见 [测试报告](docs/TEST_REPORT.md)。
+
 ## v0.4.0-rc.2
 
 - **全鼠标可交互 UMG 面板与输入隔离**：
@@ -26,7 +41,7 @@
   - 新增 [industrial_i18n.lua](PalIndustrialController/Scripts/industrial_i18n.lua)（`zh-CN` / `en-US` 独立语言包）；升级 [industrial_dashboard.lua](PalIndustrialController/Scripts/industrial_dashboard.lua) 与 [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua) 支持交互式设置页、控件裁剪、自动换行与无重叠排版。
 - **P3 模拟、全局规划、蓝图与开放扩展 API**：
   - 新增 [industrial_simulator.lua](PalIndustrialController/Scripts/industrial_simulator.lua)：只读 What-If 扩建/换帕鲁模拟（上游阻塞时拒绝虚报增益）、多据点全局发展规划与有界自适应调度反馈。
-  - 新增 [industrial_blueprint.lua](PalIndustrialController/Scripts/industrial_blueprint.lua)：`Ctrl+B` 导出版本化工业蓝图（`PalIndustrialBlueprint\t1`），支持 fail-closed 校验导入与合并/覆盖。
+  - 新增 [industrial_blueprint.lua](PalIndustrialController/Scripts/industrial_blueprint.lua)：`Ctrl+F8`（设置页）导出版本化工业蓝图（`PalIndustrialBlueprint\t1`），支持 fail-closed 校验导入与合并/覆盖。
   - 新增 [industrial_api.lua](PalIndustrialController/Scripts/industrial_api.lua)：通过 `_G.PalIndustrialControllerAPI`（`v1.0.0`）提供故障隔离的事件订阅、冲突声明、种族扩展与只读状态查询接口。
 - **测试与验证**：全部 17 个 Lua 文件通过 `luac54 -p`（0 错误），[tests/run.lua](tests/run.lua) 扩展至 **22 项独立 Lua 5.4 回归测试全部通过**（含 7 页 UMG 布局校验与 P0/P1/P2/P3 全链路验证）；实机游戏内交互验收待后续在隔离存档执行。
 
