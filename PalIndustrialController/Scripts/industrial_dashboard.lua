@@ -423,4 +423,129 @@ function M.stockTrend(item, metrics, forecast, lang)
     return content
 end
 
+function M.goalConsole(snapshot, goalRows, state)
+    state = state or {}
+    local lang = state.lang or "zh-CN"
+    local en = lang == "en-US"
+    local rows = goalRows or {}
+
+    local total, active, met, blockedCount = #rows, 0, 0, 0
+    for _, row in ipairs(rows) do
+        local st = row.state
+        if st == "blocked" or row.blocked == true then
+            blockedCount = blockedCount + 1
+        elseif st == "met" or (st == nil and row.enabled ~= false and (row.target or 0) > 0 and (row.current or 0) >= (row.target or 0)) then
+            met = met + 1
+        elseif st == "running" or st == "active" or (st == nil and row.enabled ~= false and row.paused ~= true) then
+            active = active + 1
+        end
+    end
+
+    local candidates = {}
+    if type(state.candidates) == "table" then
+        for i = 1, math.min(4, #state.candidates) do
+            candidates[i] = state.candidates[i]
+        end
+    end
+
+    local exceptions = {}
+    local hasReviewException = false
+    if type(state.exceptions) == "table" then
+        for i = 1, math.min(4, #state.exceptions) do
+            local exc = state.exceptions[i]
+            exceptions[i] = exc
+            if exc and exc.canReview == true then
+                hasReviewException = true
+            end
+        end
+    end
+
+    local dispatchedPals = {}
+    if type(state.dispatchedPals) == "table" then
+        for i = 1, math.min(4, #state.dispatchedPals) do
+            dispatchedPals[i] = state.dispatchedPals[i]
+        end
+    end
+
+    local campId = state.campId or "*"
+    local campLabel = state.campLabel
+    if not campLabel or campLabel == "" then
+        if campId == "*" then
+            campLabel = i18n.t(lang, "goal_camp_any")
+        elseif snapshot and snapshot.campById then
+            campLabel = M.campLabel(snapshot, campId)
+        else
+            campLabel = campId
+        end
+    end
+
+    local perPage = 7
+    local pages = state.pages or math.max(1, math.ceil(#rows / perPage))
+    local page = math.max(1, math.min(state.page or 1, pages))
+    local first = state.first or (#rows > 0 and ((page - 1) * perPage + 1) or 1)
+    local last = state.last or math.min(page * perPage, #rows)
+
+    local currentAction = state.currentAction
+    if not currentAction or currentAction == "" then
+        if state.blocked then
+            currentAction = tostring(state.blocked)
+        elseif snapshot and snapshot.incomplete then
+            currentAction = en and "Syncing base inventory..." or "正在同步据点库存..."
+        elseif total == 0 then
+            currentAction = en and "Waiting for goals to be configured." or "尚未设定生产目标，等待配置。"
+        elseif met == total and total > 0 then
+            currentAction = en and "All goals are met and being maintained." or "全部目标已达标维持中。"
+        elseif state.automation then
+            currentAction = en and "Autonomous execution running." or "自主执行运行中。"
+        else
+            currentAction = en and "Autonomous execution is paused." or "自主执行已暂停。"
+        end
+    end
+
+    return {
+        heading = i18n.t(lang, "goal_console_title"),
+        automation = state.automation == true,
+        blocked = state.blocked,
+        status = state.status or (state.blocked and "blocked" or (snapshot and snapshot.incomplete and "syncing" or (state.automation and "running" or "paused"))),
+        campLabel = campLabel,
+        campId = campId,
+        itemLabel = state.itemLabel,
+        itemId = state.itemId,
+        selectedStock = state.selectedStock,
+        selectedCraftable = state.selectedCraftable,
+        selectedPending = state.selectedPending,
+        candidates = candidates,
+        candPage = state.candPage or 1,
+        candPages = state.candPages or 1,
+        totalCandidates = state.totalCandidates or #candidates,
+        dispatchedPals = dispatchedPals,
+        expeditionSummary = state.expeditionSummary,
+        expeditionActionKind = state.expeditionActionKind,
+        autoExpedition = state.autoExpedition == true,
+        selectedException = state.selectedException,
+        searchQuery = state.searchQuery or "",
+        searchDraft = state.searchDraft,
+        forceSearchText = state.forceSearchText == true,
+        targetDraft = state.targetDraft,
+        forceTargetText = state.forceTargetText == true,
+        targetError = state.targetError,
+        rows = rows,
+        exceptions = exceptions,
+        needsReview = (state.needsReview == true) or hasReviewException,
+        currentAction = currentAction,
+        palPlanNote = state.palPlanNote,
+        palAutoDispatch = state.palAutoDispatch ~= false,
+        summary = {
+            total = total,
+            active = active,
+            met = met,
+            blocked = blockedCount,
+        },
+        page = page,
+        pages = pages,
+        first = first,
+        last = last,
+    }
+end
+
 return M

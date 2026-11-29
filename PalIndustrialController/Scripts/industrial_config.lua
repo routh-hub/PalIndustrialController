@@ -5,9 +5,9 @@ local M = {}
 M.modes = { "vanilla_balanced", "automation", "max_efficiency" }
 
 M.modePresets = {
-    vanilla_balanced = { maxBatch = 10, scanSeconds = 10, hysteresisPct = 15 },
-    automation = { maxBatch = 20, scanSeconds = 8, hysteresisPct = 0 },
-    max_efficiency = { maxBatch = 50, scanSeconds = 6, hysteresisPct = 0 },
+    vanilla_balanced = { maxBatch = 9999, scanSeconds = 10, hysteresisPct = 15 },
+    automation = { maxBatch = 9999, scanSeconds = 8, hysteresisPct = 5 },
+    max_efficiency = { maxBatch = 9999, scanSeconds = 6, hysteresisPct = 0 },
 }
 
 M.campRoles = { "general", "mining", "smelting", "manufacturing", "farming" }
@@ -25,6 +25,11 @@ function M.defaults()
         forecastMode = "off",
         workforceOptEnabled = true,
         adaptiveEnabled = true,
+        goalHysteresisPct = 10,
+        palAutoDispatch = true,
+        experimentalRemoteDispatch = false,
+        experimentalPalAutoAssign = false,
+        experimentalAutoExpedition = false,
         campRoles = {},
         disabledStations = {},
     }
@@ -84,6 +89,21 @@ function M.read(path)
                 cfg.workforceOptEnabled = parseBool(value, true)
             elseif key == "adaptiveEnabled" then
                 cfg.adaptiveEnabled = parseBool(value, true)
+            elseif key == "goalHysteresisPct" then
+                local n = tonumber(value)
+                if type(n) == "number" and n == math.floor(n) then
+                    n = math.floor(n)
+                    if n < 0 then n = 0 elseif n > 50 then n = 50 end
+                    cfg.goalHysteresisPct = n
+                end
+            elseif key == "palAutoDispatch" then
+                cfg.palAutoDispatch = parseBool(value, true)
+            elseif key == "experimentalRemoteDispatch" then
+                cfg.experimentalRemoteDispatch = parseBool(value, false)
+            elseif key == "experimentalPalAutoAssign" then
+                cfg.experimentalPalAutoAssign = parseBool(value, false)
+            elseif key == "experimentalAutoExpedition" then
+                cfg.experimentalAutoExpedition = parseBool(value, false)
             else
                 local campId = key:match("^role%.(%x+)$")
                 if campId and validChoice(M.campRoles, value) then
@@ -112,6 +132,11 @@ function M.write(path, cfg)
         "forecastMode\t" .. tostring(cfg.forecastMode or "off"),
         "workforceOptEnabled\t" .. (cfg.workforceOptEnabled ~= false and "1" or "0"),
         "adaptiveEnabled\t" .. (cfg.adaptiveEnabled ~= false and "1" or "0"),
+        "goalHysteresisPct\t" .. tostring(math.max(0, math.min(50, math.floor(tonumber(cfg.goalHysteresisPct) or 10)))),
+        "palAutoDispatch\t" .. (cfg.palAutoDispatch ~= false and "1" or "0"),
+        "experimentalRemoteDispatch\t" .. (cfg.experimentalRemoteDispatch == true and "1" or "0"),
+        "experimentalPalAutoAssign\t" .. (cfg.experimentalPalAutoAssign == true and "1" or "0"),
+        "experimentalAutoExpedition\t" .. (cfg.experimentalAutoExpedition == true and "1" or "0"),
     }
     local roleLines = {}
     for campId, role in pairs(cfg.campRoles or {}) do

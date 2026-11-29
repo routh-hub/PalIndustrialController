@@ -75,15 +75,26 @@ local function campLabel(snapshot, campId)
     return camp.name .. " · " .. short
 end
 
+local function isPalSick(pal)
+    return pal.sick == true or (type(pal.sick) == "number" and pal.sick > 0)
+        or (type(pal.sickType) == "number" and pal.sickType > 0)
+end
+
+local function palSickLabel(pal)
+    local code = type(pal.sickType) == "number" and pal.sickType
+        or (type(pal.sick) == "number" and pal.sick or 0)
+    return sickNames[code] or "生病"
+end
+
 local function isPalUnhealthy(pal)
-    return pal.dead or (pal.sick and pal.sick > 0) or (pal.sanity and pal.sanity < 40)
+    return pal.dead or isPalSick(pal) or (pal.sanity and pal.sanity < 40)
         or (pal.stomachRate and pal.stomachRate < 0.25)
 end
 
 local function palStateTag(pal)
     local tags = {}
     if pal.dead then tags[#tags + 1] = "濒死" end
-    if pal.sick and pal.sick > 0 then tags[#tags + 1] = sickNames[pal.sick] or "生病" end
+    if isPalSick(pal) then tags[#tags + 1] = palSickLabel(pal) end
     if pal.sanity and pal.sanity < 40 then tags[#tags + 1] = ("低SAN(%.0f)"):format(pal.sanity) end
     if pal.stomachRate and pal.stomachRate < 0.25 then tags[#tags + 1] = "饥饿" end
     if pal.sleeping then tags[#tags + 1] = "睡眠中" end
@@ -104,7 +115,7 @@ local function summarizeCamp(workers)
         bySuit = {},
     }
     for _, pal in ipairs(workers) do
-        local sick = pal.dead or (pal.sick and pal.sick > 0)
+        local sick = pal.dead or isPalSick(pal)
         local lowSan = pal.sanity and pal.sanity < 40
         local hungry = pal.stomachRate and pal.stomachRate < 0.25
         if sick then summary.sick = summary.sick + 1 end

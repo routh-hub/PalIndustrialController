@@ -1,5 +1,105 @@
 # 变更日志
 
+## v0.7.0-rc.1（2026-11-29）
+
+- **目标控制台**：两张状态卡片、候选翻页、库存与可造数量、一键设定并执行，以及异常追溯和重试。
+- **开窗与刷新**：移除可触发 UE4SS 布尔返回值封装崩溃的两个 HUD 后置钩子。保留原生输入恢复。配方缓存、远征详情懒加载和手动刷新防抖减少连点扫描。
+- **远征**：启动失败时回滚预选。自动派遣仍默认关闭，完成后到原版远征所领取奖励。
+- **目标存档**：已有据点目标文件时，重载不再把旧版兼容镜像导入成额外的全局目标。
+- **依赖**：移除语音脚本、热键和语音运行环境依赖。
+- **验收**：Lua 静态检查 18/18，自动回归 56/56。隔离存档和维护者实机结果见 [测试报告](docs/TEST_REPORT.md)。原版手动领奖是公开包的发布前调整。
+
+## v0.6.0-rc.3（2026-11-29）
+
+- **本地离线神经网络中文语音引擎（SenseVoice-Small int8 + `sherpa-onnx` v2.0.3）与同音纠偏**：
+  - `voice_daemon.ps1` 升级为双引擎架构：优先使用本地离线神经网络中文 ASR（Alibaba FunASR `SenseVoice-Small int8` + `sherpa-onnx-offline.exe`，实测 5.6 秒中文音频 142ms 完成转写，RTF 0.025，开启 `--sense-voice-use-itn=true` 自动规范数字，采用相对路径 + `WorkingDirectory` 兼容中文目录，并发异步排空 `stdout`/`stderr` 杜绝管道死锁）；内置纯 C# `winmm.dll` 16kHz 麦克风录音器（非托管 `Marshal.AllocHGlobal` `WAVEHDR` 零 GC 移动风险、单次 prepare 复用缓冲、自适应噪声底噪 VAD、250ms 预录防吞首字与总时长熔断）；未安装 `asr\` 时平滑回退 Windows `System.Speech`。
+  - `industrial_voice.lua` 新增上下文安全的帕鲁中文同音短语纠偏（如 `六棱晶定` / `帕路金属定` / `素刚` / `启东` / `暂定`，同时保持 `钉子` / `木炭` / `碳纤维` / `冷冻器官` 零误撞）并拆分精确优先两轮匹配。
+- **帕鲁远征所全链路调配与领奖闭环**：
+  - [industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua) 升级 `readExpeditions` 联表读取 `UPalUIMapObjectCharacterTeamMissionModel`（获取已解锁远征任务列表及 `RewardStaticItemIds` 掉落表与剩余时间）、新增 `collectExpeditionRewards`（校验实际 `StackCount` 差值并支持跨多箱溢出入库，清空后触发原版状态 `3 -> 1`）与双路径 `startExpedition`（优先 `uiModel:RequestSelectMission` + `RequestSelectAuto` + `CanStartMission` + `RequestStartMission`，无 `uiModel` 时回退 `_ServerInternal` 且验证 `State == 2`）。
+  - [industrial_workforce_opt.lua](PalIndustrialController/Scripts/industrial_workforce_opt.lua) 新增确定性 `selectExpeditionMission`：按缺料数量与是否缺本地采集点（非本地原料 2x 权重）自动匹配最佳已解锁远征任务。
+  - [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua)、[industrial_dashboard.lua](PalIndustrialController/Scripts/industrial_dashboard.lua)、[industrial_i18n.lua](PalIndustrialController/Scripts/industrial_i18n.lua) 与 [main.lua](PalIndustrialController/Scripts/main.lua) 在目标控制台右侧新增独立开关 **「远征自动：开/关」**（`toggleAutoExpedition`，不再受 `palAutoDispatch` 关停阻塞）与一键 **「▶ 立即派远征 / 🎁 领远征奖励」**（`runExpeditionNow`）。
+- **验证状态（L1–L3 全通 + 语音守护双轮压力烟测通过，游戏内实机待验收）**：
+  - L1：21 个 MOD 文件（`DEPLOY_SHA256_DIFF=0`）+ 5 个本地 SenseVoice 运行文件已部署至游戏 MOD 目录。
+  - L2：19/19 Lua + 2/2 PS1 0 语法错误；独立只读 `team-reviewer` 首轮拦截 **3 P0 + 3 P1 + 4 P2**（非托管 `WAVEHDR` 钉住、prepare-once 生命周期、异步 stdout/stderr 排空、跨箱领奖校验、远征调度解耦与同音短语防碰撞），已全部修复复验。
+  - L3：[tests/run.lua](tests/run.lua) **58 / 58** 回归用例全绿。
+  - L4：本地 `SenseVoice-Small int8` 中文音频基准 142ms 准确转写，且新 `PalMicRecorder` + `voice_daemon.ps1` 已通过连续多轮无黑窗 File-IPC 烟测；隔离存档实机测试进行中。
+
+## v0.6.0-rc.2（2026-11-29）
+
+- **纯 File-IPC 零黑窗离线中文语音桥**：
+  - 新增 `voice_daemon.ps1`（纯 ASCII 源码，运行时 UTF-8 Base64 解码中文语法避免 Windows PowerShell 5.1 CP936/CP1252 乱码或语法错；`Local\PalIndustrialControllerVoiceDaemon` 单实例互斥；`File.Replace` 原子写心跳与识别结果；识别前后刷新心跳）与 `Start-VoiceBridge.vbs`（`WshShell.Run ..., 0, False` 无窗口启动）。
+  - `industrial_voice.lua` 彻底移除 `io.popen` / `os.execute` 与遗留编码辅助函数，改为 `isDaemonAlive`（20 秒容差）+ 原子 `requestListen`；[main.lua](PalIndustrialController/Scripts/main.lua) 缓存词表签名，仅在物品变化时重写 `voice-vocab.tsv` 避免重复编译 SRGS 语法。
+- **一步「▶ 设定并执行」与全量多页搜索**：
+  - [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua)、[industrial_i18n.lua](PalIndustrialController/Scripts/industrial_i18n.lua) 与 [main.lua](PalIndustrialController/Scripts/main.lua) 将主按钮合并为 **「▶ 设定并执行」**（`goalAddAndStart`，语音下单与 `F4` 同样直达），一键保存目标、开启自主执行并立即触发首轮扫描、下单与帕鲁调度；保留次级「⏸ 暂停执行 / ▶ 继续执行」按钮。
+  - [main.lua](PalIndustrialController/Scripts/main.lua)、[industrial_dashboard.lua](PalIndustrialController/Scripts/industrial_dashboard.lua) 与 [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua) 实现搜索候选项全量分页（`[‹] 1/N [›]`，每页 4 项带 `存X/可造Y`），不再截断在第 1 页。
+- **警戒红异常点击追溯与解决路径弹窗**：
+  - [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua) 与 [main.lua](PalIndustrialController/Scripts/main.lua) 将右侧警戒红异常卡片升级为可点击按钮（`inspectException`），打开 **「异常订单追溯与解决路径」** 模态层（池化渲染 0 `ClearChildren`，`excModalActive` 完全隔离背景点击与快捷键，`Esc` 优先关闭弹窗）；展示完整受阻目标/订单摘要、原料与基地采集点/远征所诊断、1-2-3 解决路径，以及 **「↻ 立即重规划并重试」**（同步重置 `rejected`、`orderProgressTrack`、`goalDiagnostics`、`stallDiagnostics`、`stationFailCount`/`stationFailUntil` 与 `expeditionAt`）与快捷跳转按钮。
+- **采集派工、远征所受控原语与熔炉防抖冷却**：
+  - [industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua) 完善矿产/原油采集点工种推断与扫描日志（`gatherers`/`expeditions` 计数），并新增默认关闭的受控原语 `game.startExpedition`（门控于 `cfg.experimentalAutoExpedition == true` + 权威端 + `State == 1` + `TargetMissionId` + 执行后确认 `State == 2`）。
+  - [industrial_workforce_opt.lua](PalIndustrialController/Scripts/industrial_workforce_opt.lua) 为单设备连续 2 次 `assignment_lost` 增加 180 秒冷却（`stationFailUntil`）且按单 tick `failedStationsThisTick` 隔离多工位采集点，解决熔炉周期性派工失败抖动。
+- **验证状态（L1–L3 全通 + L4 隔离加载与语音 File-IPC 实测通过，完整游戏内交互待验收）**：
+  - L1：18 Lua + 2 PS1 + `Start-VoiceBridge.vbs`（共 21 文件）同步部署，**`DEPLOY_SHA256_DIFF=0`**。
+  - L2：**19 / 19** Lua 文件通过 `luac54 -p`（0 错误），**2 / 2** PS1 通过 PowerShell AST（0 错误），独立 `team-reviewer` 审查发现 **3 P1 + 4 P2 + 5 P3** 已全部修复闭环。
+  - L3：[tests/run.lua](tests/run.lua) **57 / 57** 回归用例全绿（含 4 项 `v0.6.0-rc.2` 专项回归）。
+  - L4：2026-11-29 实测无黑窗 `Start-VoiceBridge.vbs` / `voice_daemon.ps1` File-IPC 端到端闭环（心跳 `1795961514 -> 1795961517`，触发 2s 静默识别正常返回 `empty`，0 黑窗/0 报错）；隔离存档 `Palworld-Win64-Shipping.exe`（PID `7204`，`-UserDir=...\PalIndustrialP0Acceptance`）启动加载 `[PalIndustrialController] Loaded v0.6.0-rc.2`（0 Lua 报错）；实机游戏内交互体验待玩家核验。
+
+## v0.6.0-rc.1（2026-11-29）
+
+- **递归可造量显示与不设上限单次下单**：
+  - [industrial_planner.lua](PalIndustrialController/Scripts/industrial_planner.lua) 新增纯 Lua、零突变、防循环且带节点预算（512）的 `planner.maxCraftable(snapshot, itemId)`，精确折算共享上游原料后当前可造总量；目标控制台候选芯片与已选物品栏直接展示 `存X/可造Y`（已选栏同时显示在制数）。
+  - [industrial_config.lua](PalIndustrialController/Scripts/industrial_config.lua)、[industrial_planner.lua](PalIndustrialController/Scripts/industrial_planner.lua) 与 [industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua) 解除单次 20 个下单上限（`maxBatch = 9999` / `unlimitedBatch = true`），`prepareOrder` 按原生 `CalcMaxProductableNum()` 与 `GetProductNum()` 自动钳制最大可接受批量并同步至任务日志，防止超限拒单或数量失真。
+- **缺原料自动采集派工、远征所只读态势与已派遣帕鲁状态列表**：
+  - [industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua) 新增 `snapshot.gatherers`（扫描 `UPalMapObjectProductItemModel` 精准读取 `ProductItemId` 与工作节点）及只读 `snapshot.expeditions`（扫描 `UPalMapObjectCharacterTeamMissionModel` 远征所就绪/进行中/待领奖状态；未实机验收的远征自动发车保持默认关闭 `experimentalAutoExpedition = false`）。
+  - [industrial_planner.lua](PalIndustrialController/Scripts/industrial_planner.lua) 新增考虑目标保底预留的 `collectMissingMaterials`；[industrial_workforce_opt.lua](PalIndustrialController/Scripts/industrial_workforce_opt.lua) 在 `dispatchPlan` 中自动将空闲合格帕鲁派往紧缺原料对应的矿场/伐木场/采集设施，并在原料满足后自动释放（`material_satisfied`），同时修复 `assignment_lost` 对在岗帕鲁（`st.assignedPalIds`）的误判。
+  - [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua)、[industrial_dashboard.lua](PalIndustrialController/Scripts/industrial_dashboard.lua) 与 [main.lua](PalIndustrialController/Scripts/main.lua) 将目标控制台右侧升级为三卡片布局：**自主执行状态**、**已派遣帕鲁状态**（最多 4 条实时帕鲁名/设备或采集目标/工种等级/SAN/状态 + 远征所摘要）及 **警戒红异常提示**。
+- **警戒红异常、按目标持久异常与 90 秒生产停滞检测**：
+  - [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua) 新增警戒红配色（`danger` / `dangerBg` / `dangerBorder` / `barRed`）覆盖所有异常卡片、受阻目标行、进度条与输入错误提示。
+  - [industrial_planner.lua](PalIndustrialController/Scripts/industrial_planner.lua)、[industrial_goal.lua](PalIndustrialController/Scripts/industrial_goal.lua) 与 [main.lua](PalIndustrialController/Scripts/main.lua) 改为按目标独立维护 `goalRuntime.goalDiagnostics`（新目标开始生产不会再覆盖/隐藏旧目标的异常提示，暂停/删除时自动清理），并新增 0.01% 精度、按据点隔离的 90 秒生产停滞报红检测（`updateOrderStalls`）。
+- **本地离线中文语音输入（免打字）与刷新卡顿优化**：
+  - 新增 `industrial_voice.lua` 与 `voice_listen.ps1`：调用本机 Windows 自带离线中文识别引擎（`System.Speech` `zh-CN`）+ 动态物品词表语法 + 听写兜底，支持目标控制台「🎤 语音」按钮与 `F6` 快捷键说出“精炼金属锭 一千 / 金属锭 / 启动 / 暂停 / 刷新”直接设定目标或控制启停；采用每会话独立结果文件、`ExecuteAsync` 异步拉起防卡顿、文本框聚焦免丢弃轮询及安全引号转义。
+  - [industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua) 为配方解锁检查增加 60 秒 TTL 缓存（按世界+玩家键控，点击「刷新库存」或打开面板时立即失效重查新解锁科技），降低常规刷新卡顿。
+- **验证状态（L1–L3 已通过，L4 待实机验证）**：
+  - L1：18 个 Lua 模块 + `voice_listen.ps1` 已同步部署至游戏 MOD 目录，**`DEPLOY_SHA256_DIFF=0`**。
+  - L2：**19 / 19** Lua 文件通过 `luac54 -p`（0 错误），`voice_listen.ps1` 通过 PowerShell AST 语法检查（0 错误）；独立只读 `team-reviewer` 审查发现 4 P1 + 4 P2 + 3 P3，已全部修复并补充回归测试（注：因独立子智能体 429 额度耗尽，修复后复审由主会话逐条对照源码核验闭环）。
+  - L3：[tests/run.lua](tests/run.lua) **53 / 53** 回归用例全绿（47 项既有回归 + 6 项 `v0.6.0-rc.1` 专项与审查修复回归）。
+  - L4：`v0.5.0-rc.2` 此前已完成 15 分钟隔离存档实测（PID `37728`，0 崩溃、0 Lua 报错）；`v0.6.0-rc.1` 新特性（可造量显示、大批量下单、采集派工、红色异常与本地语音）待在隔离存档实机验收。
+
+## v0.5.0-rc.2（2026-11-29）
+
+- **安全全公会在岗帕鲁实时读取（`scanLiveWorkers`）**：
+  - [industrial_workforce.lua](PalIndustrialController/Scripts/industrial_workforce.lua) 新增 `scanLiveWorkers`：通过 `FindAllOf("PalBaseCampWorkerDirector")`（仅读取 `BaseCampId` 与 `CharacterContainer.ID.ID`）联表 `FindAllOf("PalIndividualCharacterParameter")`（`SaveParameter.SlotId.ContainerId.ID`），并读取 `PalWorkBase.AssignRepInfoArray.Items` 完成权威跨据点 `isFixed`/`fixedWorkId` 判定。
+  - 全程零调用 `SlotArray`、`GetHandle()`、`TryGetIndividualParameter()`、`MonsterParameterDataTable:ForEachRow` 及 `PalPlayerDataPalStorage` 遍历，彻底规避 UE4SS `2281fa31` 原生 C++ 崩溃风险。
+  - 准确提取解包后的 `PassiveSkillList`、真实 `GetWorkSuitabilityRankWithCharacterRank`、真实 `GetCraftSpeed_withBuff_WorkSuitability`、SAN/饱食/生病/睡眠/夜行/远征状态及监控台 `WorkSuitabilityOptionInfo.OffWorkSuitabilityList`。
+- **实机打通的自主帕鲁派工与完工释放**：
+  - [industrial_config.lua](PalIndustrialController/Scripts/industrial_config.lua)、[industrial_dashboard.lua](PalIndustrialController/Scripts/industrial_dashboard.lua)、[industrial_i18n.lua](PalIndustrialController/Scripts/industrial_i18n.lua) 与 [main.lua](PalIndustrialController/Scripts/main.lua) 新增 `cfg.palAutoDispatch = true`（默认开启），支持在目标控制台右上角卡片一键点击 **「帕鲁自动调度：开 / 关」**（`togglePalAutoDispatch`）切换；同时保持未实机验证的 `experimentalRemoteDispatch = false` 与 `experimentalPalAutoAssign = false` 严格默认关闭。
+  - [industrial_workforce_opt.lua](PalIndustrialController/Scripts/industrial_workforce_opt.lua)（`dispatchPlan`）、[industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua)（`assignWorker` / `unassignWorker`）与 [main.lua](PalIndustrialController/Scripts/main.lua)（`runPalAutoDispatch`）通过 L4 实证打通的 `UPalNetworkBaseCampComponent:RequestFixedAssignWorkInBaseCamp_ToServer`（深拷贝纯 Lua 结构体）自动将综合速度最快的合格空闲帕鲁指派至当前活跃且无人值守的生产设备。
+  - 严格保护：玩家手动固定指派的帕鲁（`isFixed == true`）、监控台禁用工种（`OffWorkSuitabilityList`）、正在其他活跃生产设备工作的帕鲁（`st.assignedPalIds`）、连续核心基建帕鲁（`4` 发电 / `11` 冷却 / `13` 牧场）、已禁用设备及冲突自动化 MOD（检测到 `PalWorkPriority` / `PalAutoAssign` / `AutoBaseManager` 自动锁定只读）。
+  - 自动释放与状态调和：设备完工（`idle` / `queueCount == 0`）、帕鲁生病/低 SAN/饥饿/睡眠、自动生产暂停（手动、`blocked` 或异常）或用户关闭「帕鲁自动调度」开关时，自动调用 `RequestUnassignWorkInBaseCamp_ToServer` 释放 MOD 托管帕鲁；自动调和过期 `workId` 与玩家手动接管（`skipRpc = true`），不干扰玩家手动操作。
+- **设备运行时与顾问兼容加固**：
+  - [industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua) 修正 `inferSuitabilityFromMaster` 匹配顺序（`ElectricCooler -> 11`、`ElectricFurnace -> 1`、`Medicine -> 10` 优先于 `Electric -> 4`），升级 `readStationRuntime` 采集 `workId`/`workGuid`/`workState`/`assignableFixedType`/`maxWorkers` 及 `AssignRepInfoArray.Items`（`assignedWorkers`、`fixedWorkers`、`assignedPalIds`、`fixedPalIds`）。
+  - [industrial_advisor.lua](PalIndustrialController/Scripts/industrial_advisor.lua) 加固生病字段兼容，同时支持布尔 `pal.sick` + 数值 `pal.sickType` 与旧版数值 `pal.sick`。
+- **验证状态（L1–L3 全通 + L4 底层读写原语实测通过，完整端到端待测）**：
+  - L1：17 个 Lua 模块与 `tests/run.lua` 落盘并同步部署（`DEPLOY_SHA256_DIFF=0`），临时探针 MOD `PalIndustrialPalProbe` 已清理移除。
+  - L2：**18 / 18** 个 Lua 文件通过 `luac54 -p`（0 错误）；新增 SDK 符号已在 `CXXHeaderDump/Pal.hpp` / `Pal_enums.hpp` 核验；独立只读 `team-reviewer` 首轮拦截 3 P1 + 3 P2 + 4 P3，全部修复后复审给出 **`APPROVE`**。
+  - L3：[tests/run.lua](tests/run.lua) **47 / 47** 用例全绿（42 项既有回归 + 5 项 `v0.5.0-rc.2` 实时帕鲁读取、自动派工与完工释放、防抢占基建与在制设备、玩家改派同步、开关与零重叠回归）。
+  - L4：**底层读写原语隔离实测通过**（2026-11-29 进程 PID `10692`，安全枚举 3 个据点 **17 只在岗帕鲁**并完成 `StationDeforest2_0` 指派→`onWork=true, onWorkFixed=true`→解派→`onWork=false, onWorkFixed=false` 闭环，0 崩溃、0 Lua 报错）；`v0.5.0-rc.2` 完整端到端联调验收待运行游戏执行，详见 [测试报告](docs/TEST_REPORT.md)。
+
+## v0.5.0-rc.1（2026-11-29）
+
+- **目标驱动式自主工业核心（Goal-Driven Autonomous Engine）**：
+  - 新增纯 Lua 模块 [industrial_goal.lua](PalIndustrialController/Scripts/industrial_goal.lua)（全项目增至 **17 个 Lua 模块**）：支持按据点独立持久化生产目标（`goals-<profile>.tsv`，表头 `PalIndustrialGoals\t1`），采用原子写入 + `.previous` 自动回退 + 损坏 fail-closed 保护，并向后兼容合并旧版 `targets-<profile>.tsv`。
+  - 实现带滞回区间的目标自动维持（默认 `goalHysteresisPct = 10`：达标自动停止补货，库存跌破滞回阈值后自动恢复生产）、连续失败 3 次触发的有界指数退避（`15s -> 30s -> 60s`）以及活跃目标工种需求权重输出。
+- **跨据点余量优先调拨与防超产规划**：
+  - [industrial_planner.lua](PalIndustrialController/Scripts/industrial_planner.lua) 新增 `planner.nextForGoals`（100% 保持原有 `planner.next` 向后兼容）：优先使用目标据点现有库存；其次从其他据点调拨超出其自身活跃目标预留的真实余量；在计算本地生产需求前扣除可调拨余量，防止玩家站在来源据点时重复触发本地超产，并递归规划上游原料生产。
+- **确定性帕鲁调度与实验性 SDK 默认关闭隔离**：
+  - [industrial_workforce_opt.lua](PalIndustrialController/Scripts/industrial_workforce_opt.lua) 新增基于 `goalDemands` 需求权重的确定性帕鲁调度，计入被动词条加成（`CraftSpeed_up2`、`PAL_CorporateSlave`、`CraftSpeed_up1`、`Nocturnal` 夜间作业），严格遵守 `OffWorkSuitabilityList` 岗位锁与健康/SAN/饱食度守卫，并新增 `previewOnly` 模式确保 UI 重绘不会推进驻留冷却。
+  - [industrial_config.lua](PalIndustrialController/Scripts/industrial_config.lua) 与 [industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua) 核验 `CXXHeaderDump/Pal.hpp` 精确签名（`UPalUIConvertItemModel` `Pal.hpp:35965`、`UPalNetworkItemComponent::RequestMoveToContainer_ToServer` `Pal.hpp:30379`、`UPalNetworkTransmitter::GetBaseCamp()` `Pal.hpp:12442`、`UPalNetworkBaseCampComponent::RequestFixedAssignWorkInBaseCamp_ToServer` `Pal.hpp:30175`）；`experimentalRemoteDispatch = false` 与 `experimentalPalAutoAssign = false` 均严格**默认关闭**并隔离于 `pcall` 及权限/安全检查之后，零调用 UE4SS `2281fa31` 禁用高危崩溃接口。
+- **极简「目标控制台」首屏与七页高级管理双视图**：
+  - [industrial_dashboard.lua](PalIndustrialController/Scripts/industrial_dashboard.lua)、[industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua)、[industrial_i18n.lua](PalIndustrialController/Scripts/industrial_i18n.lua) 与 [main.lua](PalIndustrialController/Scripts/main.lua) 重构 `Ctrl+F10` 默认首屏为极简 **目标控制台（Goal Console）**：包含目标据点、目标物品（复用池化 `searchBox` + 4 个快捷推荐芯片）、目标数量（复用池化 `targetBox` + `-10 / +10 / +100`）、启停自主执行、活跃目标与进度条、执行状态及精简可执行异常提示。
+  - 一键点击 **「高级管理 ▸」** 进入完整七页管理界面（总览 / 库存 / 生产 / 物流 / 帕鲁顾问 / 趋势 / 设置），顶栏点击 **「← 目标控制台」** 无缝返回；完整保留 `1720×940` 冰青半透明科幻玻璃 HUD、零 `ClearChildren`/重建控件池、CommonUI/游戏按键隔离与中文 IME 输入防护。
+- **验证状态（L1–L3 已通过，L4 待实机验证）**：
+  - 17 个 Lua 模块与 `tests/run.lua` 已落盘并同步部署（`DEPLOY_SHA256_DIFF=0`）；**18 / 18** Lua 文件通过 `luac54 -p` 语法检查（0 错误）；独立只读审查员（`team-reviewer`）复审给出 **`APPROVE`**；`tests/run.lua` **42 / 42** 回归用例全部通过（34 项既有回归 + 8 项 `v0.5.0-rc.1` 专项回归）；L4 隔离存档实机 4 项验收待运行 Palworld 执行，详见 [测试报告](docs/TEST_REPORT.md)。
+
 ## v0.4.0-rc.3
 
 - **冰青半透明科幻玻璃 HUD 与顶栏操作升级**：

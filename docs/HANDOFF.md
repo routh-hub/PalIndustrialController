@@ -1,113 +1,112 @@
-# PalIndustrialController 开发交接（v0.4.0-rc.3）
+# PalIndustrialController 开发交接（v0.7.0-rc.1 → Codex 接手）
 
-> 更新时间：2026-11-29（UTC+8）
+## Codex 接手记录（2026-11-29）
+
+- `main` 基线 `08cf655`。保留工作区已有改动。崩溃修复改动在 `PalIndustrialController/Scripts/main.lua`、`industrial_panel.lua` 和 `industrial_i18n.lua`。
+- 原始转储的 GameThread 在 `UE4SS.dll+0xc215c3` 读取 `[rax+8]` 时发生异常，`rax=0x98`。调用链经 `LuaType::push_boolproperty` 进入 native post-hook 的返回值封装。调用方 MapCollectablesNative 的 `0x870dd` 帧返回自 `ProcessEvent`，传入的 UFunction 由该模块解析为 `/Script/Pal.PalHUDService:IsAnyOverlayUIActive`。隔离诊断运行完成了全部四段扫描与首帧绘制。
+- 移除了 `PalHUDService` 和 `PalHUDInGame` 的两个布尔返回值钩子。使用现有的 CommonUI／控制器／Pawn 输入隔离，关窗时直接读取原生 HUD 状态。两处游戏字体显示为替换字符的箭头改用 `>`，暂停按钮使用纯文字。未修改 UE4SS 或其他 MOD。
+- 部署 17 个脚本，`DEPLOY_SHA256_DIFF=0`。静态检查 18/18，Lua 回归 56/56，独立审查通过。实机证据见 [测试报告](TEST_REPORT.md) 的 Codex 接手记录。
+
+发布前复核发现自动领奖绕过任务日志和双端核验，公开包移除该调拨路径，改为原版远征所手动领取。维护者随后确认实机使用及开源授权。
+
+以下为历史交接与崩溃现场记录。
+
+> 更新时间：2026-11-29 23:20（UTC+8）
 >
-> `v0.4.0-rc.3` 基于 `bca74a5`，最终候选脚本已部署，`DEPLOY_SHA256_DIFF=0`。
+> **当前状态一句话总结**：`v0.7.0-rc.1` 已完成 **彻底删除语音功能、修复远征选帕鲁致终端帕鲁置灰锁死、重构刷新性能与连点防崩、第一性原理极简 2 卡片目标控制台 UI**，并已通过 L1 部署一致（17 个纯 Lua 模块，`DEPLOY_SHA256_DIFF=0`）、L2 静态检查（18/18 `luac54 -p` 0 错误）与独立审查修复闭环、L3 自动回归（**56 / 56 全绿**）。
+>
+> **⚠️ P0 阻塞问题（L4 未通过）**：隔离存档实测加载 `v0.7.0-rc.1` 正常（0 加载报错），但**按下 `Ctrl+F10` 打开面板瞬间发生 UE4SS 原生崩溃**（`EXCEPTION_ACCESS_VIOLATION reading address 0x00000000000000a0`）。Codex 接手后**首要任务是定位并修复该开窗崩溃**，随后完成 `v0.7.0-rc.1` L4 隔离实机验收。
 
 ---
 
-2026-11-29 隔离实测通过大屏库存、顾问策略、中文候选点选、Esc 关窗与原版背包叠加验收。实机发现的顾问文案截断和设置页缺字已修复并复测。独立审查发现的配方缓存与输入计数问题已修复，最终部署通过 17 项语法检查和 34 项回归。L4 证据见 [测试报告](TEST_REPORT.md) 第 3 节 D。
+## 1. P0 阻塞崩溃现场与高价值定位线索（优先排查）
 
-## 1. 当前架构与全部模块清单（16 个 Lua 模块）
-
-目录结构严格保持原样（`PalIndustrialController/enabled.txt` + `PalIndustrialController/Scripts/*.lua`），禁止迁目录或重写稳定核心：
-
-| 文件 | 阶段 | 职责与当前状态 |
-| --- | --- | --- |
-| `main.lua` | P0–P3 | UE4SS 入口、安全组合键（已移除裸方向键/`Home`/`PgUp`/`PgDn` 与底层 `Key.RETURN`）、`fromMouse` + 输入框聚焦白名单、`Esc` 先失焦再关窗、`searchDraft` 保留、8 秒扫描仅在 `automation == true` 时触发、`pcall` 模块故障隔离、v2 任务日志与人工核验接管 |
-| `industrial_game.lua` | P0 | 动态据点/普通仓库/配方设备快照、共享配方解锁检查、供电与路径采集、本地下单预检、跨据点双端核验调拨 |
-| `industrial_planner.lua` | P0/P3 | 纯 Lua 递归供应链规划、保底库存守恒、滞回区间、据点分工、禁用设备过滤、备选路径与精准诊断 |
-| `industrial_journal.lua` | P0 | v1/v2 任务日志原子持久化、人工核验（`?`）跨重启保留、拓扑变更与超时 fail-closed |
-| `industrial_config.lua` | P0 | 按存档/公会原子持久化运行模式、滞回、据点角色、禁用设备与 P1–P3 开关 |
-| `industrial_panel.lua` | P2/v0.4 | `1720×940` 冰青半透明科幻玻璃 HUD（无复杂背景底图）、真实 `UButton`/`EditableTextBox`、顶栏「刷新库存」+「✕ 关闭」、四级 PC 解析 + 双 Pawn 去重 `suppressGameplay`/`releaseInput`、UE5.1 5 参 `SetInputMode_GameAndUIEx`、IME 防穿透 + 模态隔离、`clearTextFocus`、非法 UTF-8 兜底、多页上限回写 |
-| `industrial_dashboard.lua` | P2/v0.4 | 7 页视图（首页 Hero + 4 KPI + 队列 + 关键资源、库存、生产作业、据点调拨、帕鲁顾问、库存趋势、设置） |
-| `industrial_workforce.lua` | P1 | **安全只读降级**：已彻底剥离所有高危容器/槽位与 `MonsterParameterDataTable:ForEachRow` 遍历；`M.scan` 纯 Lua 返回内置基线 + `readable = false`；保留同类 MOD 冲突探测 |
-| `industrial_advisor.lua` | P1 | 纯 Lua 瓶颈因果链、严格隔离非劳动力与劳动力、安全模式内置基线文案、3 种策略与折叠式高级培养 |
-| `industrial_workforce_opt.lua` | P2 | 尊重 `OffWorkSuitabilityList` 与 120s 冷却的岗位优化建议，检测到同类 MOD 自动锁定只读 |
-| `industrial_history.lua` | P2 | 有界连续库存采样（30 样本 / 128 物品）、实测产出/消耗速率与设备利用率 |
-| `industrial_forecast.lua` | P2 | 默认关闭的 EWMA 需求预测（保底/上限钳制与可信度标注） |
-| `industrial_i18n.lua` | P2 | `zh-CN` / `en-US` 双语字典 |
-| `industrial_simulator.lua` | P3 | 只读 What-If 模拟、多据点全局发展规划与有界自适应反馈 |
-| `industrial_blueprint.lua` | P3 | `Ctrl+F8`（设置页）导出 `PalIndustrialBlueprint\t1` 与 fail-closed 导入 |
-| `industrial_api.lua` | P3 | `_G.PalIndustrialControllerAPI`（`v1.0.0`）故障隔离扩展接口 |
+- **复现时间**：`2026-11-29 23:18:10`
+- **隔离存档进程**：`Palworld-Win64-Shipping.exe`（PID `15960`，`-UserDir="%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"`）
+- **崩溃目录**：`%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance\Saved\Crashes\<崩溃目录>`
+- **UE4SS 日志**：`<Palworld>\Mods\NativeMods\UE4SS\UE4SS.log`
+- **异常签名**：
+  - `Unhandled Exception: EXCEPTION_ACCESS_VIOLATION reading address 0x00000000000000a0`
+  - 调用栈：`UE4SS + c215c3 -> c130fc -> 29220e -> 28efda -> 2a5fd0 -> 2a6719 -> 2a5b6e -> 2dc323 -> 45d4dd -> 45e105 -> Palworld-Win64-Shipping + ...`
+- **关键线索（务必优先核对）**：
+  1. **日志断在扫描完成前**：`UE4SS.log` 在 `23:17:49` 加载完成 `[PalIndustrialController] Loaded v0.7.0-rc.1` 后无新输出；`23:18:10` 玩家按 `Ctrl+F10` 时，**连 `Manual inventory scan elapsed=...` 都未打印就已崩溃**。说明崩溃发生在 `handle("toggle")` 执行早期——极可能在 `game.player()` / `game.snapshot(context)`（`readStorage` / `readStations` / `readGatherers` / `readExpeditions`）内部，或 `panel.render` 中某 UMG 调用（若 `toggle` 先创建/渲染或首帧触发）。
+  2. **偏移量 `0x00A0` 精准线索**：地址 `0x00000000000000a0` 是典型的 **空指针 + `0xA0` 成员解引用**。在 `<Palworld>\Mods\NativeMods\UE4SS\CXXHeaderDump\Pal.hpp` 中，`UPalMapObjectConcreteModelBase::InstanceId`（`FGuid`）偏移量正好是 **`0x00A0`**。重点检查：
+     - `industrial_game.lua`：`readStations`（新增 `stationRecipesCache`）、`readExpeditions`（`v0.7.0-rc.1` 新重构的轻量读取路径）、`readGatherers`、`readStorage` 中任何对 `model` / `concreteModel` / `InstanceId` / `GetInstanceId()` / `FindAllOf` 元素未校验 `IsValid()` 或访问无效 C++ 对象的路径；
+     - `industrial_panel.lua`：`v0.7.0-rc.1` 精简控件池（`drawGoalConsole`、`buildWindow`、`setVisible`、`clearTextFocus`、`ensureWidgets` 等）中是否访问了已移除/为 `nil`/无效的控件句柄；
+     - `main.lua`：`toggle` / `refresh` / `refreshing` 锁逻辑变化。
+  3. **基线对照**：上一版 `v0.6.0-rc.3` 在同一隔离存档中 **`Ctrl+F10` 开窗正常**（`22:56:03` 正常打开与操作，直到连续狂点刷新约 20 次才触发旧的 `GetSelectableMissionInfos` 崩溃 `<崩溃目录>`）。因此重点排查 `v0.6.0-rc.3 -> v0.7.0-rc.1` 改动的代码即可快速定位（可用临时打点日志逐段隔离 `toggle` → `snapshot` → `render`）。
 
 ---
 
-## 2. 关键技术决策与硬性禁区（新对话必须遵守）
+## 2. v0.7.0-rc.1 已完成改动与模块现状（17 个纯 Lua 模块）
 
-1. **禁止触发 UE4SS Experimental `2281fa31` 原生 C++ 崩溃的接口**：
-   - 严禁调用 `MonsterParameterDataTable:ForEachRow`；
-   - 严禁遍历空/未同步槽位的 `PalPlayerDataPalStorage.TargetContainer.SlotArray` 与 `WorkerDirector.CharacterContainer` 槽位句柄（`slot:GetHandle():TryGetIndividualParameter()`）；
-   - 新增任何游戏引擎 API 必须先在 `E:\Steam1\steamapps\common\Palworld\Mods\NativeMods\UE4SS\CXXHeaderDump\Pal.hpp` / `Pal_enums.hpp` / `UMG.hpp` 中核实精确签名与参数个数（例如 UE5.1 `SetInputMode_GameAndUIEx` 为 **5 参数**）。
-2. **输入隔离与中文 IME 保护决策**：
-   - 打开面板时通过 `suppressGameplay` 成对控制 `SetIgnoreMoveInput` / `SetIgnoreLookInput` / `pc:DisableInput` / `pawn:DisableInput` / `pawn:SetDisablePlayerInput(FName("PalIndustrialController"), true)`，并缓存 `suppressedPcPath` / `suppressedPawnPath` 脱离 `game.player()` 强依赖，避免死亡、换坐骑或切图锁死；
-   - 绝不在非 GameThread（`RegisterKeyBind` 回调）访问任何 UObject/UMG；绝不劫持 `Key.RETURN` 或裸方向键；文本框聚焦时键盘快捷键走白名单拦截（`fromMouse` 放行鼠标点击）；`hitTest()` 在 `isTextFocused()` 时仅采信 `IsPressed() == true` 防 IME 候选框穿透；
-   - `LoopAsync(8000)` 仅在 `automation == true` 时调度，且库存页/文本框聚焦/编辑弹窗期间跳过 UI 重绘。
-3. **视觉风格约定**：保持冰青半透明科幻玻璃 HUD 风格（参照用户确认的青蓝配色与 3 行首页布局，**不加复杂背景底图**），鼠标点选为主，不在主界面堆砌大段快捷键说明。
-4. **存档与备份红线**：
-   - 隔离测试目录固定为 `-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"`（世界 `0F9F4305C0D44909BE7642DAA3401981`）；重启游戏前必须确认 Steam 进程已就绪并通过 `-applaunch 1623730 -UserDir="..."` 拉起，实测前核对 `Win32_Process` 命令行；
-   - 严禁覆盖原始备份 `E:\Steam1\steamapps\common\Palworld\Mods\NativeMods\UE4SS\PalIndustrialController-original-before-p0-acceptance` 及 `PalIndustrialController-backup-before-v040rc2`。
+所有更改当前处于**未提交（uncommitted）**工作区状态（包含 `v0.5.0-rc.1` 至 `v0.7.0-rc.1` 全部迭代），且已镜像部署至 `<Palworld>\Mods\NativeMods\UE4SS\Mods\PalIndustrialController\Scripts\`（`DEPLOY_LUA=17`，`DEPLOY_SHA256_DIFF=0`）。
+
+### 本轮（v0.7.0-rc.1）已完成修复
+1. **语音功能彻底删除**：
+   - 已从仓库与部署目录删除 `industrial_voice.lua`、`voice_listen.ps1`、`voice_daemon.ps1`、`Start-VoiceBridge.vbs`、部署目录 `asr/`、临时 `voice-*` 文件及 `.local/asr/`；
+   - `main.lua`、`industrial_panel.lua`、`industrial_dashboard.lua`、`industrial_i18n.lua`、`tests/run.lua`、`README.md`、`CHANGELOG.md` 中所有语音代码、`F6` 热键、UI 按钮与语音测试已清除；后台语音守护进程已终止。
+2. **修复终端帕鲁被远征所置灰/禁用问题（`industrial_game.lua`）**：
+   - 根因：旧版 `startExpedition` 调用 `RequestSelectAuto*()` 预选帕鲁后，一旦 `CanStartMission()` 为 `false` 或启动失败即直接 `return`，未释放预选导致帕鲁停留在远征预选态而在帕鲁终端置灰不可用。
+   - 修复：新增 `didSelect` 追踪，只要执行过选帕鲁且最终未成功进入 `State == 2`（含异常路径），强制回滚调用 `um:RequestUnselectAll()`（兜底 `model:RequestUnselectAll_ServerInternal(playerId)`）；补充 `unselectExpeditionPals(context, expedition)` 与基于多箱子实际 `StackCount` 增量校验的 `collectExpeditionRewards`。
+   - **注意（旧存档残留）**：当前隔离存档内如果仍有 `v0.6.0-rc.3` 留下的已预选帕鲁，需在游戏内远征所点一次「全部取消选择」（或触发一次 `unselectExpeditionPals`）才能解除旧置灰状态。
+3. **刷新卡顿与连点卡退加固（`industrial_game.lua`、`main.lua`）**：
+   - `readStations` 增加 60 秒单设备配方列表缓存 `stationRecipesCache`；
+   - `readExpeditions` 改为轻量路径，移除每次刷新触发的 `FindAllOf("PalUIMapObjectCharacterTeamMissionModel")` 与 `GetSelectableMissionInfos(out)`（旧版每次耗时 260–289ms 且连刷 ~20 次后崩溃），改由 `runExpeditionCycle` 按需调用 `resolveExpeditionDetails`（180 秒缓存）；
+   - `manualRefresh` 增加 1.5 秒防抖；`refresh()` 内置统一 `refreshing` 重入锁；`workforce.scanLiveWorkers` 增加 15 秒 `lastWorkforceScanAt` 节流。
+4. **第一性原理极简 UI 重构（`industrial_panel.lua`、`industrial_dashboard.lua`、`industrial_i18n.lua`）**：
+   - 目标控制台精简为：4 元素极简顶栏（标题/状态点、`↻ 刷新`、`高级管理 ▸`、`✕`）+ 6 控件单行命令条（搜索框、搜索按钮、数量、据点切换、绿色一键 **`▶ 设定并执行`**、全局 **`⏸ 暂停运行 / ▶ 继续运行`**）+ 多页候选项条（`[‹] 1/N [›]`，展示 `存X/可造Y`）+ 左侧宽敞 7 行目标列表 + 右侧仅保留 2 张卡片（卡片 1：工厂状态 + 已派遣帕鲁 + 远征控制；卡片 2：警戒红可点击异常列表 → 点击展开异常追溯与一键重试弹窗）。
+
+### 模块清单（17 个纯 Lua 模块，结构严禁变动）
+目录保持 `PalIndustrialController/enabled.txt` + `PalIndustrialController/Scripts/*.lua`：
+- `main.lua`：UE4SS 入口、热键、防抖/重入锁刷新、自主执行调度、帕鲁自动派工、远征周期、异常诊断与双视图分发
+- `industrial_game.lua`：动态据点/仓库/设备/采集点/远征所快照、配方缓存、下单/调拨、帕鲁固定指派/释放、远征安全启停与回滚
+- `industrial_goal.lua`：分据点生产目标持久化、滞回维持、指数退避
+- `industrial_planner.lua`：递归规划、跨据点真实余量调拨、`maxCraftable` 递归可造量
+- `industrial_workforce.lua` / `industrial_workforce_opt.lua`：零崩溃全公会帕鲁实时读取与自动派工/释放算法
+- `industrial_panel.lua` / `industrial_dashboard.lua` / `industrial_i18n.lua`：极简目标控制台 + 7 页高级管理 HUD、输入/IME 隔离、双语词条
+- `industrial_journal.lua` / `industrial_config.lua` / `industrial_advisor.lua` / `industrial_history.lua` / `industrial_forecast.lua` / `industrial_simulator.lua` / `industrial_blueprint.lua` / `industrial_api.lua`：日志/配置/顾问/统计/预测/模拟/蓝图/开放 API
 
 ---
 
-## 3. 四级验证现状（严格区分已完成 / 已测试 / 未验证）
+## 3. 四级验证现状（如实汇报）
 
 | 级别 | 状态 | 精确证据 |
 | --- | --- | --- |
-| **L1 代码编写完成** | ✅ 已完成 | `v0.4.0-rc.3` 控件池零重建、CommonUI 输入拦截、关窗防锁死、`1720×940` 大屏 HUD（库存 16 行/页、首页 8 行预览、生产/调拨 10 行/页）、第一性原理单页三区「帕鲁顾问」行动看板、`Esc` 120ms 吞尾防弹原版暂停菜单、`EditableTextBox` 15pt 字体比例修复均已落盘并同步部署至 `E:\Steam1\steamapps\common\Palworld\Mods\NativeMods\UE4SS\Mods\PalIndustrialController`（`DEPLOY_SHA256_DIFF=0`）。 |
-| **L2 静态检查通过** | ✅ 已通过 | `.local\lua54\native\luac54.exe -p` 校验全部 **17 / 17** 个 Lua 文件（`LUAC_ERRORS=0`）；核心性能优化与 CommonUI / 输入解锁已通过独立只读审查员（`team-reviewer`）复审 **`APPROVE`**。 |
-| **L3 自动化测试通过** | ✅ 已通过 | `.local\lua54\native\lua54.exe tests/run.lua` **34 / 34** 回归用例全绿（含 `1720×940` 7 页零重叠、16 行库存、三区结构化帕鲁顾问零重叠、控件池 0 重建、CommonUI/骑乘解锁与 25ms IME 安全快点校验）。 |
-| **L4 实际游戏验证** | ✅ **单人隔离存档通过** | 最终部署进程 `25864`，两处原生 Hook 已注册，零 Lua 执行错误。库存快照 131 ms。用户用实体鼠标选词确认候选框未误触下方按钮。 |
+| **L1 代码编写完成** | ✅ 已完成 | 17 个纯 Lua 模块与 `tests/run.lua` 已落盘并同步至部署目录（`DEPLOY_LUA=17`，`DEPLOY_SHA256_DIFF=0`）；语音脚本与模型全部清理。 |
+| **L2 静态检查通过** | ✅ 已通过 | `.local\lua54\native\luac54.exe -p` 校验全部 **18 / 18** 个 Lua 文件（`0` 错误）；独立只读审查员（`team-reviewer`）检出 1 P1 + 3 P2 + 2 P3，所有 P1/P2 与顾问节流均已修复复验。 |
+| **L3 自动化测试通过** | ✅ 已通过 | `.local\lua54\native\lua54.exe tests/run.lua` **56 / 56 全绿**。 |
+| **L4 实际游戏验证** | ❌ **未通过（P0 开窗崩溃）** | 隔离存档 PID `15960` 成功加载 `[PalIndustrialController] Loaded v0.7.0-rc.1`（0 加载报错），但 `23:18:10` 按 `Ctrl+F10` 打开面板立即崩溃（`EXCEPTION_ACCESS_VIOLATION` @ `0x00000000000000a0`，见第 1 节）。 |
 
 ---
 
-## 4. 验收前识别的风险与余留问题
+## 4. 硬性红线与工具链路径（Codex 必须遵守）
 
-1. **P1 实机必测时序风险（`industrial_panel.lua` `hitTest` + `main.lua` 左键回调）**：当搜索框/目标框聚焦且玩家**直接单次快点**「搜索」「保存目标」「✕ 关闭」时，`ExecuteInGameThread` 与 Slate `MouseDown/Up` 之间可能存在帧间竞态导致 `IsPressed()` 仍为 `false`（表现为首次点击无响应、需点第二次）。若实机复现，需改为延迟采样或改接按钮事件回调。
-2. **P1 实机确认项**：验证 UE5.1 下 `clearTextFocus()`（`root:SetKeyboardFocus()` + `SetInputMode_UIOnlyEx(pc, root, 0, false)`）确实令 `EditableTextBox:HasKeyboardFocus()` 变为 `false`，实现第一次 `Esc` 失焦、第二次 `Esc` 关窗。
-3. **P3 低危余留（不阻断验收）**：
-   - 英文模式设置页 `"No known conflicts"` 在 `132px` 文本区内仍有轻微省略号截断；
-   - 纯 UI 浏览操作（切页/选行/选设置）仍会重算一次 `planningInputs()` + `planner.next(...)`。
-4. **工具链环境限制**：
-   - 本机未安装真实 Python 3.8+（仅 Microsoft Store 占位符），`.agents/workflows/verify_and_review.py` 需装 Python 3 后才能通过 `run_workflow` 执行；原生并行子智能体完全可用；
-   - 终端 PATH 未刷新时调用绝对路径：`C:\Program Files\Git\cmd\git.exe`、`C:\Program Files\GitHub CLI\gh.exe`；Windows 沙箱内运行 `.local\lua54\native\lua54.exe` 会报 `{Illegal System DLL Relocation}`，需在沙箱外执行。
-
----
-
-## 5. 多智能体持久化状态与未完成智能体任务
-
-### 已持久化配置（不依赖当前对话上下文）
-- **全局持久化插件（跨所有项目与新对话自动加载）**：`~\.gemini\config\plugins\gemini-dev-team\`
-  - 清单：`plugin.json`、`README.md`（`GetAllPlugins` 已验证 `isGlobal=True, disabled=False`，且零帕鲁内容污染 `GLOBAL_POLLUTION_HITS=0`）
-  - 全局规则：`rules/AGENTS.md`（仅限 Gemini 最高可用模型、动态并行调度、写入隔离、开发与只读审查分离、严格 L1–L4 验收）
-  - 6 个全局常驻子智能体：`agents/team-architect.md`、`team-core-dev.md`、`team-ui-engineer.md`、`team-qa-engineer.md`、`team-reviewer.md`（强制只读）、`team-maintainer.md`（`flash`）
-  - 全局编排技能：`skills/gemini-team/SKILL.md`
-  - 已在全新独立对话实测验证可直接发现并调用 `team-reviewer`。
-- **项目级持久化配置（仅保留帕鲁 MOD 专属规则，复用全局 `team-*`）**：
-  - `AGENTS.md`
-  - `.agents/skills/pal-multi-agent/SKILL.md`
-  - `.agents/skills/pal-mod-verify/SKILL.md`
-  - `.agents/workflows/verify_and_review.py`
-
-### Codex 原生团队（2026-11-28）
-
-- 在 Codex 新聊天中使用 `$codex-team`。相应角色为 `architect`、`developer`、`ui-engineer`、`qa-engineer`、`reviewer`、`maintainer`，主会话负责调度与验收。派发时传入本仓库路径、现有项目规则和相关验收要求。
-- Codex 与 Antigravity 继续使用同一工作区和本交接、`docs/TEST_REPORT.md` 等共享记录。修改前核对 Git 状态，明确文件归属，必要时用 worktree 隔离。Antigravity 按上文的 Gemini 角色分工运行。
-- 本机 Codex CLI `0.171.0-alpha.13.2` 的临时目录协作测试中，`architect` 为 High、`qa-engineer` 为 Medium，两者均返回预期结果。
-
-### 尚未完成的智能体任务
-- **数量：0**。本对话派发的全部会话内子智能体（`pic-reviewer`、`pic-maintainer`、`pic-core-dev`、`pic-ui-engineer`）均已执行完毕并处于 `idle`，成果已全部落盘，无运行中的后台任务；旧会话中曾卡在部署确认的 `pic-qa-engineer` 已安全终止并由主控完成最终部署与校验。新对话无需依赖任何旧子智能体，直接调用全局 `team-*` 即可。
+1. **禁止触碰原生崩溃接口**：严禁调用 `MonsterParameterDataTable:ForEachRow`、`PalPlayerDataPalStorage.TargetContainer.SlotArray` 与 `WorkerDirector.CharacterContainer` 槽位句柄；新增/修改任何引擎 API 必须先在 `<Palworld>\Mods\NativeMods\UE4SS\CXXHeaderDump\Pal.hpp` / `Pal_enums.hpp` / `UMG.hpp` 核对精确签名与字段偏移。
+2. **禁止在非 GameThread 访问 UObject/UMG**；保持 `RegisterKeyBind` 回调仅做轻量入队再 `ExecuteInGameThread`。
+3. **存档与目录红线**：
+   - 严禁修改目录结构或动正式存档；隔离测试固定使用 `-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"`（世界 `<隔离世界>`）；
+   - 严禁覆盖备份 `PalIndustrialController-original-before-p0-acceptance` 与 `PalIndustrialController-backup-before-v040rc2`。
+4. **工具路径**：
+   - 仓库：`<repo>`
+   - 部署：`<Palworld>\Mods\NativeMods\UE4SS\Mods\PalIndustrialController\`
+   - Lua 5.4：`.local\lua54\native\lua54.exe` / `.local\lua54\native\luac54.exe`（Windows 沙箱内可能报 `Illegal System DLL Relocation`，需在沙箱外执行）
+   - 进程检查：启动游戏后核对 `Win32_Process` 命令行确认包含 `-UserDir=...PalIndustrialP0Acceptance`。
+5. **当前后台任务与子智能体**：全部清空为 **0**（无运行中游戏进程、无语音守护、无活跃子智能体）。
 
 ---
 
-## 6. 本轮隔离验收执行清单（复测时参考）
+## 5. Codex 接手行动清单
 
-1. **重启/重载隔离存档游戏**：确认旧进程（`PID 28232`）已退出后，以 `-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"` 启动隔离存档（或在运行中通过 UE4SS 控制台重载 Mods），读取 `E:\Steam1\steamapps\common\Palworld\Mods\NativeMods\UE4SS\UE4SS.log` 确认加载 `v0.4.0-rc.3` 新脚本且 0 Lua 报错。
-2. **执行 L4 隔离存档 5 项红线实测**：
-   - `Ctrl+F10` 打开冰青玻璃 HUD → 库存页中文输入 `钉子`（不弹原版背包、回车上屏不卡顿、点击 IME 候选词不穿透下方按钮）；
-   - 输入完成后**单次快点**「搜索」「保存目标」「✕ 关闭」是否一次生效；
-   - 输入框聚焦按 `Esc` 一次失焦、二次关窗，退出后视角/移动/鼠标恢复正常；
-   - 开着原版背包（`I`）开关本面板，确认原版背包与输入模式无冲突；
-   - 点击「帕鲁顾问」「设置」「刷新库存」及启停补货，全程零卡顿、零闪退。
-3. **如实测暴露问题**：按全局 `gemini-dev-team` 机制并行修复 → `luac54` + `tests/run.lua` 回归 → `team-reviewer` 复审 → 重新部署并复测 L4。
-4. **L4 验收全部通过后发版**：更新 `docs/TEST_REPORT.md` 写入真实 L4 证据 → `git add` & `git commit` → 推送 `routh-hub/PalIndustrialController` → 打包并发布 `v0.4.0-rc.3` GitHub Release。
+1. **修复 P0 开窗崩溃**：
+   - 读取 `%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance\Saved\Crashes\<崩溃目录>\CrashContext.runtime-xml` 与 `UE4SS.log`；
+   - 优先排查 `v0.7.0-rc.1` 在 `industrial_game.lua`（`readStations` / `readExpeditions` / `InstanceId` 偏移 `0xA0`）、`main.lua`（`toggle` / `refresh`）、`industrial_panel.lua`（极简 UI 控件池）的改动，加阶段打点定位崩溃精确行并根治；
+2. **补齐 L1–L3 验证与独立审查**：
+   - 同步部署至游戏 MOD 目录并核验 `DEPLOY_SHA256_DIFF=0`；
+   - 跑通 `luac54 -p`（18/18 0 错误）与 `lua54 tests/run.lua`（全绿）并由独立 reviewer 审查；
+3. **完成 `v0.7.0-rc.1` 隔离存档 L4 实测**：
+   - 启动隔离存档，按 `Ctrl+F10` 稳定打开极简目标控制台，0 崩溃 / 0 Lua 报错；
+   - 验证 `↻ 刷新` 响应迅速（明显低于旧版 ~280ms），连续点击 10+ 次防抖不卡退；
+   - 验证极简 2 卡片 UI 布局清晰、搜索多页翻页（`存X/可造Y`）、一键 `▶ 设定并执行` 生效、警戒红异常点击追溯弹窗正常；
+   - 验证远征所派发/失败回滚不再令终端帕鲁置灰（提醒玩家先在远征所点一次「全部取消选择」清理旧存档残留）；
+4. **L4 全部通过后再提交与发版**：更新 `docs/TEST_REPORT.md` 记录真实 L4 证据，再按用户确认决定是否 `git commit` 与发版。

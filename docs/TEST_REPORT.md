@@ -1,6 +1,24 @@
-# PalIndustrialController 审查与测试报告（至 v0.4.0-rc.3）
+# PalIndustrialController 审查与测试报告（至 v0.7.0-rc.1）
 
-> 更新时间：2026-11-29（UTC+8）
+## Codex 接手记录（2026-11-29，UTC+8）
+
+| 级别 | 结果与证据 |
+| --- | --- |
+| L1 代码与部署 | 移除两个 HUD 布尔返回值钩子及其缓存，保留面板输入隔离和关闭时的直接 HUD 查询。修正游戏字体无法显示的方向和暂停符号。部署 17 个 Lua 脚本，`DEPLOY_SHA256_DIFF=0`。 |
+| L2 静态检查 | `luac54 -p` 18/18，0 错误。核对本机 `Pal.hpp` 中两个 `IsAnyOverlayUIActive()` 的签名，独立审查通过。 |
+| L3 自动回归 | Lua 5.4 回归 56/56，包括七页布局、输入恢复、远征失败和异常回滚。 |
+| L4 隔离实机 | `Palworld-Win64-Shipping.exe` PID 28128 的命令行含 `-UserDir=%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance`。`UE4SS.log` 于 23:29:47 记录加载 `v0.7.0-rc.1`。多次 Ctrl+F10 开关成功，原生库存可恢复，12 次连点期间执行 2 次刷新（250 / 240 ms），首次开窗扫描 282 ms。 |
+
+- **目标控制台**。实机可见运行状态与异常两张卡片。候选翻页从 1/301 到 2/301，并显示库存及可造量。搜索 `MachineParts` 命中钉子。将据点目标从 300 设为 305 后一次点击启动，日志于 23:33:04 记录接受钉子订单，23:33:39 记录依据设备与库存推断交付，随后面板显示库存 308/305、已达标。该会话用 Alt+F4 退出，后续启动保留了目标 305，游戏库存仍从 303 开始。
+- **异常与输入**。打开 AI 核心的烈阳金属缺料详情并点击「立即重规划并重试」，弹窗正常关闭。面板开启时原生库存快捷键受抑制，普通关窗后可通过 Tab 打开原生库存，从原生库存上打开再关闭 MOD 也保留了原生库存及鼠标。
+- **远征失败**。23:32:27 点击「立即派远征」后，日志记录 `Expedition skipped`，原因为可用帕鲁或属性战力不足，站点仍为空闲。随后在同一隔离世界（PID 17396）用只读诊断记录原生远征所的预选记录数。23:37:26 由 72（存档原有）变为 78（自动预选后），失败回滚后为 0。23:37:43 再试，记录数为 0 → 78 → 0，确认可重新预选并再次释放。当次自动化操作未逐只核对原生帕鲁终端界面。维护者随后确认实际游戏使用无问题。诊断代码已从部署移除。
+- **最终部署复验**。全部临时诊断移除后校验 17 个 Lua 脚本哈希，差异为 0。PID 27184 以同一隔离参数启动，23:41:26 首次开窗扫描 288 ms，再次连点 12 下，执行 2 次扫描（258 / 283 ms）。各修复会话均无新崩溃目录，`UE4SS.log` 中 Lua 运行时错误与 traceback 均为 0。正式存档未参与验收。隔离测试日志保存在 `%TEMP%\PalIndustrial-Codex-20261129-232429`。
+
+公开包发布前将奖励领取交还原版远征所，保留自动派遣与失败回滚。目标重载优先读取现有目标文件，防止旧版兼容镜像生成额外全局目标。这两项调整通过自动化回归，本轮未追加实机验证。
+
+以下为此前各阶段的历史验证记录。
+
+> 更新时间：2026-11-29 23:20（UTC+8）
 > 原则：严格区分 **L1 代码编写 / L2 静态检查 / L3 自动化回归 / L4 隔离存档真机实测**，严禁混淆离线模拟与真机结果。
 
 ---
@@ -12,12 +30,135 @@
 | `v0.2.0-rc.4` | P0 动态据点增删、跨据点双端核验调拨、本地下单、日志 v2 人工核验持久化、共享配方缓存 | **L4 已通过**（2026-11-27 隔离单人两级递归与 12 轮 A/B 性能实测） |
 | `v0.3.0-rc.1` | P0 供电/寻路采集加固 + P1 工业顾问 + P2 七页暗色面板与趋势图 | L2/L3 通过（17/17）；核心 SDK 探针已实机采样 |
 | `v0.4.0-rc.1` | 补全 P0 配置/滞回/据点分工、P1 种族 ID 与等级接口修复、P2 需求预测/岗位优化/i18n、P3 模拟/蓝图/开放 API | L2/L3 通过（22/22） |
-| `v0.4.0-rc.2` | 全鼠标可点击 UMG 面板（`UButton` + `EditableTextBox`），已发布 GitHub Prerelease（`bca74a5`） | L2/L3 通过（22/22）；实机发现 4 项严重交互/崩溃问题（见第 3 节） |
+| `v0.4.0-rc.2` | 全鼠标可点击 UMG 面板（`UButton` + `EditableTextBox`），已发布 GitHub Prerelease（`bca74a5`） | L2/L3 通过（22/22）；实机发现 4 项严重交互/崩溃问题 |
 | `v0.4.0-rc.3` | 1720×940 HUD、16 行库存、帕鲁顾问行动看板、输入隔离与手动扫描计时 | **单人隔离存档 L4 已通过，静态检查 17/17，自动回归 34/34** |
+| `v0.5.0-rc.1` | 目标驱动式自主工业系统升级（`industrial_goal.lua`、`planner.nextForGoals`、极简「目标控制台」与 7 页高级管理双视图） | L1–L3 已通过（静态检查 18/18、独立复审 `APPROVE`、自动回归 42/42） |
+| `v0.5.0-rc.2` | 实机打通的零崩溃全公会帕鲁读取与自主派工/完工释放（`scanLiveWorkers`、`dispatchPlan`、`assignWorker`/`unassignWorker`） | **L4 30 分钟隔离存档实测通过（PID `37728`，0 崩溃、0 Lua 报错），静态检查 18/18，自动回归 47/47** |
+| `v0.6.0-rc.1` | 递归可造量（`存X/可造Y`）、不设上限单次下单、缺原料自动采集派工、远征所只读态势、已派遣帕鲁状态列表、警戒红异常与按目标持久异常、90 秒停滞检测、本地离线中文语音输入与 60 秒配方解锁缓存 | **L4 16 分钟隔离存档实测（PID `38864`，0 崩溃/0 Lua 报错，验证 `SkyislandIngot ×2306` / `AIcore ×68` / 递归下单），暴露黑窗语音/两步下单/搜索截断/熔炉抖动等问题** |
+| `v0.6.0-rc.2` | 纯 File-IPC 无黑窗语音桥（`voice_daemon.ps1` + `Start-VoiceBridge.vbs`）、一步「▶ 设定并执行」、搜索结果多页翻页、警戒红异常点击追溯与解决路径弹窗、受控 `startExpedition` 与熔炉 `assignment_lost` 180 秒冷却 | L1–L3 全通（57/57），隔离加载通过；后经 `v0.6.0-rc.3` 试水 SenseVoice 语音与实测，暴露语音识别率不足、远征预选未回滚致终端帕鲁置灰、连刷库存崩溃（`<崩溃目录>`） |
+| `v0.7.0-rc.1` | 彻底移除全部语音模块与热键；修复远征预选失败必回滚防终端帕鲁置灰；重构刷新缓存/轻量远征读取/1.5s 防抖与重入锁；第一性原理极简 2 卡片目标控制台 UI | **L1–L3 全通（17 纯 Lua 部署一致、18/18 `luac54` 0 错误、独立审查修复闭环、56/56 自动回归全绿）；❌ L4 未通过（23:18:10 按 `Ctrl+F10` 开窗即崩溃，交接 Codex 修复）** |
 
 ---
 
-## 2. v0.4.0-rc.3 已执行验证（L2 / L3 / 独立审查）
+## 2. v0.7.0-rc.1 验证记录（L1–L3 通过 / L4 阻塞崩溃）
+
+- **L1 代码编写与部署（✅ 已完成）**：删除全部语音相关脚本、依赖与测试，更新核心、UI 与文档；17 个纯 Lua 模块同步部署至游戏 MOD 目录（`DEPLOY_LUA=17`，**`DEPLOY_SHA256_DIFF=0`**）。
+- **L2 静态检查与独立审查（✅ 已通过）**：
+  - `.local\lua54\native\luac54.exe -p` 校验全部 **18 / 18** 个 Lua 文件（`0` 错误）；
+  - 独立只读审查员（`team-reviewer`）首轮检出 **1 P1 + 3 P2 + 2 P3**，所有 P1/P2 与顾问节流问题均已修复并复验通过。
+- **L3 自动化回归（✅ 56 / 56 通过）**：`.local\lua54\native\lua54.exe tests/run.lua` **56 / 56 全绿**（覆盖远征失败必回滚防置灰、`stationRecipesCache`、轻量 `readExpeditions` + 懒加载 `resolveExpeditionDetails`、1.5s 防抖与重入锁、极简 2 卡片目标控制台 UI 等回归）。
+- **L4 隔离存档实机验证（❌ 未通过 — P0 阻塞）**：
+  - 隔离存档 `Palworld-Win64-Shipping.exe`（PID `15960`，`-UserDir="%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"`）于 `23:17:49` 成功加载 `[PalIndustrialController] Loaded v0.7.0-rc.1`（0 加载报错）；
+  - `23:18:10` 玩家按下 `Ctrl+F10` 打开面板时立即崩溃：`<崩溃目录>`，`Unhandled Exception: EXCEPTION_ACCESS_VIOLATION reading address 0x00000000000000a0`（`UE4SS.dll`），且 `UE4SS.log` 未输出 `Manual inventory scan elapsed=`。详见 [HANDOFF.md](HANDOFF.md) 第 1 节交接线索。
+
+---
+
+## 3. v0.6.0-rc.2 历史验证记录（L1 / L2 / L3 / L4 部分）
+
+- **L1 代码编写与部署（✅ 已完成）**：新增 `voice_daemon.ps1` 与 `Start-VoiceBridge.vbs`，更新 `industrial_voice.lua`、`industrial_game.lua`、`industrial_workforce_opt.lua`、`industrial_i18n.lua`、`industrial_dashboard.lua`、`industrial_panel.lua`、`main.lua` 与 `tests/run.lua`；全部 21 个部署文件同步至游戏 MOD 目录，**`DEPLOY_SHA256_DIFF=0`**。
+- **L2 静态检查、SDK 核验与独立审查（✅ 已通过）**：
+  - `.local\lua54\native\luac54.exe -p` 校验全部 **19 / 19** 个 Lua 文件（`0` 错误）；PowerShell AST 解析 **2 / 2** 个 `.ps1` 文件（`0` 错误）；`voice_daemon.ps1` 采用纯 ASCII + UTF-8 Base64 运行时解码，免疫 Windows PowerShell 5.1 CP936/CP1252 代码页问题；
+  - 独立只读审查员（`team-reviewer`）首轮发现 **3 P1 + 4 P2 + 5 P3**（PS 5.1 中文词表乱码隐患、识别期心跳超时与 `File.Replace` 原子替换、`retryException` 漏清 `orderProgressTrack` 与设备冷却、异常弹窗键盘/焦点隔离、多工位采集点冷却误清、词表无变化重复编译与 `startExpedition` 未校验 `State == 2` 等），已全部逐项修复并通过 L2/L3 复验。
+- **L3 自动化测试（✅ 57 / 57 通过）**：`.local\lua54\native\lua54.exe tests/run.lua` **57 / 57 全绿**（含 4 项 `v0.6.0-rc.2` 专项：File-IPC 语音桥心跳/原子触发、`startExpedition` 默认关闭与 `State == 2` 校验、`assignment_lost` 180 秒冷却与恢复、一步 `goalAddAndStart` + 候选项翻页 + 可点击 `inspectException` + 异常追溯弹窗焦点与点击隔离）。
+- **L4 实机与宿主环境验证（✅ 基础加载与语音桥已通过，⏳ 完整游戏内操作待验收）**：
+  - 无黑窗语音守护 File-IPC 实测通过：`wscript.exe Start-VoiceBridge.vbs` 与后台守护进程心跳实时刷新（`1795961514 -> 1795961517`），真实写入 `voice-trigger.tsv` 后 2 秒静默超时干净返回 `empty`，全程 0 黑窗、0 报错；
+  - 隔离存档 `Palworld-Win64-Shipping.exe`（PID `7204`，`Win32_Process` 核实 `"-UserDir=%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"`）成功加载 `[PalIndustrialController] Loaded v0.6.0-rc.2`，0 Lua 错误；
+  - 待玩家实机验收：1. 零黑窗语音输入与直接识别派单；2. 单击「▶ 设定并执行」一步启动；3. 搜索「金属锭」多页翻页；4. 点击警戒红异常行打开追溯弹窗并点「↻ 立即重规划并重试」；5. 缺原料采集派工与远征所态势显示。
+
+---
+
+## 3. v0.6.0-rc.1 历史验证记录（L1 / L2 / L3 / L4）
+
+- **L1 代码编写与部署（✅ 已完成）**：新增 `industrial_voice.lua` 与 `voice_listen.ps1`，全量 18 个 Lua 脚本 + 1 个 PowerShell 语音脚本已同步部署至游戏 MOD 目录，**`DEPLOY_SHA256_DIFF=0`**。
+- **L2 静态检查、SDK 核验与独立审查（✅ 已通过）**：
+  - `.local\lua54\native\luac54.exe -p` 校验全部 **19 / 19** 个 Lua 文件（`0` 错误）；PowerShell AST 解析 `voice_listen.ps1`（`0` 错误）；
+  - `CXXHeaderDump/Pal.hpp` 核验 `UPalMapObjectProductItemModel`、`UPalMapObjectCharacterTeamMissionModel`、`EPalMapObjectCharacterTeamMissionState` 与 `UPalUIProductSettingModel::CalcMaxProductableNum`；
+  - 独立只读审查员（`team-reviewer`）发现 **4 项 P1 + 4 项 P2 + 3 项 P3**（`voicePoll` 聚焦丢弃、语音会话文件隔离与 `ExecuteAsync`、超大批量 `prepareOrder` 原生钳制、暂停/删除目标清理 `goalDiagnostics`、帕鲁卡片重复 `Lv.`、手动刷新失效配方缓存、0.01% 精度按据点隔离停滞检测、采集缺料扣减预留库存、`maxCraftable` 节点预算及智能引号转义），**已全部修复并补充回归用例**（独立审查子智能体在提交报告后触发 429 额度限制，修复后由主控逐条对照源码与测试闭环核验）。
+- **L3 自动化测试（✅ 53 / 53 通过）**：`.local\lua54\native\lua54.exe tests/run.lua` **53 / 53 全绿**（47 项既有回归 + 6 项 `v0.6.0-rc.1` 专项与审查修复回归）。
+- **L4 实际游戏验证（⏳ 待实机验收）**：
+  - 此前 `v0.5.0-rc.2` 已于 `2026-11-29 15:15–15:46` 在隔离存档（PID `37728`）实测 30 分钟，`UE4SS.log` 零 Lua 报错、零崩溃，验证了 `Plastic` ×20/×3、`WorldTreeIngot` ×20 自动生产入库与 `BOSS_KingBahamut` 自动派工，同时暴露了手动刷新 95ms 耗时、`assignment_lost` 误判与单一异常覆盖问题（均已在 `v0.6.0-rc.1` 修复）；
+  - `v0.6.0-rc.1` 需在隔离存档实测：1. 搜索显示 `存X/可造Y` 与 >20 大批量单次下单；2. 缺原料自动派帕鲁去采集与右侧「已派遣帕鲁状态」显示；3. 警戒红异常及多目标并存时不丢失旧异常；4. 点击「🎤 语音」或按 `F6` 离线中文语音设目标；5. 点击「刷新库存」响应速度与新解锁科技即时可见。
+
+---
+
+## 3. v0.5.0-rc.2 历史验证记录（L1 / L2 / L3 / L4）
+
+### A. L1 代码落盘与部署一致性校验（✅ 已完成）
+- **落盘范围**：`PalIndustrialController/Scripts/*.lua`（共 **17 个 Lua 模块**）与 `tests/run.lua` 已更新落盘。
+- **同步部署与清理**：仓库 `PalIndustrialController/Scripts/*.lua`（17 个文件）已同步部署至 `<Palworld>\Mods\NativeMods\UE4SS\Mods\PalIndustrialController\Scripts\`，SHA-256 逐一比对结果：**`DEPLOY_SHA256_DIFF=0`**；临时探针 MOD `PalIndustrialPalProbe` 已清理移除。
+
+### B. L2 静态检查、SDK 合约核验与独立审查（✅ 已通过）
+- **工具**：`.local\lua54\native\luac54.exe -p`
+- **范围**：`PalIndustrialController/Scripts/*.lua`（17 个文件）+ `tests/run.lua`（1 个文件）
+- **结果**：**18 / 18 通过，`LUAC_ERRORS=0`**。
+- **SDK 实证核验（`CXXHeaderDump/Pal.hpp` / `Pal_enums.hpp`）**：
+  - 全公会在岗帕鲁安全读取联表：`PalBaseCampWorkerDirector`（仅 `BaseCampId` + `CharacterContainer.ID.ID`）× `PalIndividualCharacterParameter`（`SaveParameter.SlotId.ContainerId.ID`）× `PalWorkBase.AssignRepInfoArray.Items`（跨据点 `isFixed`/`fixedWorkId`），提取解包 `PassiveSkillList`、`GetWorkSuitabilityRankWithCharacterRank`、`GetCraftSpeed_withBuff_WorkSuitability`、健康/SAN/饱食/睡眠/夜行/远征与 `WorkSuitabilityOptionInfo.OffWorkSuitabilityList`，全程零 `SlotArray`、零 `GetHandle()`、零 `TryGetIndividualParameter()`、零 `MonsterParameterDataTable:ForEachRow`、零 `PalPlayerDataPalStorage` 遍历；
+  - 派工与释放 RPC：`UPalNetworkBaseCampComponent::RequestFixedAssignWorkInBaseCamp_ToServer`（深拷贝纯 Lua 结构体）与 `RequestUnassignWorkInBaseCamp_ToServer`，已严格保护玩家固定指派、`OffWorkSuitabilityList`、他机在制帕鲁（`st.assignedPalIds`）、基建工种（`4` 发电 / `11` 冷却 / `13` 牧场）、禁用设备与冲突 MOD（`PalWorkPriority` / `PalAutoAssign` / `AutoBaseManager`），同时保持未实机验证的 `experimentalRemoteDispatch = false` 与 `experimentalPalAutoAssign = false` 严格默认关闭；
+  - 兼容修复：`inferSuitabilityFromMaster` 排序修正（`ElectricCooler -> 11`、`ElectricFurnace -> 1`、`Medicine -> 10` 优先于 `Electric -> 4`）、`readStationRuntime` 采集 `workId`/`workGuid`/`workState`/`assignableFixedType`/`maxWorkers` 及 `AssignRepInfoArray.Items`，`industrial_advisor.lua` 兼容布尔 `pal.sick` + 数值 `pal.sickType` 与旧版数值 `pal.sick`。
+- **独立只读代码审查（`team-reviewer`）**：
+  - 首轮拦截 **3 项 P1 + 3 项 P2 + 4 项 P3**；
+  - 全部修复后独立复审确认闭环，给出 **`APPROVE`**。
+
+### C. L3 离线自动化回归测试（✅ 47 / 47 通过）
+- **工具**：`.local\lua54\native\lua54.exe tests/run.lua`
+- **结果**：**47 / 47 回归用例全部通过**（42 项既有回归 + 5 项 `v0.5.0-rc.2` 专项回归）：
+  - 既有 42 项回归完整保持通过；
+  - 新增 5 项 `v0.5.0-rc.2` 专项覆盖：
+    1. 实时帕鲁读取（`scanLiveWorkers` 容器联表、被动词条解包、实测速度、`OffWorkSuitabilityList` 与 `AssignRepInfoArray`）；
+    2. 自动派工与完工自动释放（`dispatchPlan` + `assignWorker` + `unassignWorker` + `runPalAutoDispatch`）；
+    3. 防抢占关键连续基建（`4`/`11`/`13`）与他机在制设备（`st.assignedPalIds`）；
+    4. 玩家手动改派与过期 `workId` 同步调和（`skipRpc = true`）；
+    5. 「帕鲁自动调度：开 / 关」（`togglePalAutoDispatch`）暂停/关闭即刻释放与目标控制台零重叠回归。
+
+### D. L4 实际游戏验证（✅ 底层读写原语实测通过 / ⏳ 完整端到端联调待执行）
+- **已通过：底层读写原语隔离实测（2026-11-29）**：
+  - 环境：Windows Steam 隔离进程 PID **`10692`**，`-UserDir="%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"`（世界 `<隔离世界>`），探针脚本 `.local/pal-dispatch-probe.lua`（v5）；
+  - 结果：**0 崩溃、0 Lua 报错**；
+    1. 安全枚举全部 3 个据点共 **17 只在岗帕鲁**（含真实词条与实测速度）；
+    2. 对 `StationDeforest2_0` 调用 `RequestFixedAssignWorkInBaseCamp_ToServer`（深拷贝纯 Lua 表结构）→ +2s 核验 `onWork=true, onWorkFixed=true`；
+    3. 调用 `RequestUnassignWorkInBaseCamp_ToServer` → +2s 核验 `onWork=false, onWorkFixed=false`。
+- **待执行：`v0.5.0-rc.2` 完整端到端联调验收**：
+  - 需在隔离存档启动已部署的 `v0.5.0-rc.2` 完成：**目标控制台下单 → 自动派工 → 完工自动释放 → 暂停/关开关立即释放** 与 `UE4SS.log` **0 报错**验证（同时一并覆盖 `v0.5.0-rc.1` 目标达标滞回与跨据点余量防超产实机观察）。
+
+---
+
+## 3. v0.5.0-rc.1 已执行验证（L1 / L2 / L3 / 独立审查）与 L4 待办
+
+### A. L1 代码落盘与部署一致性校验（✅ 已完成）
+- **落盘范围**：新增 `PalIndustrialController/Scripts/industrial_goal.lua`（全项目共 **17 个 Lua 模块**）+ `tests/run.lua`。
+- **同步部署**：仓库 `PalIndustrialController/Scripts/*.lua`（17 个文件）已同步部署至 `<Palworld>\Mods\NativeMods\UE4SS\Mods\PalIndustrialController\Scripts\`，SHA-256 逐一比对结果：**`DEPLOY_SHA256_DIFF=0`**。
+
+### B. L2 静态检查、SDK 合约核验与独立审查（✅ 已通过）
+- **工具**：`.local\lua54\native\luac54.exe -p`
+- **范围**：`PalIndustrialController/Scripts/*.lua`（17 个文件）+ `tests/run.lua`（1 个文件）
+- **结果**：**18 / 18 通过，`LUAC_ERRORS=0`**。
+- **SDK 实证核验（`CXXHeaderDump/Pal.hpp`）**：
+  - `UPalUIConvertItemModel`（`Pal.hpp:35965`）；
+  - `UPalNetworkItemComponent::RequestMoveToContainer_ToServer`（`Pal.hpp:30379`）；
+  - `UPalNetworkTransmitter::GetBaseCamp()`（`Pal.hpp:12442`）；
+  - `UPalNetworkBaseCampComponent::RequestFixedAssignWorkInBaseCamp_ToServer`（`Pal.hpp:30175`）；
+  - `experimentalRemoteDispatch = false` 与 `experimentalPalAutoAssign = false` 均默认关闭并隔离于 `pcall` 与权限/安全守卫之后；零调用 UE4SS `2281fa31` 已知崩溃 API（`MonsterParameterDataTable:ForEachRow`、空 `PalPlayerDataPalStorage` / `WorkerDirector` 槽位句柄）。
+- **独立只读代码审查（`team-reviewer`）**：
+  - 首轮拦截 **1 项 P0 + 1 项 P1 + 4 项 P2 + 2 项 P3**；
+  - 全部修复后独立复审确认闭环，给出 **`APPROVE`**。
+
+### C. L3 离线自动化回归测试（✅ 42 / 42 通过）
+- **工具**：`.local\lua54\native\lua54.exe tests/run.lua`
+- **结果**：**42 / 42 回归用例全部通过**（34 项既有回归 + 8 项 `v0.5.0-rc.1` 专项回归）：
+  - 既有 34 项回归完整保持通过（含 `planner.next` 100% 向后兼容与 `1720×940` 7 页控件池零重建）；
+  - 新增 8 项 `v0.5.0-rc.1` 专项覆盖：分据点 `goals-<profile>.tsv`（`PalIndustrialGoals\t1`）原子持久化 / `.previous` 回退 / 损坏 fail-closed 与旧版 `targets-<profile>.tsv` 合并、滞回维持（`goalHysteresisPct = 10` 达标停产与跌破阈值恢复）、跨据点余量优先调拨与来源据点防超产扣除、连续失败 3 次有界指数退避（`15s -> 30s -> 60s`）、确定性帕鲁调度（`goalDemands` + 词条加成 + `OffWorkSuitabilityList`/健康守卫 + `previewOnly`）、`experimentalRemoteDispatch` / `experimentalPalAutoAssign` 默认关闭隔离，以及极简「目标控制台」零重叠与控件池复用校验。
+
+### D. L4 隔离存档实际游戏验证（⏳ 待实机验证）
+- **当前状态**：尚未执行（当前未运行 Palworld 游戏进程）。
+- **待在 `-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"` 隔离存档内完成以下 4 项实机检查点**：
+  1. 目标达标关窗后，消耗库存跌破滞回阈值时自动恢复补货；
+  2. 双据点余量场景下，玩家站在来源据点时不发生本地重复超产；
+  3. 目标控制台中文 IME 输入与 8s 后台刷新零冲突，及双 `Esc`（先失焦再关窗）正常退出；
+  4. 「目标控制台」↔ 7 页「高级管理」无缝切换与输入框聚焦态自动收起。
+
+---
+
+## 4. v0.4.0-rc.3 已执行验证（L2 / L3 / 独立审查）
 
 ### A. L2 静态检查与 SDK 合约核验（✅ 通过）
 - **工具**：`.local\lua54\native\luac54.exe -p`
@@ -47,11 +188,11 @@
   - 修复后独立复审额外发现 UE5.1 `SetInputMode_GameAndUIEx` 少传第 5 参数（已修复），确认全部 P0 与文档漂移闭环，给出 **有条件放行进入隔离存档 L4 实机验收** 结论，并列出 2 项实机重点观察项（聚焦态单次快点按钮时序、`Esc` 失焦后 `HasKeyboardFocus()` 变化）。
 
 ### D. 部署一致性校验（✅ 通过）
-- 仓库 `PalIndustrialController/Scripts/*.lua`（16 个文件）与部署目录 `E:\Steam1\steamapps\common\Palworld\Mods\NativeMods\UE4SS\Mods\PalIndustrialController\Scripts\` 经 SHA-256 逐一比对：**`DEPLOY_SHA256_DIFF=0`**。
+- 仓库 `PalIndustrialController/Scripts/*.lua`（16 个文件）与部署目录 `<Palworld>\Mods\NativeMods\UE4SS\Mods\PalIndustrialController\Scripts\` 经 SHA-256 逐一比对：**`DEPLOY_SHA256_DIFF=0`**。
 
 ---
 
-## 3. 历史实机发现与 L4 验证记录
+## 5. 历史实机发现与 L4 验证记录
 
 ### A. 2026-11-28 `v0.4.0-rc.2` 实机暴露问题（均已在 `v0.4.0-rc.3` 定位并修复）
 1. 在库存页搜索框输入「钉子」时触发原版背包（`I`）且鼠标失灵 → 原因：`SetInputMode_UIOnlyEx` 未抑制 `PlayerController`/`Pawn` 输入且未调用 `SetDisablePlayerInput`；已通过 `suppressGameplay` + 四级回退解禁修复。
@@ -60,7 +201,7 @@
 4. 视觉反馈：暗色风格改为用户确认的冰青半透明科幻玻璃 HUD（无复杂背景底图）。
 
 ### B. 2026-11-27 `v0.2.0-rc.4` 隔离单人存档实机证据（保留基线）
-- 环境：Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`，`-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"`（世界 `0F9F4305C0D44909BE7642DAA3401981`）。
+- 环境：Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`，`-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"`（世界 `<隔离世界>`）。
 - **两级递归实测**（`.local/p0-acceptance/rc4-live-recursive-and-p1-probe-UE4SS.log`）：钉子 `73 → 78` 入库确认、金属锭守恒于 `16`；提目标至 `83` 自动递归熔炼 `CopperIngot ×1` 入库后同秒自动触发 `MachineParts ×1`。
 - **12 轮扫描性能对照**（`.local/p0-acceptance/p0-snapshot-comparison.log`）：3 据点 / 24 仓库 / 14 设备，`12/12 matching=true`，单次扫描中位数 `134.5 ms → 105.5 ms`（降幅约 21.6%）。
 
@@ -72,7 +213,7 @@
 
 ### D. 2026-11-29 `v0.4.0-rc.3` 隔离存档交互验收
 
-- 环境为 Windows Steam `1.0.5.102999`、UE4SS Experimental `2281fa31`。进程命令行确认使用 `-UserDir=…\PalIndustrialP0Acceptance`，隔离世界目录为 `0F9F4305C0D44909BE7642DAA3401981`。游戏窗口截图为 1707×944。部署的 16 个 Lua 文件与仓库 SHA-256 一致。
+- 环境为 Windows Steam `1.0.5.102999`、UE4SS Experimental `2281fa31`。进程命令行确认使用 `-UserDir=…\PalIndustrialP0Acceptance`，隔离世界目录为 `<隔离世界>`。游戏窗口截图为 1707×944。部署的 16 个 Lua 文件与仓库 SHA-256 一致。
 - 首轮进程 `13616`。库存「全部物品」首屏 16 行与翻页控件完整可见，搜索栏占位文字、英文输入 `i`、目标数量 `10` 均未裁切。焦点内的 `i` 未打开原版背包。第一次 Esc 保留面板，第二次关闭面板而未弹出原版暂停菜单。之后 `I` 可打开背包，背包打开时可叠加工业总控面板，点关闭后仍能返回原版背包。原版建造键也有响应。
 - 顾问页同时显示行动横幅、四个工种的推荐、三套四词条配方及执行步骤。策略从「极限产能」切到「低成本」时，手工作业首选从阿努比斯改为焰巫狐，执行步骤同步更新。隔离世界与原世界使用相同的 MOD 配置键。测试后从相邻 `.previous` 恢复了原策略，并核对恢复文件与该副本的 SHA-256 一致。
 - 第二轮进程 `27528`。设置页箭头与顾问页缩短的配方标题、只读说明实机显示正常。搜索框聚焦时单击「搜索」和「关闭」各一次生效。鼠标拖动能改变关窗后的镜头朝向。点击一次「刷新库存」，`UE4SS.log` 于 `00:19:12` 记录 `elapsed=142.0 ms camps=3 chests=24 stations=14 incomplete=false`。此计时范围为 `game.snapshot`。
@@ -82,10 +223,10 @@
 - 三轮 `UE4SS.log` 均未见 Lua 执行错误或堆栈回溯。PalSchema 另记录了原生签名查找失败，标题页会显示上次异常提示，隔离目录未发现本轮新增 UE 崩溃记录。本机日志位于 `.local/p0-acceptance/` 的 `rc3-l4-first-UE4SS.log`、`rc3-l4-timing-UE4SS.log` 和 `rc3-l4-final-UE4SS.log`。
 - 用户在最终部署中用实体鼠标点击覆盖「保存目标」的第 3 个微软拼音候选「想」。随后截图确认该字已上屏，未出现黄色整数校验提示，已保存目标仍为 10。鼠标候选未穿透到按钮。
 
-## 4. 兼容性矩阵
+## 6. 兼容性矩阵
 
 | 环境 | 当前状态与边界 |
 | --- | --- |
-| Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`（单人） | P0 主线已实机通过。`v0.4.0-rc.3` 通过 L2（17/17）与 L3（34/34），L4 见第 3 节 D。 |
+| Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`（单人） | `v0.5.0-rc.2` 通过 L1 部署同步（`DEPLOY_SHA256_DIFF=0`）、L2（18/18 与 `team-reviewer` `APPROVE`）、L3（47/47）及 **L4 底层读写原语隔离实测**（PID `10692` 17 只帕鲁读取与 `StationDeforest2_0` 派工/解派闭环）；`v0.5.0-rc.2` 完整端到端联调验收待实机执行（`v0.4.0-rc.3` 已于此前实机通过，见第 5 节 D）。 |
 | Windows Steam 房主 / 多人客户端 / 专用服务器 | 未验收；写入依赖本地权威玩家与客户端 UMG |
 | Steam Deck / Linux Proton / macOS / 主机 | 未验证 |

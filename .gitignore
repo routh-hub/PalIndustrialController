@@ -1,6 +1,7 @@
 /.local/
 /*.zip
 /PalIndustrialController/targets-*.tsv*
+/PalIndustrialController/goals-*.tsv*
 /PalIndustrialController/orders-*.tsv*
 /PalIndustrialController/config-*.tsv*
 /PalIndustrialController/blueprint-*.tsv*
