@@ -1,4 +1,61 @@
-# PalIndustrialController 审查与测试报告（至 v0.7.0-rc.1）
+# PalIndustrialController 审查与测试报告
+
+## 生产目标候选版（2026-12-01/02，UTC+8）
+
+| 级别 | 结果 |
+| --- | --- |
+| L1 代码与部署 | 本地候选版 `v0.7.0-rc.2`（基于 `95f4604` 演进），经第一性原理架构精简收敛为 **11 个纯核心 Lua 模块**（`PalIndustrialController/Scripts/`）+ `tests/run.lua`（已永久删除 6 个旧模块并精简 3,050+ 行冗余代码）。在单屏精简版基础上，于 `2026-12-01/02` 完成**热键改版（`Ctrl+F10` → 裸 `F10`，消除幻兽帕鲁 `Ctrl` 翻滚冲突）及 7 项实机 UX 优化**：1）卡片 1 实时远征帕鲁状态与 `FDateTime` 倒计时/进度；2）裸 `F10` 开关面板；3）据点游戏内地图坐标 `(X, Y)`；4）红（`error`）/ 琥珀（`warn`）告警严格分级与 `(code, itemId)` 去重；5）点击 `canReview` 告警行直达 3 行就地核对弹窗并支持一键「✓ 已核对 · 解锁并继续运行」（原子 fail-closed 回滚）；6）纯 Lua `isSearchBoxActive()` 驱动 `Space`（`50 ms`）纯内存即时过滤（已移除原 `LoopAsync(300)` 轮询并恢复 `LoopAsync(8000)` + 单帧画布缓存，不覆写输入法且不触发 `game.snapshot()`）；7）6 级 UTF-8 容错模糊搜索。随后于 `2026-12-02` 在源码树追加**开窗卡顿修复候选**（`showLoading` 轻量占位窗 + 约 `5 ms` 软预算协程分片预览 `previewScan` / `displayOnly`，该候选尚仅在源码树落盘，**未部署至游戏目录、未独立审查、未实机验证**）。 |
+| L2 静态检查 | `luac54 -p` **12/12**（11 个核心脚本 + `tests/run.lua`，0 错误）；0 处对已删模块的悬空引用；0 禁用原生崩溃接口（`ForEachRow`、`TargetContainer.SlotArray`、`WorkerDirector.CharacterContainer`）；本批及前序全部 SDK 符号（含 `AssignedInfo.RepInfoArray`、`GetCharacterIDFromTribeID`、`GetTeamMissionName`、`Subtract_DateTimeDateTime`、`GetTotalSeconds`、`Now`、`UPalBaseCampModel` 变换、`GetDisplayNickName`、`GetDatabaseCharacterParameter`、`GetLocalizedCharacterName`、`GetMapObjectName`、`BaseCampIdBelongTo` 等）均已在 `Pal.hpp`、`CoreUObject.hpp`、`Engine.hpp` 与 `Pal_enums.hpp` 核验。 |
+| L3 自动化 | `lua54 tests/run.lua` **88/88 通过**（0 失败），覆盖旧 `config-*.tsv` 兼容、批次持久化与下游释放、就地弹窗与纯单屏顶栏，以及上述 7 项实机 UX 优化与裸 `F10` / 6 级模糊搜索 / 实时远征倒计时和红/琥珀分级告警回归（注：`2026-12-02` 分片预览与占位窗主入口路径尚待补齐专项回归与独立审查）。 |
+| L4 隔离实机 | 使用固定 `-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"`：`01`–`08`（`17:10–18:02`）早于 UX 补丁与单屏重构；重构后单屏构建在 `01-streamlined-live-UE4SS.log`（`23:01–23:06`）与 `02-card1-and-exp-live-UE4SS.log`（`23:32–23:42`）已实机验证 0 Lua 报错、0 崩溃、中文帕鲁名（`熔焰娘` / `花丽娜`）及 `MachineParts ×10` 增量批次交付；**最新 7 项 UX 补丁（裸 `F10`、据点坐标 `(X, Y)`、卡片 1 远征倒计时/帕鲁、红/琥珀分级、一键核对解锁弹窗、输入法空格即时搜索、6 级容错模糊搜索）、`2026-12-02` 分片预览开窗候选及前序连续采集/纯外部自动远征/矿石全链路均 ⏳ 待实机验证**。 |
+
+- **开窗及直单**。17 个脚本部署哈希一致。核实 PID `30544` 使用固定隔离参数，17:11:18 日志加载 `v0.7.0-rc.2`，17:12:59 首次手动扫描 202 ms、3 个据点、24 个仓库、14 台设备，库存完整。维护者选中钉子并提交 309 的全局库存目标。17:17:53 原版接受 `MachineParts ×1`，系统指派手工作业 Lv.10 的帕鲁。17:18:46 依据设施和库存确认入库，账本清空。该阶段未发现 MOD Lua 报错。日志归档在 `%LOCALAPPDATA%\Temp\PalIndustrial-GoalLive-20261201-171054\01-direct-production-UE4SS.log`。
+- **重复提交**。维护者将同一钉子目标提高到 314 并重复操作。目标文件保留一个条目；17:21:22 原版接受一批 `MachineParts`，账本记录一批五件、基准库存 313，17:21:59 确认交付并清空。该轮只观察到一条原版接单记录。日志归档为同目录 `02-duplicate-production-UE4SS.log`。
+- **单层前置续产**。建立金属锭 314 的库存预留前产生过一笔 313 批的金属锭补货，已确认交付。钉子目标设为 319 后，17:27:36 接受金属锭前置订单一批，17:28:07 确认入库，同秒接受钉子订单一批。两级订单分别由具有生火和手工作业适应性的帕鲁执行，17:28:31 确认钉子入库、账本清空。同目录日志 `03-single-layer-UE4SS.log`。
+- **调拨与续产**。17:38:55 从另一据点调拨木材 1，当前据点由 3594 达到 3595。17:40:09 为木板前置只调拨所需木材 10。调拨后暂停，恢复时留用已调入材料，17:42:15 接受一批木板、17:42:47 入库。另一次 17:44:09 原版接受木板 20，17:44:14 通过关闭自动派工释放在岗帕鲁，账本仍留有原来一笔订单，17:44:39 确认交付并清空，无重复下单。快速刷新 10 次，日志记录一次 156 ms 的实际扫描。日志 `04-transfer-and-recovery-UE4SS.log`。
+- **缺设施仍可保存**。搜索并选中库存为零的神秘木板，保存目标 1。目标保留为 `0/1`，异常详情显示缺少可用兼容生产设施；其他目标仍执行。
+- **多层原料与远征**。维护者报告矿石链提示原料无法补货。实机配置显示该测试回合的远征自动派遣关闭。17:38:17 开启时原生草原远征成功启动，但当时没有有效目标，重现了开关误触发任意任务。源码已将开关改为仅保存配置，自动派遣要求真正的外部原料缺口、精确奖励匹配和原版任务确认。保留显式手动派遣及失败回滚，已完成离线验证。
+- **多层配方备选与恢复**。全局石炭 6712 全部预留且木炭库存为 0，碳纤维目标仍可保存并显示待补充材料。木材预留解除后，保留同一碳纤维目标，17:48:55 接受木炭 5，17:49:35 确认木炭入库并同秒提交木炭路线 `CarbonFiber2 ×1`，17:50:23 确认碳纤维入库，账本无待核验条目。木材等待期间观察到库存增加 30，日志未记录 MOD 新指派采集帕鲁，采集调度和矿石全链路继续待验。日志 `05-carbon-fiber-UE4SS.log`（同批 `01`–`06` 均归档于 `%LOCALAPPDATA%\Temp\PalIndustrial-GoalLive-20261201-171054\`）。
+- **冷重启重载与干净收尾**。`17:55:19–18:02:40` 使用部署的 `v0.7.0-rc.2` 冷重启隔离存档，日志确认正常加载 `Loaded v0.7.0-rc.2`，手动扫描耗时 `204.0 ms`（`camps=3 chests=24 stations=14 gatherers=1 expeditions=1 recipes=1061 incomplete=false`），6 条持久化测试目标以暂停态还原；`Ctrl+F10` 关窗并干净保存退回标题界面，全程 0 条 Lua 报错、0 条堆栈回溯。终版日志归档为 `07-fixed-restart-UE4SS.log` 与 `08-final-exit-UE4SS.log`。
+- **接手审查修复与环境收尾**。`17:57:40` Codex 达到用量上限后由 Gemini 团队接手修复独立审查发现的 2 P1 + 2 P2 + 2 P3 问题（`79/79` 回归通过），已将更新后的 17 个 `v0.7.0-rc.2` 脚本同步至游戏 MOD 目录（SHA-256 17/17 一致，原 `v0.7.0-rc.1` 脚本留存于 `scripts-before`），并已从 `profiles-before` 还原用户原有 8 个 `.tsv` 配置/目标/账本文件（Codex 测试目标保留于 `test-profiles-before-restart`）。
+- **UX、批次目标、帕鲁中文化及防卡顿优化（阶段离线闭环 `84/84`）**。在审查修复后完成 8 项用户反馈优化（覆盖 `industrial_game.lua`、`industrial_workforce.lua`、`industrial_goal.lua`、`industrial_planner.lua`、`main.lua`、`industrial_panel.lua`、`industrial_dashboard.lua`、`industrial_i18n.lua`）：1）搜索第 2 行候选区去重（当前选中物品已在候选胶囊显示时隐藏左侧重复卡片，并对同名条目补充区分标识）；2）数量输入框前新增显式 `本次生产：` / `Produce:` 标签（默认 `10`）；3）目标控制台提交切换为「再生产 N 个」增量批次语义（`baseStock + batchCount`、`PalIndustrialGoals v1` 持久化 8 列 `completed` 状态兼容旧 5/7 列、一次性 `已完成`/`Done` 锁定防止迟滞回弹、完工即释放库存预留供下游合成并防 `snapshot.incomplete` 误结单）；4）消除点击 `设定并执行` 时的阻塞卡顿（移除点击回调中的同步全量 `refresh()`，缺口 `> 0` 时合批 `60 ms` 延迟调度）；5）降低后台周期性卡顿（自适应 `LoopAsync(4000)` 心跳：运行中 `8 s` / 开窗空闲或暂停 `15 s` / 关窗空闲 `25 s` / 关窗暂停 `0 s`；派工扫描门控 + `16 s` 节流并保留下单即时旁路；`PalWorkBase` 跳过异地据点与惰性 `GetId()`；`300 s` `recipeEligibilityTtlSec` 与缓存 `recipeAvailability`）；6）基于 `UPalUIUtility::GetDisplayNickName`（去除 `BOSS_`/`PREDATOR_`/`GYM_` 前缀）、`UPalDatabaseCharacterParameter::GetLocalizedCharacterName` 与 `UPalUIUtility::GetMapObjectName`（全程 `M.valid(worldCtx)` + `pcall` 防护、0 禁用 API）及基准目录回退实现已派帕鲁与设施名中文化；7）移除显式 `↻ 刷新` 按钮改由自适应后台刷新承担；8）移除顶栏显眼的 `高级管理 >` 按钮并替换为紧凑 `中 / EN` 切换（`toggleLanguage`）。
+- **第一性原理单屏精简重构（阶段离线闭环 `12/12` + `82/82`）**。将旧 7 页高级管理面板连同专供其使用的 6 个废弃模块永久删除（`industrial_advisor.lua`、`industrial_history.lua`、`industrial_forecast.lua`、`industrial_simulator.lua`、`industrial_blueprint.lua`、`industrial_api.lua`，共 `-1,443` 行），并精简保留的 11 个纯核心模块（`industrial_panel.lua` -652、`main.lua` -453、`industrial_dashboard.lua` -394、`industrial_i18n.lua` -64、`industrial_config.lua` -44，合计移除 **3,050+ 行**冗余代码）；清理死快捷键（`Ctrl+F9`、`Ctrl+Shift+F9`、`Ctrl+E`、`Ctrl+D` 等）并以 `panel.isOpen()` 守护面板内快捷键（`Esc`、`Ctrl+F/G`、`F4`、`Ctrl+Shift+R`）。`industrial_config.lua` 读取含旧键的 `config-*.tsv` 保持 100% 向后兼容，写入仅保留精简核心键。原有 7 页高级界面收敛为**纯单屏目标控制台 + 2 个轻量就地池化弹窗**（`drawReviewModal` 与 `drawExceptionDetail`）。游戏 MOD 目录已同步清理至 `11/11` 核心脚本（`DEPLOY_SHA256_DIFF=0`，原 6 个废弃脚本已从游戏 MOD `Scripts/` 删除；`v0.7.0-rc.1` 原 17 脚本留存于 `scripts-before`，用户原有 8 个 `.tsv` 配置完好保留）。
+- **单屏精简构建实机验证（23:01–23:06 与 23:32–23:42）**。在最新 7 项 UX 补丁之前，对单屏精简构建执行了两轮隔离实机验证（`01-streamlined-live-UE4SS.log` `23:01–23:06` 与 `02-card1-and-exp-live-UE4SS.log` `23:32–23:42`）：全程 **0 条 Lua 报错、0 新增崩溃**，实机确认**中文帕鲁名显示（如 `熔焰娘` / `花丽娜`）**与 **`MachineParts ×10` 增量批次生产交付**。
+- **7 项最新实机 UX 补丁与裸 `F10` 热键改版（终版离线闭环 `12/12` + `88/88`）**。针对上述两轮实机体验问题继续完成 7 项改进并同步部署 `11/11` 核心脚本（`DEPLOY_SHA256_DIFF=0`）：1）**卡片 1 远征帕鲁状态**：安全读取 `AssignedInfo.RepInfoArray.Items`（`assignedCount`、`totalStrength`、经 `NickName` / `GetCharacterIDFromTribeID` + `palLabel` 解析的中文帕鲁名）、`UPalUIUtility::GetTeamMissionName`，以及经 `UKismetMathLibrary::Subtract_DateTimeDateTime` + `GetTotalSeconds`（含 UTC/本地 `Now()` 回退及 `.Ticks` mock 回退、零原生 UObject 驻留）计算的实时 `FDateTime` 倒计时与进度；2）**裸 `F10` 开关面板**：由 `Ctrl+F10` 改为裸 `F10`，消除幻兽帕鲁 `Ctrl` 翻滚冲突；3）**据点地图坐标 `(X, Y)`**：读取 `UPalBaseCampModel` 变换并换算游戏内地图坐标（`据点 (X, Y)` / `Base (X, Y)`，不可用时回退短 GUID），避免重复的 `据点：据点` 前缀；4）**红（`error`）/ 琥珀（`warn`）告警严格分离**：`goalMod.evaluate` 将健康推进态（`prerequisite`、`pending > 0` 活跃生产、暂停中 `access`）保持为 `running`（不再误标 `blocked`）；卡片 2 严格区分红色硬故障/人工核对与琥珀色提示，按类别加前缀并按 `(code, itemId)` 去重；5）**一键澄清人工核对弹窗**：点击任意 `canReview` 告警行直达升级后的 3 行就地核对弹窗，展示大白话原因、据点地图坐标、实时设备队列与库存差额证据、核对提示，并提供一键 `✓ 已核对 · 解锁并继续运行`（`acknowledgeAndResume`，保存失败原子 fail-closed 回滚）与 `仅解锁（保持暂停）`（`acknowledge`）；6）**输入法空格即时搜索**：纯 Lua `panel.isSearchBoxActive()`（GameThread 外 0 UObject 调用 + `0.5 s` 点击聚焦宽限）驱动 `Key.SPACE_BAR`（`50 ms`）内存即时过滤（初版曾带 `LoopAsync(300)`，随后移除并恢复 `LoopAsync(8000)` + 单帧画布缓存，不覆写输入法文本且不触发 `game.snapshot()`）；7）**6 级 UTF-8 容错模糊搜索**：`goalMod.normalizeSearchQuery` / `scoreSearchMatch` 支持多余标点（`钉子'`）、空格分词（`金属 锭`）、夹杂 ASCII（`钉子abc`）、有序子序列（`金锭`）、CJK 字符重叠（`钉子啊`）及纯标点回退默认候选。
+
+### 实机验收状态矩阵（`2026-12-01/02`，`-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"`）
+
+| 场景 | 状态 | 实机验收证据 / 待测说明 |
+| --- | --- | --- |
+| 冷启动、开窗及刷新（重构前 `01`–`08`） | ✅ 已通过 | `01`–`08` 隔离会话（`17:10–18:02`，早于 UX 补丁与单屏重构）稳定加载 `v0.7.0-rc.2`，冷重启扫描 `204.0 ms`（`recipes=1061 incomplete=false`），旧 `Ctrl+F10` 开关与退回标题界面 0 Lua 报错、0 新增崩溃。 |
+| 材料充足直单 / 重复去重 / 单层前置（重构前 `01`–`03`） | ✅ 已通过 | 重构前已通过钉子 `309` 直单、`314` 重复提交去重及 `319` 金属锭单层前置续产（`01`–`03`）。 |
+| 跨据点调拨、暂停恢复、缺设施保留与多层备选（重构前 `04`–`08`） | ✅ 已通过 | 重构前已通过跨据点调拨木材与释放帕鲁恢复、零库存神秘木板保留及 `Wood -> Charcoal -> CarbonFiber2` 多层备选；冷重启 6 条目标暂停还原（`04`/`05`/`07`/`08`）。 |
+| 单屏精简构建实机加载、中文帕鲁名与 `MachineParts ×10` 增量批次交付 | ✅ 已通过 | `01-streamlined-live-UE4SS.log`（`23:01–23:06`）与 `02-card1-and-exp-live-UE4SS.log`（`23:32–23:42`）在单屏精简构建（7 项最新补丁前）实机确认 0 Lua 报错、0 崩溃、中文帕鲁名（`熔焰娘` / `花丽娜`）及 `MachineParts ×10` 批次交付。 |
+| 裸 `F10` 开关与无 `Ctrl` 翻滚冲突（最新 7 项补丁） | ⏳ 待实机验证 | 需实机确认裸 `F10` 开/关面板不再触发幻兽帕鲁 `Ctrl` 翻滚，且 `panel.isOpen()` 守护下面板内快捷键正常。 |
+| 卡片 1 据点地图坐标 `(X, Y)` 与实时远征倒计时/帕鲁（最新 7 项补丁） | ⏳ 待实机验证 | 需实机核验卡片 1 显示 `据点 (X, Y)`（无 `据点：据点` 重复前缀）、远征派遣帕鲁中文名/数量/战力及 `FDateTime` 实时倒计时与进度。 |
+| 红/琥珀告警分离与 1 键 `✓ 已核对 · 解锁并继续运行` 弹窗（最新 7 项补丁） | ⏳ 待实机验证 | 需实机验证卡片 2 红（`error`）与琥珀（`warn`）严格分离及点击 `canReview` 行打开 3 行核对弹窗、执行 `acknowledgeAndResume` 与 `acknowledge` 回滚安全及跨弹窗 `Esc` 对称性。 |
+| 输入法空格即时搜索与 6 级模糊搜索（最新 7 项补丁） | ⏳ 待实机验证 | 需实机验证微软拼音空格上屏后 `50 ms` 纯内存即时过滤不覆写输入法文本、不卡顿（已移除原 `LoopAsync(300)` 轮询），以及 `钉子'`/`金属 锭`/`钉子abc`/`金锭`/`钉子啊`/纯标点 6 级容错匹配。 |
+| `F10` 分片预览扫描与轻量占位窗（2026-12-02 候选） | ⏳ 待部署与实机验证 | 需补齐主入口回归与独立审查后再部署隔离存档实测，对比改动前 `329 ms` HUD 间隔（扫描 `211 ms`）的开窗耗时、取消语义与活跃补货下单交付。 |
+| 旧 `config-*.tsv` 兼容、`中 / EN` 切换、下游预留释放与重启持久化 | ⏳ 待实机验证 | 需实机确认含旧键 `config-*.tsv` 加载、顶栏 `中 / EN` 切换、完工批次释放下游预留以及重启后 8 列 `completed` 状态还原。 |
+| 审查修复后连续采集、纯外部缺料自动远征与矿石全链路 | ⏳ 待实机验证 | 尚待实机验证连续采集帕鲁派工与 `recipeRank` 排序、纯外部缺料精确 `TargetMissionId` 自动远征匹配，以及 `Ore -> Ingot -> MachineParts` 全链路。 |
+
+## GitHub 发布包隔离复验（2026-11-30，UTC+8）
+
+| 级别 | 结果 |
+| --- | --- |
+| L1 发布包与部署 | GitHub `v0.7.0-rc.1`（`95f4604`）安装包的 SHA-256 与 GitHub 公布值一致，17 个 Lua 脚本部署哈希差异为 0。源码包中的 28 个文件逐一与公开标签核对，哈希差异为 0。 |
+| L2 静态检查 | `luac54 -p` 18/18，0 错误。发布脚本无改动，本轮没有新增产品 SDK 调用。 |
+| L3 自动回归 | Lua 5.4 回归 56/56，包括目标迁移、目标文件不可读时拒绝导入兼容镜像，以及远征完成态禁止出现 MOD 领奖动作。 |
+| L4 隔离实机 | 实测使用固定 `-UserDir`。发布包在四个隔离进程中成功加载开窗，首次扫描分别为 218、172、191、178 ms。复验期间未发现新的隔离崩溃转储或 Lua 异常日志。 |
+
+- **目标重载**。隔离配置预置两条真实目标：据点钉子 301 和显式全局帕鲁树晶锭 1。兼容文件同时含钉子与一个额外 AI 核心目标。第一次进入只显示两条真实目标。在游戏内将据点钉子设为 302，保存后关闭游戏。第二个游戏进程启动后仍只显示这两条，钉子为 303/302、范围为所选据点。未产生生产单，任务日志哈希保持一致。
+- **刷新连点**。11:56:41 连点 12 次刷新，操作约 1.7 秒。日志记录两次实际扫描（151、160 ms），游戏继续运行。
+- **一步设定并执行**。在据点已有 303 枚钉子时从发布版界面设定 304。11:58:31 日志记录金属锭一批，11:58:58 确认交付并下单钉子一批，11:59:38 确认钉子交付。面板库存升至 308/304，任务日志无待核验条目。
+- **异常追溯**。在全局 AI 核心库存为 1299 时设定 1300，面板显示缺少上游「烈阳金属」。打开异常卡片可见库存、依赖和建议。缺料时立即重规划仍保持阻塞，移除测试目标后异常卡片清除。
+- **远征启动失败**。第一次实测单击一次「立即派远征」，游戏拒绝战力不足的队伍，日志记录失败回滚，站点保持空闲。
+- **远征启动成功**。临时隔离辅助脚本只用于靠近远征所及选择已解锁的草原任务。11:52:57 通过发布版的「立即派远征」启动 `DUNGEON_GRASS`，MOD 面板与原版远征所均显示「远征中」。任务通过游戏自然计时。 12:23 自然完成，MOD 显示「请到远征所领奖」，开启自动派遣并刷新后仍保留待领奖态，12:24:00 日志确认状态 3。自动派遣开关旁的说明尾部在本机界面被截断，远征状态中的领奖提示完整。
+- **原版领取**。移除临时辅助脚本后重启隔离存档，12:30:46 日志仍确认远征状态 3。维护者随后在原版领取并反馈正常。12:37:20 日志记录远征恢复状态 1（空闲）。帕鲁终端逐项核对仍待验证。
+- **复验收尾**。关闭游戏后归档临时辅助脚本、四个进程的 UE4SS 日志与测试配置。已恢复 8 个 MOD 配置及账本文件并核对哈希。游戏目录保留公开候选版，正式存档未操作。
 
 ## Codex 接手记录（2026-11-29，UTC+8）
 
@@ -227,6 +284,6 @@
 
 | 环境 | 当前状态与边界 |
 | --- | --- |
-| Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`（单人） | `v0.5.0-rc.2` 通过 L1 部署同步（`DEPLOY_SHA256_DIFF=0`）、L2（18/18 与 `team-reviewer` `APPROVE`）、L3（47/47）及 **L4 底层读写原语隔离实测**（PID `10692` 17 只帕鲁读取与 `StationDeforest2_0` 派工/解派闭环）；`v0.5.0-rc.2` 完整端到端联调验收待实机执行（`v0.4.0-rc.3` 已于此前实机通过，见第 5 节 D）。 |
+| Windows Steam `1.0.5.102999` + UE4SS Experimental `2281fa31`（单人） | `v0.7.0-rc.2`（基于 `95f4604` 未提交工作树）：收敛为 11 个纯核心脚本 + 单屏目标控制台 + 2 个就地池化弹窗，并完成裸 `F10` 热键改版与 7 项实机 UX 优化；L1 `11/11` 脚本部署同步（`DEPLOY_SHA256_DIFF=0`）、L2 `luac54 -p` **12/12**（`Pal.hpp`/`CoreUObject.hpp`/`Engine.hpp`/`Pal_enums.hpp` 符号核验、0 悬空引用、0 禁用 API）、L3 `88/88` 回归通过。L4 隔离存档在 `01`–`08`（`17:10–18:02`，重构前）通过旧形态主流程，在 `01-streamlined-live-UE4SS.log`（`23:01–23:06`）与 `02-card1-and-exp-live-UE4SS.log`（`23:32–23:42`）验证单屏精简构建 0 Lua 报错/0 崩溃、中文帕鲁名（`熔焰娘`/`花丽娜`）与 `MachineParts ×10` 批次交付；**最新 7 项 UX 补丁（裸 `F10`、据点坐标 `(X, Y)`、实时远征倒计时/帕鲁、红/琥珀分级、一键核对解锁弹窗、输入法空格即时搜索、6 级模糊搜索）及连续采集/外部自动远征/矿石全链路均 ⏳ 待实机验证**。公开基线 `v0.7.0-rc.1`（`95f4604`）已通过 L1–L3（56/56）及隔离复验；历史基线 `v0.5.0-rc.2` 见第 5 节 D（`v0.4.0-rc.3`）与第 6 节前序记录。 |
 | Windows Steam 房主 / 多人客户端 / 专用服务器 | 未验收；写入依赖本地权威玩家与客户端 UMG |
 | Steam Deck / Linux Proton / macOS / 主机 | 未验证 |

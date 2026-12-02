@@ -229,6 +229,13 @@ end
 -- Builds a deterministic live Pal dispatch plan (unassign finished/unhealthy mod-managed
 -- workers first, then assign best eligible idle/unfixed workers to active stations
 -- and needed resource gathering pits).
+function M.canStaffGatherer(gatherer)
+    local fixedType = gatherer.assignableFixedType
+    return gatherer.isWorkable ~= false and gatherer.workState == 1 and gatherer.workGuid ~= nil
+        and (fixedType == 0 or fixedType == 2) and not gatherer.energyWaiting
+        and not gatherer.cannotApproach and gatherer.workSuitability ~= nil
+end
+
 function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
     options = options or {}
     state = state or {}
@@ -544,7 +551,6 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                         busyOnNeededGatherer[pid] = true
                     end
                 end
-                local fixedType = g.assignableFixedType
                 local maxWorkers = math.max(1, g.maxWorkers or 1)
                 local effectiveAssigned = g.assignedWorkers or 0
                 local managedSet = activeManagedGatherers[g.id]
@@ -555,13 +561,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                         end
                     end
                 end
-                if g.isWorkable ~= false
-                    and g.workState == 1
-                    and g.workGuid ~= nil
-                    and (fixedType == 0 or fixedType == 2)
-                    and not g.energyWaiting
-                    and not g.cannotApproach
-                    and g.workSuitability ~= nil
+                if M.canStaffGatherer(g)
                     and effectiveAssigned < maxWorkers
                     and (g.fixedWorkers or 0) < maxWorkers
                     and not (state.stationFailUntil[g.id] and now < state.stationFailUntil[g.id])
@@ -645,7 +645,8 @@ function M.selectExpeditionMission(expedition, missingMaterials, gatherableSet, 
             local score, matched = 0, {}
             for _, item in ipairs(m.rewardList or {}) do
                 local shortage = missingMaterials[item]
-                if type(shortage) == "number" and shortage > 0 then
+                if type(shortage) == "number" and shortage > 0
+                    and (not options.externalOnly or not gatherableSet[item]) then
                     local weight = gatherableSet[item] and 1 or 2
                     score = score + shortage * weight
                     matched[#matched + 1] = item

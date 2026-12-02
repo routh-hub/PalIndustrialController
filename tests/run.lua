@@ -3,10 +3,8 @@ package.path = "PalIndustrialController/Scripts/?.lua;" .. package.path
 local game = require("industrial_game")
 local planner = require("industrial_planner")
 local journal = require("industrial_journal")
-local advisor = require("industrial_advisor")
 local workforce = require("industrial_workforce")
 local dashboard = require("industrial_dashboard")
-local history = require("industrial_history")
 local passed = 0
 
 local function test(name, run)
@@ -134,6 +132,72 @@ test("Recipe eligibility is shared across stations and reread on the next snapsh
     equal(rowChecks, 1)
 end)
 
+test("Recipe catalog retains locked and unbuilt recipes without making their stations runnable", function()
+    game.resetCaches()
+    local oldName, oldFindAll, oldStaticFind = FName, FindAllOf, StaticFindObject
+    local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+    local function valid() return true end
+    FName = function(value) return { ToString = function() return value end } end
+    local camp, guild, stationId = guid(11), guid(12), guid(13)
+    local base = { IsValid = valid, IsAvailable = valid, GetGroupIdBelongTo = function() return guild end }
+    local station = {
+        IsValid = valid, GetBaseCampIdBelongTo = function() return camp end,
+        GetInstanceId = function() return stationId end, GetModelInstanceId = function() return stationId end,
+        RecipeIds = { FName("built"), FName("locked") }, GetCurrentRecipeId = function() return FName("None") end,
+        GetRemainCreateNum = function() return 0 end, GetProductSlot = function() return nil end,
+    }
+    local unlocked = { built = true, unbuilt = true, invalid = true }
+    local tableReads = 0
+    local access = {
+        IsValid = valid,
+        GetRowNames = function()
+            tableReads = tableReads + 1
+            return { FName("built"), FName("locked"), FName("unbuilt"), FName("invalid") }
+        end,
+        BP_FindRow = function(_, id)
+            local name = id:ToString()
+            return {
+                Product_Id = FName(name .. "Item"), Product_Count = name == "invalid" and 0 or 2,
+                Material1_Id = FName(ore), Material1_Count = 3,
+            }
+        end,
+    }
+    local technology = {
+        IsValid = valid, IsUnlockCraftRecipe = function(_, id) return unlocked[id:ToString()] == true end,
+        IsDeniedRecipe = function() return false end,
+    }
+    local context = {
+        guild = game.guid(guild),
+        playerState = { GuildBelongTo = { BaseCampIds = { camp } }, GetTechnologyData = function() return technology end },
+        baseManager = { TryGetModel = function(_, _, result) result.OutModel = base; return true end },
+        mapManager = { FindConcreteModel = function() return station end, FindModel = function() return base end },
+    }
+    FindAllOf = function(class) return class == "PalMapObjectConvertItemModel" and { station } or {} end
+    StaticFindObject = function() return { GetItemRecipeDataTableAccess = function() return access end } end
+
+    local snapshot = game.snapshot(context)
+    equal(snapshot.recipes.built.materials[ore], 3)
+    equal(snapshot.stations[1].recipes.built, true)
+    equal(snapshot.stations[1].recipes.locked, nil)
+    equal(snapshot.recipes.unbuilt, nil)
+    equal(snapshot.recipeCatalogByOutput.lockedItem[1].count, 2)
+    equal(snapshot.recipeAvailability.lockedItem.unlocked, false)
+    equal(snapshot.recipeCatalogByOutput.unbuiltItem[1].materials[ore], 3)
+    equal(snapshot.recipeAvailability.unbuiltItem.unlocked, true)
+    equal(snapshot.recipeAvailability.unbuiltItem.hasFacility, false)
+    equal(snapshot.recipeAvailability.builtItem.hasFacility, true)
+    equal(snapshot.recipeCatalogByOutput.invalidItem, nil)
+    equal(snapshot.stock[ore], nil)
+
+    unlocked.locked = true
+    snapshot = game.snapshot(context)
+    equal(snapshot.stations[1].recipes.locked, true)
+    equal(snapshot.recipeAvailability.lockedItem.unlocked, true)
+    equal(tableReads, 1)
+    game.resetCaches()
+    FName, FindAllOf, StaticFindObject = oldName, oldFindAll, oldStaticFind
+end)
+
 local function chain()
     local a, b, c = { id = "a", stock = {} }, { id = "b", stock = {} }, { id = "c", stock = {} }
     return {
@@ -241,6 +305,299 @@ test("Cyclic recipes stop within the planning budget", function()
     equal(why.message, "配方存在循环")
 end)
 
+test("A saved goal transfers partial supplies, waits for upstream work, and resumes after synchronization", function()
+    local state = chain()
+    local final = "FinalAssembly"
+    local oven, bench = state.stations[1], state.stations[2]
+    local assembly = { id = "assembly", camp = "c", recipes = { assemble = true }, idle = true, outputCount = 0 }
+    state.stations[3] = assembly
+    state.stationIds = { oven = oven, bench = bench, assembly = assembly }
+    state.recipes.refine.count, state.recipes.refine.materials[ore] = 1, 4
+    state.recipes.craft.materials[ingot] = 1
+    state.recipes.assemble = { id = "assemble", output = final, count = 1, materials = { [product] = 2 } }
+    local goals = { { id = "c:" .. final, campId = "c", itemId = final, target = 1, enabled = true } }
+    local diagnostics = {}
+    local options = { goalDiagnostics = diagnostics }
+    local function changeStock(item, a, b, c)
+        state.campById.a.stock[item], state.campById.b.stock[item], state.campById.c.stock[item] = a, b, c
+        state.stock[item] = a + b + c
+    end
+    local function plan(camp)
+        return planner.nextForGoals(state, goals, nil, camp, options)
+    end
+
+    changeStock(ore, 2, 1, 0)
+    local transfer = assert(plan("b"))
+    equal(transfer.kind, "transfer")
+    equal(transfer.item, ore)
+    equal(transfer.source, "a")
+    equal(transfer.destination, "b")
+    equal(transfer.amount, 2)
+    changeStock(ore, 0, 3, 0)
+    local action, why = plan("b")
+    equal(action, nil)
+    equal(why.code, "material")
+    equal(why.item, ore)
+    equal(planner.collectMissingMaterials(state, goals)[ore], 1)
+
+    changeStock(ore, 0, 4, 0)
+    action = assert(plan("b"))
+    equal(action.kind, "produce")
+    equal(action.recipe.id, "refine")
+    equal(action.batches, 1)
+    equal(diagnostics[goals[1].id].phase, "prerequisite")
+
+    changeStock(ore, 0, 0, 0)
+    state.pending[ingot], state.awaiting[ingot] = 1, oven.id
+    oven.idle, oven.queueItem, oven.queueCount = false, ingot, 1
+    action, why = plan("b")
+    equal(action, nil)
+    equal(why.code, "queue")
+
+    state.incomplete = true
+    equal(plan("b"), nil)
+    state.incomplete = false
+    state.pending[ingot], state.awaiting[ingot] = nil, nil
+    oven.idle, oven.queueItem, oven.queueCount = true, nil, 0
+    changeStock(ingot, 0, 1, 0)
+    transfer = assert(plan("c"))
+    equal(transfer.kind, "transfer")
+    equal(transfer.item, ingot)
+    equal(transfer.source, "b")
+    equal(transfer.destination, "c")
+    equal(transfer.amount, 1)
+    changeStock(ingot, 0, 0, 1)
+
+    action = assert(plan("c"))
+    equal(action.recipe.id, "craft")
+    equal(action.batches, 1)
+    changeStock(ingot, 0, 0, 0)
+    changeStock(product, 0, 0, 2)
+    action = assert(plan("c"))
+    equal(action.recipe.id, "assemble")
+    equal(action.batches, 1)
+    state.pending[final] = 1
+    assembly.idle, assembly.queueItem, assembly.queueCount = false, final, 1
+    equal(plan("c"), nil)
+    changeStock(final, 0, 0, 1)
+    state.pending[final] = nil
+    assembly.idle, assembly.queueItem, assembly.queueCount = true, nil, 0
+    action, why = plan("c")
+    equal(action, nil)
+    equal(why.code, "covered")
+    equal(goals[1].target, 1)
+end)
+
+test("Dependency shortage counts shared inputs once across branches and across goals", function()
+    local state = chain()
+    local partA, partB, final, spare = "SharedPartA", "SharedPartB", "SharedFinal", "SharedSpare"
+    state.stations[2].recipes = { partA = true, partB = true, final = true, spare = true }
+    state.recipes = {
+        partA = { id = "partA", output = partA, count = 1, materials = { [ore] = 3 } },
+        partB = { id = "partB", output = partB, count = 1, materials = { [ore] = 2 } },
+        final = { id = "final", output = final, count = 1, materials = { [partA] = 2, [partB] = 2 } },
+        spare = { id = "spare", output = spare, count = 1, materials = { [ore] = 2 } },
+    }
+    state.campById.a.stock[ore], state.campById.c.stock[ore], state.stock[ore] = 2, 4, 6
+    local goals = { { campId = "c", itemId = final, target = 1 } }
+    local missing = planner.collectMissingMaterials(state, goals)
+    equal(missing[ore], 4)
+    goals[2] = { campId = "c", itemId = spare, target = 1 }
+    missing = planner.collectMissingMaterials(state, goals)
+    equal(missing[ore], 6)
+    equal(missing[partA], nil)
+    equal(missing[partB], nil)
+    equal(state.stock[ore], 6)
+    equal(state.campById.a.stock[ore], 2)
+    equal(state.campById.c.stock[ore], 4)
+end)
+
+test("Pending materials reserved for one camp do not satisfy an unrelated production goal", function()
+    local state = chain()
+    state.campById.b.stock[ore], state.stock[ore] = 2, 2
+    local reservedQueue = {
+        id = "reserved-queue", camp = "a", idle = false, recipes = { refine = true }, queueItem = ingot, queueCount = 3,
+    }
+    state.stations[#state.stations + 1] = reservedQueue
+    state.stationIds[reservedQueue.id] = reservedQueue
+    state.pending[ingot] = 3
+    local goals = {
+        { campId = "a", itemId = ingot, target = 3 },
+        { campId = "c", itemId = product, target = 2 },
+    }
+    local action = assert(planner.nextForGoals(state, goals, nil, "b"))
+    equal(action.kind, "produce")
+    equal(action.station.id, "oven")
+    equal(action.item, ingot)
+    equal(action.batches, 1)
+    equal(action.goalId, "c:" .. product)
+end)
+
+test("Prerequisite blockers distinguish technology, facilities, and an available gathering source", function()
+    local state = chain()
+    state.stations = { state.stations[2] }
+    local goals = { { campId = "c", itemId = product, target = 2 } }
+    state.recipeAvailability = { [ingot] = { hasRecipe = true, unlocked = false, hasFacility = false } }
+    local action, why = planner.nextForGoals(state, goals, nil, "c")
+    equal(action, nil)
+    equal(why.code, "technology")
+    equal(why.item, ingot)
+
+    state.recipeAvailability[ingot].unlocked = true
+    action, why = planner.nextForGoals(state, goals, nil, "c")
+    equal(action, nil)
+    equal(why.code, "station")
+    equal(why.item, ingot)
+
+    state.recipeAvailability[ingot] = nil
+    state.gatherers = { { id = "ingot-pit", camp = "a", productItem = ingot, isWorkable = true } }
+    action, why = planner.nextForGoals(state, goals, nil, "c")
+    equal(action, nil)
+    equal(why.code, "material")
+    equal(why.item, ingot)
+    equal(why.phase, "materials")
+    equal(why.station, "ingot-pit")
+
+    state.gatherers = {}
+    action, why = planner.nextForGoals(state, goals, nil, "c")
+    equal(action, nil)
+    equal(why.code, "material")
+    equal(why.phase, nil)
+    equal(goals[1].target, 2)
+end)
+
+test("Alternate recipes share raw stock across prerequisite branches", function()
+    local state = chain()
+    local camp, bench = state.campById.c, state.stations[2]
+    camp.stock[ore], state.stock[ore] = 1, 1
+    bench.recipes = { routeA = true, routeB = true, makeX = true, makeY = true, makeZ = true }
+    state.recipes = {
+        routeA = { id = "routeA", output = product, count = 1, materials = { X = 1, Z = 1 } },
+        routeB = { id = "routeB", output = product, count = 1, materials = { Y = 1 } },
+        makeX = { id = "makeX", output = "X", count = 1, materials = { [ore] = 1 } },
+        makeY = { id = "makeY", output = "Y", count = 1, materials = { [ore] = 1 } },
+        makeZ = { id = "makeZ", output = "Z", count = 1, materials = { [ore] = 1 } },
+    }
+    local goals = { { campId = "c", itemId = product, target = 1 } }
+    local action = assert(planner.nextForGoals(state, goals, nil, "c"))
+    equal(action.recipe.id, "makeY")
+    equal(planner.collectMissingMaterials(state, goals)[ore], nil)
+    camp.stock[ore], state.stock[ore] = 0, 0
+    camp.stock.Y, state.stock.Y = 1, 1
+    action = assert(planner.nextForGoals(state, goals, nil, "c"))
+    equal(action.recipe.id, "routeB")
+end)
+
+test("Hard blocker for a full target still allows a feasible partial batch", function()
+    local state = chain()
+    local camp, bench = state.campById.c, state.stations[2]
+    bench.recipes = { assemble = true, refine = true }
+    state.stations = { bench }
+    state.recipes = {
+        assemble = { id = "assemble", output = product, count = 1, materials = { Locked = 1, [ingot] = 1 } },
+        refine = { id = "refine", output = ingot, count = 1, materials = { [ore] = 1 } },
+    }
+    state.recipeAvailability = { Locked = { hasRecipe = true, unlocked = false } }
+    camp.stock.Locked, state.stock.Locked = 1, 1
+    camp.stock[ore], state.stock[ore] = 1, 1
+    local goals = { { campId = "c", itemId = product, target = 2 } }
+    local action = assert(planner.nextForGoals(state, goals, nil, "c"))
+    equal(action.recipe.id, "refine")
+    equal(action.batches, 1)
+
+    camp.stock[ore], state.stock[ore] = 0, 0
+    state.gatherers = { { id = "pit", camp = "c", productItem = ore, isWorkable = true } }
+    equal(planner.collectMissingMaterials(state, goals)[ore], 1)
+    camp.stock[ingot], state.stock[ingot] = 1, 1
+    action = assert(planner.nextForGoals(state, goals, nil, "c"))
+    equal(action.recipe.id, "assemble")
+    equal(action.batches, 1)
+end)
+
+test("A local recipe takes precedence over an equally viable remote alternative", function()
+    local state = chain()
+    local camp, near, far = state.campById.c, state.stations[2], state.stations[1]
+    camp.stock[ore], state.stock[ore] = 1, 1
+    far.recipes = { far = true }
+    near.recipes = { near = true, makeX = true, makeY = true }
+    state.recipes = {
+        far = { id = "far", output = product, count = 1, materials = { X = 1 } },
+        near = { id = "near", output = product, count = 1, materials = { Y = 1 } },
+        makeX = { id = "makeX", output = "X", count = 1, materials = { [ore] = 1 } },
+        makeY = { id = "makeY", output = "Y", count = 1, materials = { [ore] = 1 } },
+    }
+    local action = assert(planner.nextForGoals(state, { { itemId = product, target = 1 } }, nil, camp.id))
+    equal(action.recipe.id, "makeY")
+end)
+
+test("Nested alternatives preserve inventory allocated to rigid sibling inputs", function()
+    local state = chain()
+    local camp, bench = state.campById.c, state.stations[2]
+    camp.stock[ore], state.stock[ore] = 1, 1
+    camp.stock.Wood, state.stock.Wood = 1, 1
+    bench.recipes = { make = true, fromOre = true, fromWood = true }
+    state.recipes = {
+        make = { id = "make", output = product, count = 1, materials = { X = 1, [ore] = 1 } },
+        fromOre = { id = "fromOre", output = "X", count = 1, materials = { [ore] = 1 } },
+        fromWood = { id = "fromWood", output = "X", count = 1, materials = { Wood = 1 } },
+    }
+    local goals = { { itemId = product, target = 1 } }
+    local action = assert(planner.nextForGoals(state, goals, nil, camp.id))
+    equal(action.recipe.id, "fromWood")
+    equal(planner.collectMissingMaterials(state, goals)[ore], nil)
+    camp.stock.X, state.stock.X = 1, 1
+    action = assert(planner.nextForGoals(state, goals, nil, camp.id))
+    equal(action.recipe.id, "make")
+end)
+
+test("Transfers cannot alter the receipt baseline of a pending production order", function()
+    local state = chain()
+    local source, destination, station = state.campById.a, state.campById.b, state.stations[1]
+    source.stock[ingot], state.stock[ingot] = 10, 10
+    destination.storageKey = "same-storage"
+    station.idle, station.activeRecipe, station.queueItem, station.queueCount = false, "refine", ingot, 4
+    state.stationIds[station.id] = station
+    state.awaiting[ingot], state.pending[ingot] = station.id, 4
+    state.awaitingCampByItem = { [ingot] = destination.id }
+    local goals = { { campId = destination.id, itemId = ingot, target = 10 } }
+    local action, why = planner.nextForGoals(state, goals, nil, destination.id)
+    equal(action, nil)
+    equal(why.code, "queue")
+    local persist = function() error("a held transfer must never reach the journal write") end
+    local moved, _, code = game.move({ currentCamp = destination.id }, state, {
+        source = source.id, destination = destination.id, item = ingot, amount = 6,
+    }, persist)
+    equal(moved, nil)
+    equal(code, "delivery")
+    station.idle, station.activeRecipe, station.queueItem, station.queueCount = true, nil, nil, nil
+    local record = { first = station.id, second = destination.id, item = ingot, recipe = "refine",
+        baseline = 0, count = 4, seen = true, storageKey = destination.storageKey }
+    local outcome, missing = journal.observe(record, state, 100)
+    equal(outcome, "waiting")
+    equal(missing, 4)
+    state.awaiting[ingot], state.pending[ingot], state.awaitingCampByItem[ingot] = nil, nil, nil
+    action = assert(planner.nextForGoals(state, goals, nil, destination.id))
+    equal(action.kind, "transfer")
+    equal(action.amount, 10)
+end)
+
+test("A usable prerequisite recipe replaces an alternative in native cooldown", function()
+    local state = chain()
+    local camp, bench = state.campById.c, state.stations[2]
+    camp.stock[ore], state.stock[ore] = 1, 1
+    camp.stock.Wood, state.stock.Wood = 1, 1
+    bench.recipes = { make = true, fromOre = true, fromWood = true }
+    state.recipes = {
+        make = { id = "make", output = product, count = 1, materials = { X = 1 } },
+        fromOre = { id = "fromOre", output = "X", count = 1, materials = { [ore] = 1 } },
+        fromWood = { id = "fromWood", output = "X", count = 1, materials = { Wood = 1 } },
+    }
+    local goals = { { itemId = product, target = 1 } }
+    local rejected = { [bench.id .. "/fromOre"] = { diagnostic = { code = "energy", message = "cooldown" } } }
+    local action = assert(planner.nextForGoals(state, goals, rejected, camp.id))
+    equal(action.recipe.id, "fromWood")
+end)
+
 local idA, idB = string.rep("a", 32), string.rep("b", 32)
 local function temporaryPath()
     local path = os.tmpname()
@@ -249,6 +606,43 @@ local function temporaryPath()
     end
     return path
 end
+
+test("Resubmitting the same saved goal during a native order neither duplicates the goal nor opens a second order", function()
+    local goalMod = require("industrial_goal")
+    local state = chain()
+    local goalList = {}
+    local path = temporaryPath()
+    os.remove(path)
+    assert(goalMod.upsert(goalList, "*", product, 4))
+    assert(goalMod.write(path, goalList))
+    local bench = state.stations[2]
+    state.campById.c.stock[ingot], state.stock[ingot] = 8, 8
+    local order = assert(planner.nextForGoals(state, goalList, nil, "c"))
+    equal(order.recipe.id, "craft")
+    equal(order.batches, 2)
+
+    state.campById.c.stock[ingot], state.stock[ingot] = 4, 4
+    state.pending[product], state.awaiting[product] = 4, bench.id
+    state.stationIds[bench.id] = bench
+    bench.idle, bench.queueItem, bench.queueCount = false, product, 4
+    goalList = assert(goalMod.read(path))
+    assert(goalMod.upsert(goalList, "*", product, 4))
+    assert(goalMod.write(path, goalList))
+    goalList = assert(goalMod.read(path))
+    equal(#goalList, 1)
+    local noDuplicate, why = planner.nextForGoals(state, goalList, nil, "c")
+    equal(noDuplicate, nil)
+    equal(why.code, "queue")
+
+    state.campById.c.stock[product], state.stock[product] = 4, 4
+    state.pending[product], state.awaiting[product] = nil, nil
+    bench.idle, bench.queueItem, bench.queueCount = true, nil, 0
+    noDuplicate, why = planner.nextForGoals(state, goalList, nil, "c")
+    equal(noDuplicate, nil)
+    equal(why.code, "covered")
+    os.remove(path)
+    os.remove(path .. ".previous")
+end)
 
 test("Task journal round trips production and transfer and fails closed on partial data", function()
     local path = temporaryPath()
@@ -417,17 +811,6 @@ test("Native production refuses remote execution and records intent before submi
     equal(table.concat(calls, ","), "persist,transport,submit")
 end)
 
-test("Read-only diagnostics identify evidence and avoid attributing queue waits to Pal labor", function()
-    local result = advisor.describe({ code = "queue", message = "等待设备空闲", goal = product,
-        camp = "b" }, {}, { campById = { b = { name = "测试据点" } }, at = 200 }, function(_, item) return item end)
-    equal(result[1], "等待设备空闲")
-    local joined = table.concat(result, "\n")
-    assert(joined:find("测试据点", 1, true))
-    assert(joined:find("安全模式", 1, true))
-    assert(joined:find("内置帕鲁基线数据", 1, true))
-    assert(joined:find("无法判断帕鲁是否缺员", 1, true))
-end)
-
 test("P0 planner surfaces power outage, blocked path, and full destination chest cleanly", function()
     local state = chain()
     state.stock[ingot], state.campById.c.stock[ingot] = 20, 20
@@ -577,131 +960,24 @@ test("P1 workforce adapter safely degrades without traversing Pal containers or 
     equal(dangerousCalls, 0)
 end)
 
-test("P1 advisor separates non-labor blockers, prioritizes owned Palbox, respects locks and strategies", function()
+test("P2 dashboard campLabel sanitization and 20-entry transfer ring buffer work cleanly", function()
     local snap = {
-        at = 1000,
         campById = {
-            campA = { id = "campA", name = "加工据点" },
-            campB = { id = "campB", name = "矿场据点" },
+            abcdef123456 = { id = "abcdef123456", name = "据点甲" },
+            fedcba654321 = { id = "fedcba654321", name = "テンプレート名_01" },
         },
     }
-    local wf = {
-        readable = true,
-        playerLevel = 18,
-        camps = {
-            campA = {
-                { name = "薇莉塔", suitabilities = { [3] = 2, [5] = 2 }, disabled = { [5] = true }, sanity = 90, stomachRate = 0.7, sick = 0, currentSuitability = 3 },
-            },
-            campB = {
-                { name = "阿努比斯-矿场", suitabilities = { [5] = 4, [8] = 3 }, disabled = {}, sanity = 95, stomachRate = 0.8, sick = 0, currentSuitability = 8 },
-            },
-        },
-        palbox = {
-            { name = "焰巫狐-终端", suitabilities = { [1] = 2, [5] = 3 }, disabled = {}, sanity = 100, stomachRate = 0.9, sick = 0, currentSuitability = 0 },
-        },
-    }
-
-    -- Material blocker must NOT claim Pal labor solves it
-    local mat = advisor.analyze({ code = "material", message = "缺料", item = ore, goal = product, camp = "campA" }, snap, wf)
-    equal(mat.isLaborBottleneck, false)
-    assert(mat.nonLaborAdvice:find("原料短缺", 1, true))
-    equal(#mat.ownedCandidates, 0)
-
-    -- Handcraft queue blocker with disabled worker in campA -> detects player lock, recommends Palbox first, then campB with opportunity cost
-    local hc = advisor.analyze({ code = "queue", message = "原版生产排队中", item = product, goal = product, camp = "campA", suitability = 5 },
-        snap, wf, { strategy = "low_cost", advanced = true })
-    equal(hc.isLaborBottleneck, true)
-    assert(hc.laborFinding:find("手动关闭", 1, true))
-    equal(hc.ownedCandidates[1].source, "palbox")
-    equal(hc.ownedCandidates[1].pal.name, "焰巫狐-终端")
-    equal(hc.ownedCandidates[2].source, "other_camp")
-    assert(hc.ownedCandidates[2].opportunityCost:find("采矿", 1, true))
-    assert(#hc.cultivation >= 3)
-
-    -- Strategy difference: low_cost vs max_throughput for kindling (1)
-    local lowKind = advisor.analyze({ code = "queue", message = "排队", item = ingot, camp = "campA", suitability = 1 },
-        snap, wf, { strategy = "low_cost" })
-    local maxKind = advisor.analyze({ code = "queue", message = "排队", item = ingot, camp = "campA", suitability = 1 },
-        snap, wf, { strategy = "max_throughput" })
-    assert(lowKind.speciesCandidates[1].id ~= maxKind.speciesCandidates[1].id)
-    equal(maxKind.speciesCandidates[1].id, "Umihebi_Fire")
-    equal(maxKind.speciesCandidates[1].longTerm, true)
-    equal(advisor.nextStrategy("low_cost"), "balanced")
-    equal(advisor.nextStrategy("max_throughput"), "low_cost")
-end)
-
-test("P2 dashboard tabs, production alerts, transfer ring buffer, and history series work cleanly", function()
-    equal(#dashboard.tabs, 7)
-    equal(dashboard.step("overview", 1), "inventory")
-    equal(dashboard.step("overview", -1), "settings")
-    local snap = {
-        camps = { { id = "abcdef123456", name = "据点甲", chestCount = 4, stationCount = 2 } },
-        campById = { abcdef123456 = { id = "abcdef123456", name = "据点甲" } },
-        chests = 4,
-        stations = {
-            { id = "111111222222", camp = "abcdef123456", queueItem = product, queueCount = 5, outputCount = 0, energyRequired = true, energyWaiting = true },
-        },
-        stock = { [product] = 10 },
-    }
-    local state = { currentCamp = "abcdef123456", itemLabel = function(id) return id end }
-    local home = dashboard.home(snap, {}, state)
-    equal(home.targetCount, 0)
-    equal(home.blocked, false)
-    snap.manualReview = { [product] = true }
-    state.blocked, state.canAcknowledge = "订单待核验 · " .. product, true
-    state.deliveries = { [product] = { kind = "P", item = product, first = "111111222222", second = "abcdef123456", count = 5, manual = true } }
-    home = dashboard.home(snap, { [product] = 50, [ore] = 50 }, state)
-    equal(home.shortages[1].item, product)
-    equal(home.shortageCount, 2)
-    equal(home.blocked, true)
-    equal(home.reviewSection, "production")
-    equal(#home.reviewOrders, 1)
-    equal(home.canAcknowledge, true)
-    state.canAcknowledge = false
-    equal(dashboard.home(snap, { [product] = 50 }, state).canAcknowledge, false)
-    snap.incomplete = true
-    equal(dashboard.home(snap, { [product] = 50 }, state).shortageCount, 0)
-    snap.incomplete = false
-    local prod = dashboard.production(snap, {}, function(id) return id end)
-    equal(#prod.rows, 1)
-    equal(prod.rows[1].warning, true)
-    assert(prod.rows[1].cells[6]:find("缺电", 1, true))
+    equal(dashboard.campLabel(snap, nil), "未知据点")
+    equal(dashboard.campLabel(snap, "abcdef123456"), "据点甲 · abcdef")
+    equal(dashboard.campLabel(snap, "fedcba654321"), "据点 fedcba")
+    equal(dashboard.campLabel(snap, "999999888888"), "据点 999999")
     local logBuf = {}
     for i = 1, 25 do
         dashboard.addTransfer(logBuf, { at = 100 + i, item = ingot, source = "abcdef123456", destination = "abcdef123456", amount = i })
     end
     equal(#logBuf, 20)
     equal(logBuf[1].amount, 6)
-    local hist = {}
-    for i = 1, 3 do
-        history.record(hist, { at = 100 + i * 10, stock = { [product] = i * 5 }, storage = { s1 = true } }, { [product] = 50 })
-    end
-    local lines, series = history.describe(hist, product, "产品")
-    equal(#series, 3)
-    assert(lines[3]:find("+10", 1, true))
-end)
-
-test("Stock history has a fixed bound and resets after gaps, changes and incomplete reads", function()
-    local samples = {}
-    local state = { stock = { [ore] = 20 }, storage = { a = true } }
-    for index = 1, 60 do
-        state.at, state.stock[ore] = 100 + 8 * index, index
-        history.record(samples, state, { [ore] = 10 })
-    end
-    equal(#samples, 30)
-    equal(history.describe(samples, ore, ore)[3], "232 秒内库存净变化  +29")
-    state.incomplete = true
-    history.record(samples, state, { [ore] = 10 })
-    assert(history.describe(samples, ore, ore)[2]:find("读取中断", 1, true))
-    state.incomplete, state.at = false, state.at + 8
-    history.record(samples, state, { [ore] = 10 })
-    equal(#samples, 1)
-    state.storage.b, state.at = true, state.at + 8
-    history.record(samples, state, { [ore] = 10 })
-    equal(#samples, 1)
-    state.at = state.at + 60
-    history.record(samples, state, { [ore] = 10 })
-    equal(#samples, 1)
+    equal(logBuf[20].amount, 25)
 end)
 
 local function newPanelHarness(harnessOpts)
@@ -925,102 +1201,83 @@ local function newPanelHarness(harnessOpts)
     }
 end
 
-test("P2 UMG panel enforces clipping, explicit wrap, real UButton hit targets, and non-overlapping layout across all 7 tabs", function()
+test("P2 UMG panel enforces clipping, explicit wrap, real UButton hit targets, and non-overlapping layout on Goal Console", function()
     local h = newPanelHarness()
     local panel = h.panel
 
+    local campId = "abcdef1234567890abcdef1234567890"
     local snap = {
         at = 1000, chests = 4, stock = { [product] = 10 },
-        camps = { { id = "abcdef1234567890abcdef1234567890", name = "据点甲", chestCount = 4, stationCount = 2 } },
-        campById = { abcdef1234567890abcdef1234567890 = { id = "abcdef1234567890abcdef1234567890", name = "据点甲" } },
-        stations = { { id = "11111122222233333344444455555566", camp = "abcdef1234567890abcdef1234567890", queueItem = product, queueCount = 5, outputCount = 0 } },
+        camps = { { id = campId, name = "据点甲", chestCount = 4, stationCount = 2 } },
+        campById = { [campId] = { id = campId, name = "据点甲" } },
+        stations = { { id = "11111122222233333344444455555566", camp = campId, queueItem = product, queueCount = 5, outputCount = 0 } },
     }
     local pawn = h.makePawn("TestPawn")
     local pc = h.makePC("TestPC", pawn, false)
-    local ctx = { pc = pc, pawn = pawn, currentCamp = "abcdef1234567890abcdef1234567890" }
-    local advDetails = advisor.describe(
-        { code = "queue", message = "原版生产排队中", item = product, goal = product, camp = ctx.currentCamp, suitability = 5 },
-        ctx, snap, function(_, id) return id end,
-        { readable = true, playerLevel = 18, camps = { [ctx.currentCamp] = {} }, palbox = {} },
-        { strategy = "balanced", advanced = true, currentCamp = ctx.currentCamp }
-    )
-    local obs = {}
-    for i = 1, 4 do history.record(obs, { at = 100 + i * 10, stock = { [product] = i * 5 }, storage = { s1 = true } }, { [product] = 50 }) end
-    local cfg = require("industrial_config").defaults()
-    local settings = dashboard.settings(cfg, 7, {}, "Blueprint saved")
-    settings.first, settings.last, settings.page, settings.pages = 1, #settings.rows, 1, 1
-    local stockRow = { label = "产品", stock = 10, target = 50, queued = 5, buffered = 2, inTransit = "?" }
-    local stockRows = {}
-    for i = 1, 16 do stockRows[i] = stockRow end
-    local transfers = {
-        { item = product, amount = 3, source = ctx.currentCamp, destination = ctx.currentCamp, at = 1000 },
-    }
-    local manualDeliveries = {
-        [product] = { kind = "P", item = product, first = "11111122222233333344444455555566", second = ctx.currentCamp, count = 5, manual = true },
-    }
-    local views = {
-        overview = dashboard.home(snap, { [product] = 50 }, {
-            currentCamp = ctx.currentCamp, itemLabel = function(id) return id end,
-            deliveries = manualDeliveries, blocked = "订单待核验 · " .. product,
-            canAcknowledge = true, reviewChecked = true,
-        }),
-        inventory = { heading = "库存与目标", scope = "goals", query = "产品", rows = stockRows, selection = 2 },
-        production = dashboard.production(snap, manualDeliveries, function(id) return id end, "zh-CN", { canAcknowledge = true }),
-        logistics = dashboard.logistics(snap, nil, transfers, nil, function(id) return id end),
-        advisor = { heading = "帕鲁顾问", advisorEnabled = true, strategyButton = "策略：综合收益", details = advDetails },
-        history = dashboard.stockTrend(stockRow, history.metrics(obs, product), nil, "zh-CN"),
-        settings = settings,
-    }
-    views.history.itemCount = 2
-    advDetails[#advDetails + 1] = "这是一条足够长的帕鲁顾问测试说明文本，用来验证在 UE5.1 环境下禁用自动换行后依然可以通过显式换行符正确折行显示而不会裁切丢失内容；在大屏 1720x940 布局下即使单行超过一百个中文字符也能稳定自动折行分页并保持卡片完整清晰不裁切。"
-    for i = 1, 20 do advDetails[#advDetails + 1] = "Additional recommendation " .. tostring(i) end
-    for _, tab in ipairs(dashboard.tabs) do
-        panel.show(ctx, { tabs = dashboard.tabs, section = tab.id, automation = true, content = views[tab.id] })
-        equal(pc.bShowMouseCursor, true)
-        local labels, wrappedCount, multilineWrapped, buttons, textBoxes = {}, 0, 0, 0, 0
-        for _, s in ipairs(h.widgets()) do
-            local w = s._widget
-            if w._vis ~= 1 then -- inspect active visible widgets only (skip collapsed pool slots)
-                assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940, "out of bounds in " .. tab.id)
-                if w._cls:find("Button", 1, true) then
-                    buttons = buttons + 1
-                    equal(w._vis, 0)
-                elseif w._cls:find("EditableTextBox", 1, true) then
-                    textBoxes = textBoxes + 1
-                    equal(w._vis, 0)
-                elseif w._cls:find("TextBlock", 1, true) then
-                    equal(w._clip, 1)
-                    equal(w._vis, 3) -- HitTestInvisible so clicks reach underlying UButton
-                    equal(w._wrap, false) -- UE5.1 AutoWrapText stays false
-                    equal(w.WrapTextAt, 0) -- Keep WrapTextAt=0 across pool reuse; explicit \n drives wrapping
-                    for _, other in ipairs(labels) do
-                        local overlapX = s.x < other.x + other.w and other.x < s.x + s.w
-                        local overlapY = s.y < other.y + other.h and other.y < s.y + s.h
-                        assert(not (overlapX and overlapY), tab.id .. ": overlapping labels " .. w._text .. " / " .. other._widget._text)
-                    end
-                    labels[#labels + 1] = s
-                    if w._overflow == 0 then
-                        wrappedCount = wrappedCount + 1
-                        if w._text:find("\n", 1, true) then multilineWrapped = multilineWrapped + 1 end
-                    end
+    local ctx = { pc = pc, pawn = pawn, currentCamp = campId }
+    local longAction = "这是一条足够长的运行状态说明文本，用来验证在 UE5.1 环境下禁用自动换行后依然可以通过显式换行符正确折行显示而不会裁切丢失内容；在大屏 1720x940 布局下即使单行超过六十个中文字符也能稳定自动折行。"
+    local consoleView = dashboard.goalConsole(snap, {
+        { id = campId .. ":" .. product, itemId = product, itemLabel = "精炼产品", campLabel = "据点甲",
+          current = 10, target = 50, pending = 5, enabled = true, state = "running", productionStatus = "producing" },
+    }, {
+        lang = "zh-CN",
+        automation = true,
+        campId = campId,
+        itemId = product,
+        itemLabel = "精炼产品",
+        searchQuery = "精炼",
+        targetDraft = "50",
+        candidates = {
+            { id = product, label = "精炼产品", stock = 10, status = "producing" },
+            { id = ingot, label = "金属铸块", stock = 40, status = "ready" },
+        },
+        currentAction = longAction,
+        palPlanNote = "帕鲁自动派工已就绪，正在维持精炼产品生产线稳定运行。",
+        exceptions = {
+            { code = "energy", title = "据点缺电", detail = "熔炉等待发电帕鲁", severity = "error", canReview = true },
+        },
+        needsReview = true,
+        reviewCount = 2,
+        page = 1,
+    })
+
+    panel.show(ctx, { lang = "zh-CN", content = consoleView })
+    equal(pc.bShowMouseCursor, true)
+    local labels, wrappedCount, multilineWrapped, buttons, textBoxes = {}, 0, 0, 0, 0
+    for _, s in ipairs(h.widgets()) do
+        local w = s._widget
+        if w._vis ~= 1 then -- inspect active visible widgets only (skip collapsed pool slots)
+            assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940, "out of bounds in goal_console")
+            if w._cls:find("Button", 1, true) then
+                buttons = buttons + 1
+                equal(w._vis, 0)
+            elseif w._cls:find("EditableTextBox", 1, true) then
+                textBoxes = textBoxes + 1
+                equal(w._vis, 0)
+            elseif w._cls:find("TextBlock", 1, true) then
+                equal(w._clip, 1)
+                equal(w._vis, 3) -- HitTestInvisible so clicks reach underlying UButton
+                equal(w._wrap, false) -- UE5.1 AutoWrapText stays false
+                equal(w.WrapTextAt, 0) -- Keep WrapTextAt=0 across pool reuse; explicit \n drives wrapping
+                for _, other in ipairs(labels) do
+                    local overlapX = s.x < other.x + other.w and other.x < s.x + s.w
+                    local overlapY = s.y < other.y + other.h and other.y < s.y + s.h
+                    assert(not (overlapX and overlapY), "goal_console: overlapping labels " .. w._text .. " / " .. other._widget._text)
+                end
+                labels[#labels + 1] = s
+                if w._overflow == 0 then
+                    wrappedCount = wrappedCount + 1
+                    if w._text:find("\n", 1, true) then multilineWrapped = multilineWrapped + 1 end
                 end
             end
         end
-        assert(buttons >= 8, tab.id .. ": expected real clickable UButtons (7 nav + close + page controls)")
-        if tab.id == "inventory" then
-            equal(textBoxes, 2)
-        else
-            equal(textBoxes, 0)
-        end
-        if tab.id == "advisor" then
-            assert(wrappedCount >= 2, "advisor must render wrapped Clip labels with WrapTextAt == 0")
-            assert(multilineWrapped >= 1, "advisor must wrap long lines with explicit newline breaks")
-        end
     end
-    views.advisor.page = 100
-    local lastPage = panel.show(ctx, { tabs = dashboard.tabs, section = "advisor", content = views.advisor })
-    assert(lastPage > 1 and lastPage < 100)
+    assert(buttons >= 10, "goal_console: expected real clickable UButtons")
+    equal(textBoxes, 2)
+    assert(wrappedCount >= 2, "goal_console must render wrapped Clip labels with WrapTextAt == 0")
+    assert(multilineWrapped >= 1, "goal_console must wrap long lines with explicit newline breaks")
     equal(h.counts.clearChildren, 0)
+
     panel.close(ctx)
     equal(pc.bShowMouseCursor, false)
     local joined = table.concat(h.log, ",")
@@ -1035,20 +1292,21 @@ test("P0 config persistence, hysteresis, camp roles, disabled stations, and inve
     local path = temporaryPath()
     os.remove(path)
     local cfg = configMod.defaults()
-    cfg.mode = "vanilla_balanced"
     cfg.language = "en-US"
-    cfg.forecastMode = "advisory"
-    cfg.spoilerHide = true
+    cfg.goalHysteresisPct = 20
+    cfg.palAutoDispatch = false
+    cfg.experimentalAutoExpedition = true
     cfg.campRoles[idA] = "smelting"
     cfg.disabledStations[idB] = true
     assert(configMod.write(path, cfg))
-    local loaded = configMod.read(path)
+    local loaded, loadErr = configMod.read(path)
     os.remove(path)
     os.remove(path .. ".previous")
-    equal(loaded.mode, "vanilla_balanced")
+    equal(loadErr, nil)
     equal(loaded.language, "en-US")
-    equal(loaded.forecastMode, "advisory")
-    equal(loaded.spoilerHide, true)
+    equal(loaded.goalHysteresisPct, 20)
+    equal(loaded.palAutoDispatch, false)
+    equal(loaded.experimentalAutoExpedition, true)
     equal(loaded.campRoles[idA], "smelting")
     equal(loaded.disabledStations[idB], true)
 
@@ -1073,61 +1331,14 @@ test("P0 config persistence, hysteresis, camp roles, disabled stations, and inve
     assert(planner.dependencyChain(state, product):find("Ingot×2", 1, true))
 end)
 
-test("P1 advisor uses owned species, body size, spoiler hide, and real breeding parent passives", function()
-    local snap = { at = 1000, campById = { campA = { id = "campA", name = "主基地" } } }
-    local wf = {
-        readable = true, playerLevel = 15,
-        ownedSpecies = { FoxMage = 1, Anubis = 1 },
-        camps = { campA = {} },
-        palbox = {
-            { name = "焰巫狐", characterId = "FoxMage", suitabilities = { [1] = 2, [5] = 3 }, disabled = {}, sanity = 100, stomachRate = 0.9, sick = 0, passives = { "CraftSpeed_up2", "Nocturnal" } },
-        },
-    }
-    local res = advisor.analyze({ code = "queue", message = "排队", item = ingot, camp = "campA", suitability = 1 },
-        snap, wf, { strategy = "low_cost", advanced = true, spoilerHide = true })
-    assert(#res.speciesCandidates >= 1)
-    -- Umihebi_Fire (tier 3, unowned, longTerm for Lv15) must be hidden when spoilerHide=true
-    for _, sp in ipairs(res.speciesCandidates) do
-        assert(sp.id ~= "Umihebi_Fire", "spoilerHide should mask unowned high-tier species")
-    end
-    -- Dynamic cultivation must identify the real Palbox parent with CraftSpeed_up2 + Nocturnal
-    local cultText = table.concat(res.cultivation, "\n")
-    assert(cultText:find("焰巫狐", 1, true) and cultText:find("工匠精神", 1, true) and cultText:find("夜行性", 1, true))
-end)
-
-test("P2 real production/consumption/utilization metrics, demand forecasting, i18n, and workforce optimizer", function()
-    local forecast = require("industrial_forecast")
+test("P2 i18n localization and workforce optimizer locks, conflicts, and dwell cooldown", function()
     local wfOpt = require("industrial_workforce_opt")
     local i18n = require("industrial_i18n")
 
-    equal(i18n.t("en-US", "tab_overview"), "Home")
-    equal(i18n.t("zh-CN", "tab_overview"), "首页")
-
-    -- Simulate 6 samples with 2 deliveries and steady consumption + 1 internal transfer (must not count as consumption!)
-    local obs = {}
-    local stBusy = { id = "s1", camp = "a", idle = false }
-    local stIdle = { id = "s2", camp = "a", idle = true }
-    for i = 1, 6 do
-        local at = 1000 + i * 10
-        local stock = 100 - (i - 1) * 4
-        if i == 3 then history.recordDelivery(obs, product, 10, 45, at) end
-        if i == 4 then history.recordTransfer(obs, product, 50, at) end
-        history.record(obs, { at = at, stock = { [product] = stock }, storage = { s1 = true }, stations = { stBusy, stIdle } }, { [product] = 80 })
-    end
-    local m = history.metrics(obs, product)
-    equal(m.produced, 10)
-    equal(m.netDelta, -20)
-    equal(m.consumed, 30) -- produced(10) - netDelta(-20) = 30; internal transfer(50) NOT counted!
-    equal(m.utilizationPct, 50)
-    equal(m.avgLeadSec, 45)
-
-    local est = forecast.estimate(obs, product, 80)
-    assert(est.confidence == "medium" or est.confidence == "high")
-    assert(est.recommended > 80 and est.recommended <= est.cap)
-    local effOff = forecast.effectiveGoals({ [product] = 80 }, obs, "off")
-    equal(effOff[product], 80)
-    local effOn = forecast.effectiveGoals({ [product] = 80 }, obs, "enabled")
-    equal(effOn[product], est.recommended)
+    equal(i18n.t("en-US", "goal_console_title"), "Pal Industrial Controller")
+    equal(i18n.t("zh-CN", "goal_console_title"), "帕鲁工业总控")
+    equal(i18n.nextLanguage("zh-CN"), "en-US")
+    equal(i18n.nextLanguage("en-US"), "zh-CN")
 
     -- Workforce optimizer respects locked jobs (disabled), enforces dwell cooldown, and honors mod conflicts
     local optState = {}
@@ -1151,70 +1362,6 @@ test("P2 real production/consumption/utilization metrics, demand forecasting, i1
     equal(#plan2.actions, 0)
 end)
 
-test("P3 simulator, global planner, adaptive feedback, blueprints, and extension API", function()
-    local sim = require("industrial_simulator")
-    local bp = require("industrial_blueprint")
-    local extApi = require("industrial_api")
-
-    -- Upstream material block must NOT claim adding stations/Pals improves throughput
-    local matSim = sim.simulate({}, {}, { code = "material", message = "缺料" })
-    equal(matSim.feasible, false)
-    equal(#matSim.scenarios, 0)
-
-    -- Labor queue bottleneck yields actionable What-If scenarios
-    local snap = {
-        camps = {
-            { id = idA, name = "A", stationCount = 4 },
-            { id = idB, name = "B", stationCount = 1 },
-        },
-        stations = { { id = "s1", camp = idA, workSuitability = 5, recipes = { craft = true } } },
-        recipes = { craft = { output = product } },
-    }
-    local wf = {
-        readable = true,
-        camps = {
-            [idA] = {
-                { name = "工1", suitabilities = { [5] = 2 }, disabled = {}, nocturnal = false },
-                { name = "工2", suitabilities = { [5] = 2 }, disabled = {}, nocturnal = false },
-            },
-            [idB] = {},
-        },
-    }
-    local labSim = sim.simulate(snap, wf, { code = "queue", camp = idA, suitability = 5 })
-    equal(labSim.feasible, true)
-    assert(#labSim.scenarios >= 2)
-
-    local gPlan = sim.globalPlan(snap, { [product] = 50, MissingItem = 10 }, wf, { campRoles = {} })
-    assert(#gPlan.recommendations >= 2)
-
-    -- Blueprint export / import / fail-closed validation / merge
-    local path = temporaryPath()
-    os.remove(path)
-    assert(bp.export(path, { [product] = 100, [ingot] = 40 }, { mode = "max_efficiency", forecastMode = "advisory", campRoles = { [idA] = "smelting" } }, "test-bp"))
-    local imported = assert(bp.import(path))
-    equal(imported.mode, "max_efficiency")
-    equal(imported.targets[product], 100)
-    equal(imported.campRoles[idA], "smelting")
-    local merged = bp.mergeTargets({ [product] = 150, [ore] = 20 }, imported.targets, "merge")
-    equal(merged[product], 150)
-    equal(merged[ingot], 40)
-    equal(merged[ore], 20)
-    os.remove(path)
-    os.remove(path .. ".previous")
-
-    -- Extension API: fault-isolated subscribers & global handle
-    extApi.resetForTests()
-    local received = 0
-    assert(extApi.subscribe("delivery", function() error("third-party crash") end))
-    assert(extApi.subscribe("delivery", function(ev) received = ev.count end))
-    extApi.emit("delivery", { count = 7 })
-    equal(received, 7)
-    extApi.bindProviders({ getStatus = function() return { version = "0.4.0-rc.1" } end })
-    local pub = extApi.installGlobal()
-    equal(pub.version, "1.0.0")
-    equal(_G.PalIndustrialControllerAPI.getStatus().version, "0.4.0-rc.1")
-end)
-
 test("Panel releaseInput and suppressGameplay recover across nil game.player(), invalid PC, and pawn switches", function()
     local h = newPanelHarness()
     local panel = h.panel
@@ -1224,7 +1371,7 @@ test("Panel releaseInput and suppressGameplay recover across nil game.player(), 
     local pawn1 = h.makePawn("Pawn1")
     local pawn2 = h.makePawn("Pawn2")
     local pc1 = h.makePC("PC1", pawn1, false)
-    panel.show({ pc = pc1, pawn = pawn1 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    panel.show({ pc = pc1, pawn = pawn1 }, { lang = "zh-CN", content = {} })
     pc1._pawn = pawn2
     h.clearLog()
     panel.close({ pc = pc1, pawn = pawn2 })
@@ -1235,7 +1382,7 @@ test("Panel releaseInput and suppressGameplay recover across nil game.player(), 
 
     -- 2. game.player() returning nil while cached PC/Pawn are still valid must still recover input
     pc1._pawn = pawn1
-    panel.show({ pc = pc1, pawn = pawn1 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    panel.show({ pc = pc1, pawn = pawn1 }, { lang = "zh-CN", content = {} })
     FindFirstOf = function() return nil end
     h.clearLog()
     panel.close(nil)
@@ -1244,7 +1391,7 @@ test("Panel releaseInput and suppressGameplay recover across nil game.player(), 
     equal(pc1.bShowMouseCursor, false)
 
     -- 3. game.player() returning nil AND old PC/Pawn invalidated (map unload) must reset gameplaySuppressed
-    panel.show({ pc = pc1, pawn = pawn1 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    panel.show({ pc = pc1, pawn = pawn1 }, { lang = "zh-CN", content = {} })
     pc1._valid = false
     pawn1._valid = false
     FindFirstOf = function() return nil end
@@ -1254,14 +1401,14 @@ test("Panel releaseInput and suppressGameplay recover across nil game.player(), 
     local pawn3 = h.makePawn("Pawn3")
     local pc3 = h.makePC("PC3", pawn3, false)
     h.clearLog()
-    panel.show({ pc = pc3, pawn = pawn3 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    panel.show({ pc = pc3, pawn = pawn3 }, { lang = "zh-CN", content = {} })
     joined = table.concat(h.log, ",")
     assert(joined:find("PC3Disable", 1, true) and joined:find("Pawn3Disable", 1, true),
         "gameplaySuppressed must reset after nil/invalid close so subsequent open suppresses normally")
     panel.close({ pc = pc3, pawn = pawn3 })
 
     -- Close on a replacement controller must balance only the original controller's hold.
-    panel.show({ pc = pc3, pawn = pawn3 }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    panel.show({ pc = pc3, pawn = pawn3 }, { lang = "zh-CN", content = {} })
     local pc4 = h.makePC("PC4", pawn3, false)
     h.clearLog()
     panel.close({ pc = pc4, pawn = pawn3 })
@@ -1277,7 +1424,7 @@ test("Panel preserves cursor and skips GameOnly when oldCursor was true", functi
     local panel = h.panel
     local pawn = h.makePawn("CursorPawn")
     local pc = h.makePC("CursorPC", pawn, true)
-    panel.show({ pc = pc, pawn = pawn }, { tabs = dashboard.tabs, section = "overview", content = {} })
+    panel.show({ pc = pc, pawn = pawn }, { lang = "zh-CN", content = {} })
     equal(pc.bShowMouseCursor, true)
     h.clearLog()
     panel.close({ pc = pc, pawn = pawn })
@@ -1294,11 +1441,9 @@ test("Panel IME anti-penetration requires pressed button while text focused, hon
     local pawn = h.makePawn("ImePawn")
     local pc = h.makePC("ImePC", pawn, false)
     local ctx = { pc = pc, pawn = pawn }
-    local stockRow = { label = "铁矿石", stock = 10, target = 50, queued = 0, buffered = 0, inTransit = 0 }
     panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "inventory",
-        content = { heading = "库存与目标", scope = "goals", query = "old", searchDraft = "铁矿", rows = { stockRow }, selection = 1 },
+        lang = "zh-CN",
+        content = dashboard.goalConsole(nil, {}, { lang = "zh-CN", searchQuery = "old", searchDraft = "铁矿" }),
     })
 
     local searchBox, someButton
@@ -1313,11 +1458,10 @@ test("Panel IME anti-penetration requires pressed button while text focused, hon
     assert(searchBox and someButton)
     equal(searchBox._text, "铁矿")
 
-    -- Empty string searchDraft must take precedence over non-empty committed query
+    -- Empty string searchDraft must take precedence over non-empty committed searchQuery
     panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "inventory",
-        content = { heading = "库存与目标", scope = "goals", query = "old", searchDraft = "", rows = { stockRow }, selection = 1 },
+        lang = "zh-CN",
+        content = dashboard.goalConsole(nil, {}, { lang = "zh-CN", searchQuery = "old", searchDraft = "" }),
     })
     searchBox, someButton = nil, nil
     for _, slot in ipairs(h.activeWidgets()) do
@@ -1351,77 +1495,35 @@ test("Panel IME anti-penetration requires pressed button while text focused, hon
     panel.close(ctx)
 end)
 
-test("Panel advisor tolerates invalid UTF-8 bytes and clamps pages across advisor, production, and logistics", function()
+test("Panel wrapText tolerates invalid UTF-8 bytes and Goal Console clamps out-of-range page", function()
     local h = newPanelHarness()
     local panel = h.panel
     local pawn = h.makePawn("UtfPawn")
     local pc = h.makePC("UtfPC", pawn, false)
     local ctx = { pc = pc, pawn = pawn }
 
-    local badDetails = {
-        "正常中文建议说明",
-        "非法字节\255\254\128截断\228\184测试",
-        string.char(0xC0, 0xAF, 0xFE, 0xFF) .. " invalid utf8 sequence",
-    }
-    local ok, advPage = pcall(panel.show, ctx, {
-        tabs = dashboard.tabs,
-        section = "advisor",
-        content = { heading = "帕鲁顾问", advisorEnabled = true, details = badDetails, page = 99 },
-    })
-    equal(ok, true)
-    equal(advPage, 1)
-
-    -- Structured 3-zone First-Principles Advisor dashboard renders cleanly inside 1720x940 with zero overlap
-    local vm = advisor.viewModel(
-        { code = "covered", message = "库存已达目标" },
-        ctx,
-        { at = 1000, camps = { { id = "c1", name = "主基地" } }, campById = { c1 = { id = "c1", name = "主基地" } }, stations = { { id = "s1", camp = "c1", idle = true, workSuitability = 5 } }, chests = 4 },
-        function(_, id) return id end,
-        require("industrial_workforce").scan(ctx, {}),
-        { strategy = "balanced", advanced = true }
-    )
-    assert(vm and vm.headline and #vm.suitGroups == 4 and #vm.passiveBuilds == 3 and #vm.actionSteps == 3)
-    local vmPage = panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "advisor",
-        content = { heading = "帕鲁顾问", advisorEnabled = true, structured = vm, details = badDetails, page = 1 },
-    })
-    equal(vmPage, 1)
-    local vmLabels = {}
-    for _, s in ipairs(h.widgets()) do
-        local w = s._widget
-        if w._vis ~= 1 then
-            assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940, "structured advisor out of bounds")
-            if w._cls:find("TextBlock", 1, true) then
-                for _, other in ipairs(vmLabels) do
-                    local ox = s.x < other.x + other.w and other.x < s.x + s.w
-                    local oy = s.y < other.y + other.h and other.y < s.y + s.h
-                    assert(not (ox and oy), "structured advisor overlapping labels: " .. w._text .. " / " .. other._widget._text)
-                end
-                vmLabels[#vmLabels + 1] = s
-            end
-        end
-    end
-    assert(#vmLabels >= 25, "structured advisor must render rich multi-zone cards on one page")
-
+    local badUtf = "非法字节\255\254\128截断\228\184测试 " .. string.char(0xC0, 0xAF, 0xFE, 0xFF) .. " invalid utf8 sequence"
     local rows = {}
-    for i = 1, 12 do
-        rows[i] = { cells = { "物品" .. i, "据点A", "据点B", tostring(i), "0", "进行中" }, warning = false }
+    for i = 1, 10 do
+        rows[i] = { id = "*:Item" .. i, itemId = "Item" .. i, itemLabel = "产物" .. i, current = i, target = 20, enabled = true, state = "running" }
     end
-    local prodPage = panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "production",
-        content = { heading = "生产队列", rows = rows, page = 99, pages = 2, first = 11, last = 12 },
+    local consoleView = dashboard.goalConsole(nil, rows, {
+        lang = "zh-CN",
+        automation = true,
+        currentAction = badUtf,
+        page = 99,
+        exceptionDetail = {
+            title = "编码异常测试",
+            orderSummary = badUtf,
+            cause = "正常中文说明\n" .. badUtf,
+            steps = { badUtf },
+        },
     })
-    equal(prodPage, 2)
-
-    local logPage = panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "logistics",
-        content = { heading = "跨据点调拨", rows = rows, page = 99, pages = 2, first = 11, last = 12 },
-    })
-    equal(logPage, 2)
-
+    equal(consoleView.page, 2)
+    equal(consoleView.pages, 2)
+    local ok = pcall(panel.show, ctx, { lang = "zh-CN", content = consoleView })
+    equal(ok, true)
+    equal(h.counts.clearChildren, 0)
     panel.close(ctx)
 end)
 
@@ -1430,53 +1532,87 @@ test("Panel reuses pooled widgets with zero ClearChildren/rebuild/StaticFindObje
     local panel = h.panel
     local pawn = h.makePawn("PoolPawn")
     local pc = h.makePC("PoolPC", pawn, false)
-    local ctx = { pc = pc, pawn = pawn, currentCamp = "abcdef1234567890abcdef1234567890" }
+    local campId = "abcdef1234567890abcdef1234567890"
+    local ctx = { pc = pc, pawn = pawn, currentCamp = campId }
 
     local snap = {
         at = 1000, chests = 2, stock = { [product] = 10 },
-        camps = { { id = ctx.currentCamp, name = "主基地", chestCount = 2, stationCount = 1 } },
-        campById = { [ctx.currentCamp] = { id = ctx.currentCamp, name = "主基地" } },
-        stations = { { id = "11111122222233333344444455555566", camp = ctx.currentCamp, queueItem = product, queueCount = 5, outputCount = 0 } },
+        camps = { { id = campId, name = "主基地", chestCount = 2, stationCount = 1 } },
+        campById = { [campId] = { id = campId, name = "主基地" } },
+        stations = { { id = "11111122222233333344444455555566", camp = campId, queueItem = product, queueCount = 5, outputCount = 0 } },
     }
-    local row1 = { label = "铁矿石", stock = 10, target = 50, queued = 3, buffered = 1, inTransit = 0 }
-    local row2 = { label = "金属铸块", stock = 20, target = 40, queued = 2, buffered = 1, inTransit = 0 }
-    local invContent = {
-        heading = "库存与目标", scope = "goals", query = "铁",
-        searchDraft = "铁", rows = { row1, row2 }, selection = 1,
+    local goalRows = {
+        { id = "*:Ore", itemId = ore, itemLabel = "铁矿石", campLabel = "主基地", current = 10, target = 50, pending = 3, enabled = true, state = "running" },
+        { id = "*:Ingot", itemId = ingot, itemLabel = "金属铸块", campLabel = "主基地", current = 20, target = 40, pending = 2, enabled = true, state = "running" },
     }
-    local cfg = require("industrial_config").defaults()
-    local settings = dashboard.settings(cfg, 1, {}, nil)
-    settings.first, settings.last, settings.page, settings.pages = 1, #settings.rows, 1, 1
-    local obs = {}
-    for i = 1, 3 do history.record(obs, { at = 100 + i * 10, stock = { [product] = i * 5 }, storage = { s1 = true } }, { [product] = 50 }) end
-    local views = {
-        overview = dashboard.home(snap, { [product] = 50 }, { currentCamp = ctx.currentCamp, itemLabel = function(id) return id end }),
-        inventory = invContent,
-        production = dashboard.production(snap, {}, function(id) return id end),
-        logistics = dashboard.logistics(snap, nil, {}, nil, function(id) return id end),
-        advisor = { heading = "帕鲁顾问", advisorEnabled = true, strategyButton = "策略：综合收益", details = { "建议一", "建议二" } },
-        history = dashboard.stockTrend(row1, history.metrics(obs, product), nil, "zh-CN"),
-        settings = settings,
-    }
+    local baseView = dashboard.goalConsole(snap, goalRows, {
+        lang = "zh-CN",
+        automation = false,
+        campId = campId,
+        itemId = ore,
+        itemLabel = "铁矿石",
+        searchQuery = "铁",
+        searchDraft = "铁",
+        targetDraft = "50",
+        candidates = {
+            { id = ore, label = "铁矿石", stock = 10, status = "ready" },
+            { id = ingot, label = "金属铸块", stock = 20, status = "producing" },
+        },
+        exceptions = {
+            { code = "energy", title = "据点缺电", detail = "发电机待命", severity = "error", canReview = true },
+        },
+        needsReview = true,
+        reviewCount = 1,
+        page = 1,
+    })
+    local excView = dashboard.goalConsole(snap, goalRows, {
+        lang = "zh-CN",
+        automation = false,
+        campId = campId,
+        searchQuery = "铁",
+        searchDraft = "铁",
+        targetDraft = "50",
+        exceptionDetail = {
+            title = "据点缺电",
+            orderSummary = "目标：金属铸块",
+            cause = "发电机无帕鲁供电",
+            steps = { "分配发电帕鲁", "点击重试" },
+        },
+    })
+    local reviewView = dashboard.goalConsole(snap, goalRows, {
+        lang = "zh-CN",
+        automation = false,
+        campId = campId,
+        searchQuery = "铁",
+        searchDraft = "铁",
+        targetDraft = "50",
+        needsReview = true,
+        reviewModal = {
+            canAcknowledge = true,
+            items = {
+                { kind = "order", item = "金属铸块", camp = "主基地", status = "待核验", detail = "数量 5" },
+            },
+        },
+    })
+    local states = { baseView, excView, reviewView, baseView }
 
-    -- Pass 1: warm up widget pools across all 7 tabs
-    for _, tab in ipairs(dashboard.tabs) do
-        panel.show(ctx, { tabs = dashboard.tabs, section = tab.id, automation = false, content = views[tab.id] })
+    -- Pass 1: warm up widget pools across Goal Console + Exception Modal + Review Modal
+    for _, view in ipairs(states) do
+        panel.show(ctx, { lang = "zh-CN", content = view })
     end
     equal(h.counts.clearChildren, 0)
     assert(h.counts.staticConstruct > 0, "pass 1 should construct initial pooled widgets")
 
-    -- Pass 2: switching across all 7 tabs again must cause ZERO ClearChildren, ZERO rebuilds, ZERO StaticFindObject
+    -- Pass 2: cycling across all console & modal states again must cause ZERO ClearChildren, ZERO rebuilds, ZERO StaticFindObject
     h.resetCounts()
-    for _, tab in ipairs(dashboard.tabs) do
-        panel.show(ctx, { tabs = dashboard.tabs, section = tab.id, automation = false, content = views[tab.id] })
+    for _, view in ipairs(states) do
+        panel.show(ctx, { lang = "zh-CN", content = view })
     end
     equal(h.counts.clearChildren, 0)
     equal(h.counts.staticConstruct, 0)
     equal(h.counts.staticFind, 0)
 
-    -- Inspect persistent searchBox & targetBox UObject identity across inventory clicks and tab switches
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    -- Inspect persistent searchBox & targetBox UObject identity across redraws and modal round-trips
     local function findActiveTextBoxes()
         local boxes = {}
         for _, slot in ipairs(h.activeWidgets()) do
@@ -1490,13 +1626,13 @@ test("Panel reuses pooled widgets with zero ClearChildren/rebuild/StaticFindObje
     equal(#boxes1, 2)
     local initialSearchBox, initialTargetBox = boxes1[1], boxes1[2]
 
-    -- Simulate selectRow & stepTarget redraws in steady state
+    -- Steady-state redraws keep exact EditableTextBox UObject identity and update forced target text
     h.resetCounts()
-    invContent.selection = 2
-    invContent.forceTargetText = true
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
-    row2.target = 50
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    baseView.targetDraft = "50"
+    baseView.forceTargetText = true
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
+    baseView.targetDraft = "75"
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
     equal(h.counts.clearChildren, 0)
     equal(h.counts.staticConstruct, 0)
     equal(h.counts.staticFind, 0)
@@ -1504,7 +1640,7 @@ test("Panel reuses pooled widgets with zero ClearChildren/rebuild/StaticFindObje
     equal(#boxes2, 2)
     equal(boxes2[1], initialSearchBox)
     equal(boxes2[2], initialTargetBox)
-    equal(initialTargetBox._text, "50")
+    equal(initialTargetBox._text, "75")
 
     -- Steady-state hitTest(ctx) must perform ZERO StaticFindObject calls
     local clickableButton
@@ -1525,37 +1661,38 @@ test("Panel reuses pooled widgets with zero ClearChildren/rebuild/StaticFindObje
     -- IME focus protection: focused searchBox keeps live text unless forceSearchText == true
     assert(panel.focusSearch(ctx))
     initialSearchBox._text = "正在输入铁矿"
-    invContent.query = "old"
-    invContent.searchDraft = "old"
-    invContent.forceSearchText = false
-    invContent.forceTargetText = false
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    baseView.searchQuery = "old"
+    baseView.searchDraft = "old"
+    baseView.forceSearchText = false
+    baseView.forceTargetText = false
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
     equal(initialSearchBox._text, "正在输入铁矿")
     equal(panel.focusedInput(ctx), "search")
 
     -- Explicit forceSearchText == true overwrites focused searchBox (e.g. Clear button)
-    invContent.query = ""
-    invContent.searchDraft = nil
-    invContent.forceSearchText = true
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    baseView.searchQuery = ""
+    baseView.searchDraft = nil
+    baseView.forceSearchText = true
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
     equal(initialSearchBox._text, "")
 
     -- IME focus protection on targetBox as well
     assert(panel.focusTarget(ctx))
     initialTargetBox._text = "128"
-    invContent.forceSearchText = false
-    invContent.forceTargetText = false
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    baseView.forceSearchText = false
+    baseView.forceTargetText = false
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
     equal(initialTargetBox._text, "128")
-    invContent.forceTargetText = true
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    baseView.targetDraft = "50"
+    baseView.forceTargetText = true
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
     equal(initialTargetBox._text, "50")
 
-    -- Tab round-trip (inventory -> overview -> inventory) preserves persistent text box UObject identity
+    -- Modal round-trip (base -> reviewModal -> base) preserves persistent text box UObject identity
     h.resetCounts()
-    panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = views.overview })
-    equal(#findActiveTextBoxes(), 0)
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    panel.show(ctx, { lang = "zh-CN", content = reviewView })
+    equal(panel.focusedInput(ctx), nil)
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
     equal(h.counts.clearChildren, 0)
     equal(h.counts.staticConstruct, 0)
     equal(h.counts.staticFind, 0)
@@ -1566,13 +1703,13 @@ test("Panel reuses pooled widgets with zero ClearChildren/rebuild/StaticFindObje
     -- P1-4: SlotAsCanvasSlot fallback works cleanly when widget.Slot is nil, invalid UE4SS stub, or missing SetPosition
     h.resetCounts()
     initialSearchBox.Slot = nil
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
     assert(h.counts.slotAsCanvasSlot >= 1, "expected SlotAsCanvasSlot fallback when widget.Slot is nil")
 
     h.resetCounts()
     initialSearchBox.Slot = { IsValid = function() return false end }
     initialTargetBox.Slot = {}
-    panel.show(ctx, { tabs = dashboard.tabs, section = "inventory", content = invContent })
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
     assert(h.counts.slotAsCanvasSlot >= 2, "expected validSlot to reject invalid/missing-SetPosition slots and fall through to SlotAsCanvasSlot")
 
     panel.close(ctx)
@@ -1594,7 +1731,7 @@ test("Panel suppresses CommonUI and mounted default character, and uses live MyH
     local pc = h.makePC("MountPC", mountPawn, true, { defaultChar = defaultChar, hud = hud })
     local ctx = { pc = pc, pawn = mountPawn }
 
-    panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = {} })
+    panel.show(ctx, { lang = "zh-CN", content = {} })
     local openLog = table.concat(h.log, ",")
     assert(openLog:find("CommonUI:false", 1, true), "open must suppress CommonUI input")
     assert(openLog:find("MountPCDisableFlag:true", 1, true), "open must set PC disable input flag")
@@ -1619,7 +1756,7 @@ test("Panel suppresses CommonUI and mounted default character, and uses live MyH
     assert(closeGameLog:find("DefaultCharEnable", 1, true) and closeGameLog:find("DefaultCharFlag:false", 1, true))
 
     -- Case 2: Close when live MyHUD:IsAnyOverlayUIActive() returns true (vanilla inventory open)
-    panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = {} })
+    panel.show(ctx, { lang = "zh-CN", content = {} })
     overlayOpen = true
     h.clearLog()
     panel.close(ctx)
@@ -1631,162 +1768,6 @@ test("Panel suppresses CommonUI and mounted default character, and uses live MyH
     assert(closeUiLog:find("MountPCEnable", 1, true))
     assert(closeUiLog:find("MountPawnEnable", 1, true) and closeUiLog:find("MountPawnFlag:false", 1, true))
     assert(closeUiLog:find("DefaultCharEnable", 1, true) and closeUiLog:find("DefaultCharFlag:false", 1, true))
-end)
-
-test("Advisor safe-mode covered and queue responses are dense, non-empty, strategy-sensitive, and panel fallback renders enableAdvisor", function()
-    local wf = workforce.scan()
-    equal(wf.readable, false)
-    local campId = "abcdef1234567890abcdef1234567890"
-    local snap = {
-        at = 1000, chests = 3,
-        camps = { { id = campId, name = "主基地", chestCount = 3, stationCount = 2 } },
-        campById = { [campId] = { id = campId, name = "主基地" } },
-        stations = {
-            { id = "s1", camp = campId, idle = false, workSuitability = 1 },
-            { id = "s2", camp = campId, idle = true, workSuitability = 5 },
-        },
-        stationIds = {
-            s1 = { id = "s1", camp = campId, idle = false, workSuitability = 1 },
-            s2 = { id = "s2", camp = campId, idle = true, workSuitability = 5 },
-        },
-    }
-    local function assertDenseNonEmpty(lines, tag)
-        assert(type(lines) == "table" and #lines >= 1, tag .. ": expected non-empty array")
-        local keyCount = 0
-        for _ in pairs(lines) do keyCount = keyCount + 1 end
-        equal(keyCount, #lines)
-        for i = 1, #lines do
-            assert(type(lines[i]) == "string" and lines[i] ~= "", tag .. ": empty entry at index " .. i)
-        end
-        local joined = table.concat(lines, "\n")
-        assert(not joined:find("未检出合适的空余候补", 1, true),
-            tag .. ": safe-mode (readable=false) must NOT falsely claim no owned reserve candidates")
-        return joined
-    end
-    local function extractRecLines(lines)
-        local picks = {}
-        for _, line in ipairs(lines) do
-            local body = line:match("图鉴推荐%[.-%]%s*·%s*(.+)$")
-            if body then picks[#picks + 1] = body end
-        end
-        return table.concat(picks, "|")
-    end
-
-    -- 1. code = "covered" (plus empty message & nil diagnostic) with workforce.scan()
-    local coveredByStrategy = {}
-    for _, strat in ipairs(advisor.strategies) do
-        local lines = advisor.describe({ code = "covered", message = "" }, {}, snap, function(_, id) return id end, wf, {
-            strategy = strat, advanced = false, currentCamp = campId,
-        })
-        assertDenseNonEmpty(lines, "covered/" .. strat)
-        coveredByStrategy[strat] = extractRecLines(lines)
-        assert(coveredByStrategy[strat] ~= "", "covered must include strategy species recommendations")
-    end
-    assert(coveredByStrategy.low_cost ~= coveredByStrategy.balanced, "covered: low_cost and balanced recommendations must differ")
-    assert(coveredByStrategy.balanced ~= coveredByStrategy.max_throughput, "covered: balanced and max_throughput recommendations must differ")
-    assert(coveredByStrategy.low_cost ~= coveredByStrategy.max_throughput, "covered: low_cost and max_throughput recommendations must differ")
-
-    local coveredNil = advisor.describe(nil, {}, snap, function(_, id) return id end, wf, { strategy = "balanced", currentCamp = campId })
-    assertDenseNonEmpty(coveredNil, "covered/nil")
-
-    local coveredBasic = advisor.describe({ code = "covered" }, {}, snap, function(_, id) return id end, wf, {
-        strategy = "balanced", advanced = false, currentCamp = campId,
-    })
-    local coveredAdv = advisor.describe({ code = "covered" }, {}, snap, function(_, id) return id end, wf, {
-        strategy = "balanced", advanced = true, currentCamp = campId,
-    })
-    local coveredAdvText = assertDenseNonEmpty(coveredAdv, "covered/advanced")
-    assert(#coveredAdv > #coveredBasic, "advanced=true must expand cultivation tips in covered mode")
-    assert(coveredAdvText:find("高级培养", 1, true) and coveredAdvText:find("词条方向", 1, true) and coveredAdvText:find("浓缩/强化", 1, true))
-
-    -- 2. code = "queue" with workforce.scan() (readable = false)
-    local queueByStrategy = {}
-    for _, strat in ipairs(advisor.strategies) do
-        local lines = advisor.describe(
-            { code = "queue", message = "", item = ingot, goal = product, camp = campId, suitability = 1 },
-            {}, snap, function(_, id) return id end, wf,
-            { strategy = strat, advanced = false, currentCamp = campId }
-        )
-        assertDenseNonEmpty(lines, "queue/" .. strat)
-        queueByStrategy[strat] = extractRecLines(lines)
-        assert(queueByStrategy[strat] ~= "", "queue must include strategy species recommendations")
-    end
-    assert(queueByStrategy.low_cost ~= queueByStrategy.balanced, "queue: low_cost and balanced recommendations must differ")
-    assert(queueByStrategy.balanced ~= queueByStrategy.max_throughput, "queue: balanced and max_throughput recommendations must differ")
-    assert(queueByStrategy.low_cost ~= queueByStrategy.max_throughput, "queue: low_cost and max_throughput recommendations must differ")
-
-    local queueBasic = advisor.describe(
-        { code = "queue", message = "排队中", item = ingot, camp = campId, suitability = 1 },
-        {}, snap, function(_, id) return id end, wf,
-        { strategy = "balanced", advanced = false, currentCamp = campId }
-    )
-    local queueAdv = advisor.describe(
-        { code = "queue", message = "排队中", item = ingot, camp = campId, suitability = 1 },
-        {}, snap, function(_, id) return id end, wf,
-        { strategy = "balanced", advanced = true, currentCamp = campId }
-    )
-    local queueAdvText = assertDenseNonEmpty(queueAdv, "queue/advanced")
-    assert(#queueAdv > #queueBasic, "advanced=true must expand cultivation tips in queue mode")
-    assert(queueAdvText:find("高级培养", 1, true) and queueAdvText:find("安全模式不扫描实时帕鲁词条", 1, true))
-
-    -- 3. Panel advisor fallback: advisorEnabled == false exposes enableAdvisor button + non-empty fallback when details == {}
-    local h = newPanelHarness()
-    local panel = h.panel
-    local pawn = h.makePawn("AdvPawn")
-    local pc = h.makePC("AdvPC", pawn, false)
-    local ctx = { pc = pc, pawn = pawn }
-
-    panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "advisor",
-        content = { heading = "帕鲁顾问", advisorEnabled = false, details = {} },
-    })
-    local foundEnableBtn, foundFallbackLabel = false, false
-    for _, slot in ipairs(h.activeWidgets()) do
-        local w = slot._widget
-        if w._cls:find("Button", 1, true) then
-            w._pressed = true
-            local hit = panel.hitTest(ctx)
-            w._pressed = false
-            if hit and hit.action == "enableAdvisor" then foundEnableBtn = true end
-        elseif w._cls:find("TextBlock", 1, true) and w._text:find("正在汇总当前据点与设备状态", 1, true) then
-            foundFallbackLabel = true
-        end
-    end
-    assert(foundEnableBtn, "advisorEnabled=false must render an interactive enableAdvisor button")
-    assert(foundFallbackLabel, "details={} must render non-empty fallback text")
-
-    -- Enabled advisor with empty details {} or sparse details table still renders non-empty text
-    panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "advisor",
-        content = { heading = "帕鲁顾问", advisorEnabled = true, details = {} },
-    })
-    local enabledFallback = false
-    for _, slot in ipairs(h.activeWidgets()) do
-        local w = slot._widget
-        if w._cls:find("TextBlock", 1, true) and w._text:find("正在汇总当前据点与设备状态", 1, true) then
-            enabledFallback = true
-        end
-    end
-    assert(enabledFallback, "advisorEnabled=true with details={} must render non-empty fallback text")
-
-    panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "advisor",
-        content = { heading = "帕鲁顾问", advisorEnabled = true, details = { [2] = "稀疏条目二", [5] = "稀疏条目五" } },
-    })
-    local seenSparse2, seenSparse5 = false, false
-    for _, slot in ipairs(h.activeWidgets()) do
-        local w = slot._widget
-        if w._cls:find("TextBlock", 1, true) then
-            if w._text:find("稀疏条目二", 1, true) then seenSparse2 = true end
-            if w._text:find("稀疏条目五", 1, true) then seenSparse5 = true end
-        end
-    end
-    assert(seenSparse2 and seenSparse5, "advisor must normalize sparse numeric details tables")
-
-    panel.close(ctx)
 end)
 
 test("Game adapter caches CDO and recipes across calls and resetCaches clears caches cleanly", function()
@@ -1888,12 +1869,10 @@ test("P1-1 Panel sets bIsFocusable when SetIsFocusable is a non-function stub an
     local pawn = h.makePawn("FocusPawn")
     local pc = h.makePC("FocusPC", pawn, false)
     local ctx = { pc = pc, pawn = pawn }
-    local stockRow = { label = "铁矿石", stock = 10, target = 50, queued = 0, buffered = 0, inTransit = 0 }
 
     panel.show(ctx, {
-        tabs = dashboard.tabs,
-        section = "inventory",
-        content = { heading = "库存与目标", scope = "goals", query = "", rows = { stockRow }, selection = 1 },
+        lang = "zh-CN",
+        content = dashboard.goalConsole(nil, {}, { lang = "zh-CN", searchQuery = "" }),
     })
     local root = h.root()
     assert(root and type(root.SetIsFocusable) ~= "function", "expected truthy non-function SetIsFocusable stub")
@@ -1941,12 +1920,12 @@ test("P1-2 Panel LoadMapPreHook timer safety skips deferred timers and resetCach
         equal(#timers, 0)
 
         -- 2. Closing with skipDeferred=true (LoadMapPreHook) must NOT schedule ExecuteWithDelay timers
-        panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = {} })
+        panel.show(ctx, { lang = "zh-CN", content = {} })
         panel.close(nil, { skipDeferred = true })
         equal(#timers, 0)
 
         -- 3. Normal close schedules deferred timers, and resetCaches() cancels all pending timers cleanly
-        panel.show(ctx, { tabs = dashboard.tabs, section = "overview", content = {} })
+        panel.show(ctx, { lang = "zh-CN", content = {} })
         panel.close(ctx)
         equal(#timers, 2)
         equal(timers[1].ms, 60)
@@ -2018,7 +1997,7 @@ test("P1-3 game.localPlayerController resolves fast local PC and panel uses it w
             localPcCalls = localPcCalls + 1
             return freshGame.localPlayerController()
         end
-        panel.show({ pc = fastPc, pawn = pawn }, { tabs = dashboard.tabs, section = "overview", content = {} })
+        panel.show({ pc = fastPc, pawn = pawn }, { lang = "zh-CN", content = {} })
         h.clearLog()
         h.resetCounts()
         equal(panel.isTextFocused(nil), false)
@@ -2054,11 +2033,9 @@ test("P1-5 Panel hitTest deferred quick-click recovery blocks IME clicks, recove
         local pawn = h.makePawn("HitPawn")
         local pc = h.makePC("HitPC", pawn, false)
         local ctx = { pc = pc, pawn = pawn }
-        local stockRow = { label = "铁矿石", stock = 10, target = 50, queued = 0, buffered = 0, inTransit = 0 }
         local invView = {
-            tabs = dashboard.tabs,
-            section = "inventory",
-            content = { heading = "库存与目标", scope = "goals", query = "", rows = { stockRow }, selection = 1 },
+            lang = "zh-CN",
+            content = dashboard.goalConsole(nil, {}, { lang = "zh-CN", searchQuery = "" }),
         }
 
         panel.show(ctx, invView)
@@ -2486,6 +2463,11 @@ test("v0.5 Auto-recovery backoff applies 15s -> 30s -> 60s, escalates at attempt
     goalMod.pruneFailures(rt, 1190)
     equal(rt.failures["campA:Ingot"], nil)
     assert(rt.failures["campB:Ore"] ~= nil)
+    local retry = goalMod.recordFailure(rt, "campA:Ingot", diag, 1190, r4.attempts)
+    equal(retry.attempts, 5)
+    equal(retry.untilTime, 1250)
+    goalMod.clearFailure(rt, "campA:Ingot")
+    equal(goalMod.recordFailure(rt, "campA:Ingot", diag, 1250).attempts, 1)
 
     -- clearFailure resets both failures and lastExceptions on success
     goalMod.clearFailure(rt, "campB:Ore")
@@ -2650,7 +2632,7 @@ test("v0.5 Default-OFF experimental safety guards in config and game adapter", f
     StaticFindObject = prevFind
 end)
 
-test("v0.5 Goal Console UI enforces zero overlap, pooling, IME protection, and clean switch to all 7 advanced tabs", function()
+test("v0.5 Goal Console UI enforces zero overlap, pooling, and IME protection", function()
     local h = newPanelHarness()
     local panel = h.panel
     local pawn = h.makePawn("GoalPawn")
@@ -2703,7 +2685,7 @@ test("v0.5 Goal Console UI enforces zero overlap, pooling, IME protection, and c
             { code = "path", title = "路径受阻", detail = "帕鲁无法接近工作台", severity = "warn" },
         },
         currentAction = "正在执行：主基地 生产 精炼产品 ×20",
-        palPlanNote = "帕鲁建议：将夜行工匠分配至手工作业（只读建议模式）",
+        palPlanNote = "帕鲁调度：已匹配最佳手工作业帕鲁",
         page = 1,
     })
     equal(consoleView.summary.total, 9)
@@ -2736,7 +2718,7 @@ test("v0.5 Goal Console UI enforces zero overlap, pooling, IME protection, and c
     end
 
     -- 1. Render goal_console and assert zero overlap & presence of both persistent text boxes
-    panel.show(ctx, { tabs = dashboard.tabs, section = "goal_console", automation = true, content = consoleView })
+    panel.show(ctx, { lang = "zh-CN", content = consoleView })
     local _, gcInteractives = assertZeroOverlap("goal_console")
     local gcBoxes = {}
     for _, s in ipairs(gcInteractives) do
@@ -2749,7 +2731,7 @@ test("v0.5 Goal Console UI enforces zero overlap, pooling, IME protection, and c
 
     -- 2. Steady-state redraw in goal_console: 0 ClearChildren, 0 rebuilds, 0 StaticFindObject
     h.resetCounts()
-    panel.show(ctx, { tabs = dashboard.tabs, section = "goal_console", automation = true, content = consoleView })
+    panel.show(ctx, { lang = "zh-CN", content = consoleView })
     equal(h.counts.clearChildren, 0)
     equal(h.counts.staticConstruct, 0)
     equal(h.counts.staticFind, 0)
@@ -2760,7 +2742,7 @@ test("v0.5 Goal Console UI enforces zero overlap, pooling, IME protection, and c
     equal(panel.focusedInput(ctx), "search")
     searchBox._text = "正在输入精炼"
     consoleView.forceSearchText = false
-    panel.show(ctx, { tabs = dashboard.tabs, section = "goal_console", automation = true, content = consoleView })
+    panel.show(ctx, { lang = "zh-CN", content = consoleView })
     equal(searchBox._text, "正在输入精炼")
     -- Hover-only button beneath IME popup must NOT trigger hitTest while searchBox focused
     local someBtn
@@ -2776,61 +2758,21 @@ test("v0.5 Goal Console UI enforces zero overlap, pooling, IME protection, and c
     consoleView.searchDraft = ""
     consoleView.searchQuery = ""
     consoleView.forceSearchText = true
-    panel.show(ctx, { tabs = dashboard.tabs, section = "goal_console", automation = true, content = consoleView })
+    panel.show(ctx, { lang = "zh-CN", content = consoleView })
     equal(searchBox._text, "")
 
     assert(panel.focusTarget(ctx))
     equal(panel.focusedInput(ctx), "target")
     targetBox._text = "250"
     consoleView.forceTargetText = false
-    panel.show(ctx, { tabs = dashboard.tabs, section = "goal_console", automation = true, content = consoleView })
+    panel.show(ctx, { lang = "zh-CN", content = consoleView })
     equal(targetBox._text, "250")
     consoleView.targetDraft = "150"
     consoleView.forceTargetText = true
-    panel.show(ctx, { tabs = dashboard.tabs, section = "goal_console", automation = true, content = consoleView })
+    panel.show(ctx, { lang = "zh-CN", content = consoleView })
     equal(targetBox._text, "150")
     assert(panel.clearTextFocus(ctx))
     equal(panel.isTextFocused(ctx), false)
-
-    -- 4. Switch to overview (and all 7 advanced tabs): text boxes collapse cleanly on overview,
-    --    and [← 目标控制台] header button is present with zero overlap across all 7 tabs
-    local cfg = require("industrial_config").defaults()
-    local settings = dashboard.settings(cfg, 1, {}, nil)
-    settings.first, settings.last, settings.page, settings.pages = 1, #settings.rows, 1, 1
-    local obs = {}
-    for i = 1, 3 do history.record(obs, { at = 100 + i * 10, stock = { [product] = i * 5 }, storage = { s1 = true } }, { [product] = 50 }) end
-    local stockRow = { label = "产品", stock = 10, target = 50, queued = 5, buffered = 2, inTransit = 0 }
-    local advViews = {
-        overview = dashboard.home(snap, { [product] = 50 }, { currentCamp = campId, itemLabel = function(id) return id end }),
-        inventory = { heading = "库存与目标", scope = "goals", query = "", rows = { stockRow }, selection = 1 },
-        production = dashboard.production(snap, {}, function(id) return id end),
-        logistics = dashboard.logistics(snap, nil, {}, nil, function(id) return id end),
-        advisor = { heading = "帕鲁顾问", advisorEnabled = true, strategyButton = "策略：综合收益", details = { "建议一" } },
-        history = dashboard.stockTrend(stockRow, history.metrics(obs, product), nil, "zh-CN"),
-        settings = settings,
-    }
-    for _, tab in ipairs(dashboard.tabs) do
-        panel.show(ctx, { tabs = dashboard.tabs, section = tab.id, automation = true, content = advViews[tab.id] })
-        local _, tabInteractives = assertZeroOverlap("advanced:" .. tab.id)
-        local activeBoxes, hasBackConsole = 0, false
-        for _, s in ipairs(tabInteractives) do
-            local w = s._widget
-            if w._cls:find("EditableTextBox", 1, true) then
-                activeBoxes = activeBoxes + 1
-            elseif w._cls:find("Button", 1, true) then
-                w._pressed = true
-                local hit = panel.hitTest(ctx)
-                w._pressed = false
-                if hit and hit.action == "enterConsole" then hasBackConsole = true end
-            end
-        end
-        assert(hasBackConsole, tab.id .. ": missing [← 目标控制台] enterConsole header button")
-        if tab.id == "inventory" then
-            equal(activeBoxes, 2)
-        else
-            equal(activeBoxes, 0)
-        end
-    end
     equal(h.counts.clearChildren, 0)
     panel.close(ctx)
 end)
@@ -3274,7 +3216,7 @@ test("v0.5.0-rc.2 workforceOpt.dispatchPlan respects player-fixed/locks/health, 
     equal(lockCleanup.unassigns[1].reason, "suit_disabled")
 end)
 
-test("v0.5.0-rc.2 inferSuitabilityFromMaster, game.assignWorker/unassignWorker, and advisor boolean sick compatibility", function()
+test("v0.5.0-rc.2 inferSuitabilityFromMaster and game.assignWorker/unassignWorker RPC guards", function()
     local prevFindAll, prevStaticFind, prevFName = FindAllOf, StaticFindObject, FName
     local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
     local function valid() return true end
@@ -3389,45 +3331,6 @@ test("v0.5.0-rc.2 inferSuitabilityFromMaster, game.assignWorker/unassignWorker, 
     equal(game.unassignWorker({ pc = mockPc }, campGuid, wg, palIdTable), false)
     equal(#unassignCalls, 1)
 
-    -- 3. industrial_advisor.describe handles live Pal with boolean sick = true, sickType = 1 without comparison error
-    local advSnap = {
-        at = 2000,
-        camps = { { id = "campA", name = "加工据点" }, { id = "campB", name = "副据点" } },
-        campById = {
-            campA = { id = "campA", name = "加工据点" },
-            campB = { id = "campB", name = "副据点" },
-        },
-        stations = {},
-    }
-    local liveWf = {
-        readable = true,
-        camps = {
-            campA = {
-                { name = "感冒阿努比斯", characterId = "Anubis", suitabilities = { [5] = 4 }, disabled = {},
-                  sanity = 85, stomachRate = 0.8, sick = true, sickType = 1, sleeping = false, dead = false, currentSuitability = 0 },
-            },
-            campB = {
-                { name = "健康焰巫狐", characterId = "FoxMage", suitabilities = { [5] = 3 }, disabled = {},
-                  sanity = 95, stomachRate = 0.9, sick = false, sickType = 0, sleeping = false, dead = false, currentSuitability = 0 },
-            },
-        },
-        palbox = {},
-        ownedSpecies = { Anubis = 1, FoxMage = 1 },
-    }
-    local linesQueue = advisor.describe(
-        { code = "queue", message = "手工作业排队中", camp = "campA", suitability = 5, goal = product },
-        {}, advSnap, function(_, id) return id end, liveWf, { strategy = "balanced", advanced = true }
-    )
-    assert(type(linesQueue) == "table" and #linesQueue > 0)
-    local joinedQueue = table.concat(linesQueue, "\n")
-    assert(joinedQueue:find("感冒", 1, true), "expected sickType=1 label 感冒 in advisor output")
-    assert(joinedQueue:find("健康焰巫狐", 1, true), "expected healthy candidate in advisor output")
-
-    local linesCovered = advisor.describe(
-        { code = "covered" }, {}, advSnap, function(_, id) return id end, liveWf, { currentCamp = "campA" }
-    )
-    assert(type(linesCovered) == "table" and #linesCovered > 0)
-
     game.resetCaches()
     FindAllOf, StaticFindObject, FName = prevFindAll, prevStaticFind, prevFName
 end)
@@ -3524,7 +3427,7 @@ test("v0.5.0-rc.2 Config palAutoDispatch round-trip and Goal Console togglePalAu
             })
             equal(consoleView.palAutoDispatch, autoFlag)
 
-            panel.show(ctx, { lang = lang, tabs = dashboard.tabs, section = "goal_console", automation = true, content = consoleView })
+            panel.show(ctx, { lang = lang, content = consoleView })
             local labels, interactives = assertZeroOverlap(tag)
 
             local foundToggle = false
@@ -3669,17 +3572,10 @@ test("v0.6.0-rc.1 planner.maxCraftable handles multi-level shared raw materials 
     equal(keyCountAfter, keyCountBefore)
 end)
 
-test("v0.6.0-rc.1 uncapped batching (9999/unlimitedBatch), 99/100 non-stalling hysteresis, and per-goal goalDiagnostics persistence", function()
-    local configMod = require("industrial_config")
+test("v0.6.0-rc.1 uncapped batching (unlimitedBatch), 99/100 non-stalling hysteresis, and per-goal goalDiagnostics persistence", function()
     local goalMod = require("industrial_goal")
 
-    -- 1. All config mode presets have maxBatch == 9999
-    for _, mode in ipairs(configMod.modes) do
-        equal(configMod.modePresets[mode].maxBatch, 9999)
-    end
-    equal(configMod.preset(configMod.defaults()).maxBatch, 9999)
-
-    -- 2. Goal for 500 items submits full available batch > 20 when unlimitedBatch = true (ignoring adaptiveBatches cap)
+    -- 1. Goal for 500 items submits full available batch > 20 when unlimitedBatch = true (ignoring adaptiveBatches cap)
     local campA = { id = "campA", stock = { [ingot] = 600, [product] = 0, ItemB = 0 } }
     local snap = {
         camps = { campA },
@@ -3761,7 +3657,10 @@ test("v0.6.0-rc.1 uncapped batching (9999/unlimitedBatch), 99/100 non-stalling h
     assert(actionB ~= nil)
     equal(actionB.kind, "produce")
     equal(actionB.goalId, "*:ItemB")
-    equal(diagRuntime.goalDiagnostics["*:ItemB"], nil)
+    assert(diagRuntime.goalDiagnostics["*:ItemB"] ~= nil, "ready goal diagnostic must record ready phase")
+    equal(diagRuntime.goalDiagnostics["*:ItemB"].code, "ready")
+    equal(diagRuntime.goalDiagnostics["*:ItemB"].phase, "ready")
+    equal(diagRuntime.goalDiagnostics["*:ItemB"].item, "ItemB")
     assert(diagRuntime.goalDiagnostics["*:ItemBlocked"] ~= nil, "blocked goal diagnostic must persist even when Goal B runs first")
     equal(diagRuntime.goalDiagnostics["*:ItemBlocked"].code, "material")
     equal(diagRuntime.goalDiagnostics["*:ItemBlocked"].item, "MissingRareOre")
@@ -3948,7 +3847,7 @@ test("v0.6.0-rc.1 Resource Gathering Pit auto-dispatch (collectMissingMaterials 
     equal(lostPlan.unassigns[1].skipRpc, true)
 end)
 
-test("v0.7.0-rc.1 Minimal Goal Console UI: 2-Card Layout, Red Alerts, 存X/可造Y, Dispatched Pals, Zero Overlap & Zero ClearChildren", function()
+test("Goal Console shows production status and keeps candidates selectable without overlap or widget rebuilds", function()
     local h = newPanelHarness()
     local panel = h.panel
     local pawn = h.makePawn("V07Pawn")
@@ -3963,7 +3862,8 @@ test("v0.7.0-rc.1 Minimal Goal Console UI: 2-Card Layout, Red Alerts, 存X/可�
     }
     local goalRows = {
         { id = campId .. ":" .. product, campId = campId, campLabel = "MainCamp",
-          itemId = product, itemLabel = "精炼金属锭", current = 40, target = 200, pending = 10, enabled = true, state = "running" },
+          itemId = product, itemLabel = "精炼金属锭", current = 40, target = 200, pending = 10, enabled = true, state = "running",
+          productionStatus = "producing" },
         { id = "*:RareAlloy", campId = "*", campLabel = "全局",
           itemId = "RareAlloy", itemLabel = "稀有合金", current = 0, target = 50, pending = 0, enabled = true, state = "blocked" },
         { id = "*:Ingot", campId = "*", campLabel = "全局",
@@ -3995,11 +3895,13 @@ test("v0.7.0-rc.1 Minimal Goal Console UI: 2-Card Layout, Red Alerts, 存X/可�
             itemId = product,
             itemLabel = en and "Refined Ingot" or "精炼金属锭",
             selectedStock = 40,
-            selectedCraftable = 120,
+            selectedStatus = "prerequisite",
             selectedPending = 0,
             candidates = {
-                { id = product, label = en and "Refined Ingot" or "精炼金属锭", stock = 40, craftable = 120 },
-                { id = ingot, label = en and "Metal Ingot" or "金属锭", stock = 200, craftable = 85 },
+                { id = product, label = en and "Refined Ingot" or "精炼金属锭", stock = 40, status = "prerequisite" },
+                { id = ingot, label = en and "Metal Ingot" or "金属锭", stock = 200, status = "ready" },
+                { id = "ShortAlloy", label = en and "Alloy" or "合金", stock = 0, status = "materials" },
+                { id = "LockedAlloy", label = en and "New Alloy" or "新合金", stock = 0, status = "blocked" },
             },
             dispatchedPals = dispatchedPals,
             expeditionSummary = en and "Expedition: 1 idle" or "远征：1 空闲",
@@ -4014,11 +3916,11 @@ test("v0.7.0-rc.1 Minimal Goal Console UI: 2-Card Layout, Red Alerts, 存X/可�
             page = 1,
         })
 
-        panel.show(ctx, { lang = lang, tabs = dashboard.tabs, section = "goal_console", automation = true, content = consoleView })
+        panel.show(ctx, { lang = lang, content = consoleView })
 
         local labels, interactives = {}, {}
         local redTextCount, redBorderCount = 0, 0
-        local foundCraftableText = false
+        local foundSelectedText, foundProducingText = false, false
         local foundExpeditionText = false
         local foundPals = {}
         local zoneCards = {}
@@ -4026,7 +3928,13 @@ test("v0.7.0-rc.1 Minimal Goal Console UI: 2-Card Layout, Red Alerts, 存X/可�
         local excCards = {}
         local goalRowCards = {}
 
-        local expectedCraftToken = en and "40/Mk120" or "存40/可造120"
+        local expectedSelectedToken = en and "40 · Preparing" or "存40 · 前置生产中"
+        local expectedProducingToken = en and "Producing" or "生产中"
+        local candidateTokens = {
+            [en and "Ready" or "材料充足"] = false,
+            [en and "Need materials" or "待补充材料"] = false,
+            [en and "Blocked" or "生产受阻"] = false,
+        }
         local expectedExpToken = en and "Expedition: 1 idle" or "远征：1 空闲"
 
         for _, s in ipairs(h.activeWidgets()) do
@@ -4040,7 +3948,13 @@ test("v0.7.0-rc.1 Minimal Goal Console UI: 2-Card Layout, Red Alerts, 存X/可�
                         tag .. ": overlapping labels " .. w._text .. " / " .. other._widget._text)
                 end
                 labels[#labels + 1] = s
-                if w._text:find(expectedCraftToken, 1, true) then foundCraftableText = true end
+                if w._text:find(expectedSelectedToken, 1, true) then foundSelectedText = true end
+                if w._text == expectedProducingToken then foundProducingText = true end
+                if s.y >= 154 and s.y < 194 then
+                    for token in pairs(candidateTokens) do
+                        if w._text:find(token, 1, true) then candidateTokens[token] = true end
+                    end
+                end
                 if w._text:find(expectedExpToken, 1, true) then foundExpeditionText = true end
                 for _, p in ipairs(dispatchedPals) do
                     if w._text == p.name then foundPals[p.name] = true end
@@ -4086,7 +4000,7 @@ test("v0.7.0-rc.1 Minimal Goal Console UI: 2-Card Layout, Red Alerts, 存X/可�
         assertDisjointList(excCards, "excCards")
         assertDisjointList(goalRowCards, "goalRowCards")
 
-        local foundReviewHit, foundAddRunHit = false, false
+        local foundReviewHit, foundAddRunHit, picked = false, false, {}
         for _, s in ipairs(interactives) do
             local w = s._widget
             if w._cls:find("Button", 1, true) then
@@ -4095,11 +4009,18 @@ test("v0.7.0-rc.1 Minimal Goal Console UI: 2-Card Layout, Red Alerts, 存X/可�
                 w._pressed = false
                 if hit and hit.action == "reviewOrders" then foundReviewHit = true end
                 if hit and hit.action == "goalAddAndStart" then foundAddRunHit = true end
+                if hit and hit.action == "goalPickItem" then picked[hit.id] = true end
             end
         end
         assert(foundReviewHit, tag .. ": missing reviewOrders hit target")
         assert(foundAddRunHit, tag .. ": missing goalAddAndStart hit target")
-        assert(foundCraftableText, tag .. ": missing craftable capacity text " .. expectedCraftToken)
+        assert(foundSelectedText, tag .. ": missing selected status " .. expectedSelectedToken)
+        assert(foundProducingText, tag .. ": missing goal status " .. expectedProducingToken)
+        assert(picked.ShortAlloy, tag .. ": missing-material recipe must be clickable")
+        assert(picked.LockedAlloy, tag .. ": blocked recipe must still allow a goal")
+        for token, seen in pairs(candidateTokens) do
+            assert(seen, tag .. ": missing candidate status " .. token)
+        end
         assert(foundExpeditionText, tag .. ": missing expedition summary " .. expectedExpToken)
         for _, p in ipairs(dispatchedPals) do
             assert(foundPals[p.name], tag .. ": missing dispatched Pal " .. p.name)
@@ -4302,7 +4223,7 @@ test("v0.6.0-rc.2 Goal Console: 1-click goalAddAndStart, candidate pagination, c
         exceptions = { excObj },
         page = 1,
     })
-    panel.show(ctx, { lang = "zh-CN", tabs = dashboard.tabs, section = "goal_console", automation = true, content = view1 })
+    panel.show(ctx, { lang = "zh-CN", content = view1 })
     local seenActions = {}
     local labels, interactives = {}, {}
     local function boxesOverlap(a, b)
@@ -4329,9 +4250,9 @@ test("v0.6.0-rc.2 Goal Console: 1-click goalAddAndStart, candidate pagination, c
     assert(seenActions.goalCandPrev and seenActions.goalCandNext, "missing candidate pagination buttons")
     assert(seenActions.inspectException, "missing clickable inspectException button")
 
-    -- 2. Open Exception Trace Modal: modal buttons active, background clicks isolated, 0 ClearChildren
+    -- 2. Open Exception Trace Modal: ONLY retryException + closeExceptionDetail, background clicks isolated, 0 ClearChildren
     view1.selectedException = excObj
-    panel.show(ctx, { lang = "zh-CN", tabs = dashboard.tabs, section = "goal_console", automation = true, content = view1 })
+    panel.show(ctx, { lang = "zh-CN", content = view1 })
     local modalActions = {}
     for _, s in ipairs(h.activeWidgets()) do
         local w = s._widget
@@ -4344,12 +4265,60 @@ test("v0.6.0-rc.2 Goal Console: 1-click goalAddAndStart, candidate pagination, c
     end
     assert(modalActions.retryException, "missing retryException in trace modal")
     assert(modalActions.closeExceptionDetail, "missing closeExceptionDetail in trace modal")
-    assert(modalActions.openAdvisorFromException, "missing openAdvisorFromException in trace modal")
-    assert(modalActions.viewReview, "missing viewReview in trace modal")
+    equal(modalActions.openAdvisorFromException, nil)
+    equal(modalActions.viewReview, nil)
     equal(modalActions.goalAddAndStart, nil) -- background buttons MUST NOT fire while trace modal is open!
     equal(panel.focusedInput(ctx), nil) -- underlying text inputs isolated while trace modal is open!
     equal(h.counts.clearChildren, 0)
     panel.close(ctx)
+end)
+
+test("Automatic expeditions require an external shortage and confirmation of the exact native mission", function()
+    local wfOpt = require("industrial_workforce_opt")
+    local missions = {
+        targetMissionId = "Grass",
+        missions = {
+            { id = "Grass", enabled = true, rewardList = { "Wood" } },
+            { id = "Mine", enabled = true, rewardList = { "Ore" } },
+        },
+    }
+    local opts = { externalOnly = true }
+    equal(wfOpt.selectExpeditionMission(missions, {}, {}, opts), nil)
+    equal(wfOpt.selectExpeditionMission(missions, { Wood = 100 }, { Wood = true }, opts), nil)
+    equal(wfOpt.selectExpeditionMission(missions, { Stone = 1 }, {}, opts), nil)
+    equal(wfOpt.selectExpeditionMission(missions, { Wood = 100, Ore = 1 }, { Wood = true }, opts).missionId, "Mine")
+    equal(wfOpt.selectExpeditionMission(missions, {}, {}, { allowFallback = true }).missionId, "Grass")
+
+    local function valid() return true end
+    local function name(value) return { ToString = function() return value end } end
+    local prevFName = FName
+    FName = name
+    local ok, err = pcall(function()
+        local selected, teams, launches = 0, 0, 0
+        local ctx = { pc = { IsValid = valid, HasAuthority = valid }, playerState = { IsValid = valid } }
+        local model = { IsValid = valid, State = 1, TargetMissionId = name("Grass") }
+        local expedition = { state = 1, model = model, targetMissionId = "Grass" }
+        local request = { autoExpedition = true, missionId = "Mine", requireMissionMatch = true }
+        equal(game.startExpedition(ctx, expedition, request), false)
+
+        local ui = {
+            IsValid = valid,
+            RequestSelectMission = function() selected = selected + 1 end,
+            RequestSelectAuto = function() teams = teams + 1 end,
+            RequestStartMission = function() launches = launches + 1; model.State = 2 end,
+        }
+        expedition.uiModel = ui
+        equal(game.startExpedition(ctx, expedition, request), false)
+        equal(selected, 1)
+        equal(teams, 0)
+        equal(launches, 0)
+        model.TargetMissionId = name("Mine")
+        equal(game.startExpedition(ctx, expedition, request), true)
+        equal(teams, 1)
+        equal(launches, 1)
+    end)
+    FName = prevFName
+    if not ok then error(err, 0) end
 end)
 
 test("v0.7.0-rc.1 Expedition mission picker, UIModel start & unselect rollback, and Goal Console Expedition buttons", function()
@@ -4427,7 +4396,7 @@ test("v0.7.0-rc.1 Expedition mission picker, UIModel start & unselect rollback, 
             autoExpedition = kind == "start",
             page = 1,
         })
-        panel.show(pctx, { lang = "zh-CN", tabs = dashboard.tabs, section = "goal_console", automation = true, content = view })
+        panel.show(pctx, { lang = "zh-CN", content = view })
         local labels, interactives, actions = {}, {}, {}
         for _, s in ipairs(h.activeWidgets()) do
             local w = s._widget
@@ -4453,16 +4422,3236 @@ test("v0.7.0-rc.1 Expedition mission picker, UIModel start & unselect rollback, 
     panel.close(pctx)
 end)
 
+test("v0.7.0 UE4SS readRecipeCatalog resilience: RemoteUnrealParam wrappers, invalid rows, bResult=false, and caching", function()
+    game.resetCaches()
+    local oldName, oldFindAll, oldStaticFind = FName, FindAllOf, StaticFindObject
+    local oldTime, now = os.time, os.time()
+    os.time = function() return now end
+    local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+    local function valid() return true end
+    local function wrapParam(val)
+        return { get = function() return val end }
+    end
+    FName = function(value) return { ToString = function() return value end } end
+
+    local camp, guild, stationId = guid(81), guid(82), guid(83)
+    local base = { IsValid = valid, IsAvailable = valid, GetGroupIdBelongTo = function() return guild end }
+    local station = {
+        IsValid = valid,
+        GetBaseCampIdBelongTo = function() return camp end,
+        GetInstanceId = function() return stationId end,
+        GetModelInstanceId = function() return stationId end,
+        RecipeIds = { FName("r_built"), FName("r_locked") },
+        GetCurrentRecipeId = function() return FName("None") end,
+        GetRemainCreateNum = function() return 0 end,
+        GetProductSlot = function() return nil end,
+    }
+    local unlocked = { r_built = true, r_unbuilt = true, r_locked = false }
+    local getRowNamesCalls = 0
+    local access = {
+        IsValid = valid,
+        GetRowNames = function()
+            getRowNamesCalls = getRowNamesCalls + 1
+            return {
+                wrapParam(FName("r_built")),
+                wrapParam(FName("r_locked")),
+                wrapParam("r_unbuilt"),
+                wrapParam("r_temporarily_unreadable"),
+                wrapParam(FName("r_bresult_false")),
+                wrapParam(FName("r_zero_count")),
+                wrapParam(FName("r_none_output")),
+                wrapParam(FName("r_missing_material")),
+                wrapParam(FName("r_nil_row")),
+                wrapParam(FName("None")),
+                wrapParam(""),
+                { get = function() error("simulated RemoteUnrealParam get failure") end },
+            }
+        end,
+        BP_FindRow = function(_, fname, outResult)
+            local id = fname:ToString()
+            if id == "r_bresult_false" then
+                if outResult then outResult.bResult = false end
+                return { Product_Id = FName("GhostItem"), Product_Count = 1, Material1_Id = FName(ore), Material1_Count = 1 }
+            elseif id == "r_nil_row" then
+                if outResult then outResult.bResult = false end
+                return nil
+            elseif id == "r_zero_count" then
+                if outResult then outResult.bResult = true end
+                return { Product_Id = FName("ZeroCountOut"), Product_Count = 0 }
+            elseif id == "r_none_output" then
+                if outResult then outResult.bResult = true end
+                return { Product_Id = FName("None"), Product_Count = 2 }
+            elseif id == "r_missing_material" then
+                if outResult then outResult.bResult = true end
+                return { Product_Id = FName("MissingMaterialOut"), Product_Count = 1,
+                    Material1_Id = FName("None"), Material1_Count = 2 }
+            elseif id == "r_built" then
+                if outResult then outResult.bResult = true end
+                return { Product_Id = FName("BuiltOut"), Product_Count = 1, Material1_Id = FName(ore), Material1_Count = 2 }
+            elseif id == "r_locked" then
+                if outResult then outResult.bResult = true end
+                return { Product_Id = FName("LockedOut"), Product_Count = 2, Material1_Id = FName(ore), Material1_Count = 4 }
+            elseif id == "r_unbuilt" then
+                if outResult then outResult.bResult = true end
+                return { Product_Id = FName("UnbuiltOut"), Product_Count = 3, Material1_Id = FName(ingot), Material1_Count = 1 }
+            elseif id == "r_temporarily_unreadable" then
+                if getRowNamesCalls == 1 then error("simulated transient recipe row failure") end
+                return { Product_Id = FName("RecoveredOut"), Product_Count = 1 }
+            end
+            if outResult then outResult.bResult = false end
+            return nil
+        end,
+    }
+    local technology = {
+        IsValid = valid,
+        IsUnlockCraftRecipe = function(_, fname) return unlocked[fname:ToString()] == true end,
+        IsDeniedRecipe = function() return false end,
+    }
+    local context = {
+        guild = game.guid(guild),
+        playerState = { GuildBelongTo = { BaseCampIds = { camp } }, GetTechnologyData = function() return technology end },
+        baseManager = { TryGetModel = function(_, _, result) result.OutModel = base; return true end },
+        mapManager = { FindConcreteModel = function() return station end, FindModel = function() return base end },
+    }
+    FindAllOf = function(class) return class == "PalMapObjectConvertItemModel" and { station } or {} end
+    StaticFindObject = function() return { GetItemRecipeDataTableAccess = function() return access end } end
+
+    local okRun, errRun = pcall(function()
+        local snap1 = game.snapshot(context)
+        equal(getRowNamesCalls, 1)
+        assert(snap1.recipeCatalogByOutput.BuiltOut ~= nil)
+        equal(snap1.recipeCatalogByOutput.BuiltOut[1].id, "r_built")
+        assert(snap1.recipeCatalogByOutput.LockedOut ~= nil)
+        equal(snap1.recipeCatalogByOutput.LockedOut[1].count, 2)
+        assert(snap1.recipeCatalogByOutput.UnbuiltOut ~= nil)
+        equal(snap1.recipeCatalogByOutput.UnbuiltOut[1].materials[ingot], 1)
+        -- Rejected rows must never pollute catalog or availability
+        equal(snap1.recipeCatalogByOutput.GhostItem, nil)
+        equal(snap1.recipeCatalogByOutput.ZeroCountOut, nil)
+        equal(snap1.recipeCatalogByOutput.MissingMaterialOut, nil)
+        equal(snap1.recipeCatalogByOutput.None, nil)
+        equal(snap1.recipeAvailability.GhostItem, nil)
+        equal(snap1.recipeAvailability.ZeroCountOut, nil)
+        -- Availability flags match unlock + built facility state
+        equal(snap1.recipeAvailability.BuiltOut.hasRecipe, true)
+        equal(snap1.recipeAvailability.BuiltOut.unlocked, true)
+        equal(snap1.recipeAvailability.BuiltOut.hasFacility, true)
+        equal(snap1.recipeAvailability.LockedOut.hasRecipe, true)
+        equal(snap1.recipeAvailability.LockedOut.unlocked, false)
+        equal(snap1.recipeAvailability.LockedOut.hasFacility, false)
+        equal(snap1.recipeAvailability.UnbuiltOut.hasRecipe, true)
+        equal(snap1.recipeAvailability.UnbuiltOut.unlocked, true)
+        equal(snap1.recipeAvailability.UnbuiltOut.hasFacility, false)
+
+        -- Second snapshot reuses cached catalog (GetRowNames not called again) while reflecting fresh unlock state
+        unlocked.r_locked = true
+        local snap2 = game.snapshot(context)
+        equal(getRowNamesCalls, 1)
+        assert(snap2.recipeCatalogByOutput == snap1.recipeCatalogByOutput, "recipeCatalogByOutput should be cached across snapshots")
+        equal(snap2.recipeAvailability.LockedOut.unlocked, true)
+        equal(snap2.recipeAvailability.LockedOut.hasFacility, true)
+        equal(snap2.recipeCatalogByOutput.RecoveredOut, nil)
+        now = now + 60
+        local snap3 = game.snapshot(context)
+        equal(getRowNamesCalls, 2)
+        equal(snap3.recipeCatalogByOutput.RecoveredOut[1].id, "r_temporarily_unreadable")
+    end)
+
+    game.resetCaches()
+    FName, FindAllOf, StaticFindObject = oldName, oldFindAll, oldStaticFind
+    os.time = oldTime
+    if not okRun then error(errRun, 0) end
+end)
+
+test("v0.7.0 Multi-goal ready/prerequisite/blocked diagnostics and non-blocking goalMod.evaluate", function()
+    local goalMod = require("industrial_goal")
+    local camp = { id = "camp1", name = "主工业基地", stock = { Wood = 100, Ore = 100 } }
+    local furnace = {
+        id = "st_furnace", camp = "camp1", idle = true, outputCount = 0,
+        workSuitability = 1, recipes = { r_ingot = true },
+    }
+    local bench = {
+        id = "st_bench", camp = "camp1", idle = true, outputCount = 0,
+        workSuitability = 5, recipes = { r_blocked = true, r_ready = true, r_prereq = true },
+    }
+    local snap = {
+        camps = { camp },
+        campById = { camp1 = camp },
+        stock = { Wood = 100, Ore = 100 },
+        pending = {}, queued = {}, buffered = {}, inTransit = {},
+        awaiting = {}, unknownPending = {},
+        stations = { furnace, bench },
+        stationIds = { st_furnace = furnace, st_bench = bench },
+        gatherers = {},
+        recipes = {
+            r_blocked = { id = "r_blocked", output = "GoalBlocked", count = 1, materials = { UnobtainableMat = 2 } },
+            r_ready = { id = "r_ready", output = "GoalReady", count = 1, materials = { Wood = 2 } },
+            r_ingot = { id = "r_ingot", output = "Ingot", count = 1, materials = { Ore = 2 } },
+            r_prereq = { id = "r_prereq", output = "GoalPrereq", count = 1, materials = { Ingot = 2 } },
+        },
+    }
+    local goals = {
+        { id = "*:GoalBlocked", campId = "*", itemId = "GoalBlocked", target = 10, enabled = true, hysteresisPct = 0 },
+        { id = "*:GoalReady", campId = "*", itemId = "GoalReady", target = 10, enabled = true, hysteresisPct = 0 },
+        { id = "*:GoalPrereq", campId = "*", itemId = "GoalPrereq", target = 10, enabled = true, hysteresisPct = 0 },
+    }
+
+    -- 1. GoalPrereq chosen first -> all three diagnostics accurately populated (blocked / ready / prerequisite)
+    local runtime = goalMod.newRuntimeState()
+    goalMod.evaluate(snap, goals, runtime)
+    local action1 = planner.nextForGoals(snap, goals, nil, "camp1", {
+        runtime = runtime,
+        unlimitedBatch = true,
+        priorityBonus = { GoalPrereq = 10, GoalReady = 5 },
+        goalDiagnostics = runtime.goalDiagnostics,
+    })
+    assert(action1 ~= nil)
+    equal(action1.kind, "produce")
+    equal(action1.item, "Ingot")
+    equal(action1.goalId, "*:GoalPrereq")
+
+    equal(runtime.goalDiagnostics["*:GoalBlocked"].code, "material")
+    equal(runtime.goalDiagnostics["*:GoalBlocked"].phase, nil)
+    equal(runtime.goalDiagnostics["*:GoalBlocked"].item, "UnobtainableMat")
+    equal(runtime.goalDiagnostics["*:GoalReady"].code, "ready")
+    equal(runtime.goalDiagnostics["*:GoalReady"].phase, "ready")
+    equal(runtime.goalDiagnostics["*:GoalReady"].item, "GoalReady")
+    equal(runtime.goalDiagnostics["*:GoalPrereq"].code, "prerequisite")
+    equal(runtime.goalDiagnostics["*:GoalPrereq"].phase, "prerequisite")
+    equal(runtime.goalDiagnostics["*:GoalPrereq"].item, "Ingot")
+
+    local eval1 = goalMod.evaluate(snap, goals, runtime)
+    local byId1 = {}
+    for _, r in ipairs(eval1.rows) do byId1[r.id] = r end
+    equal(byId1["*:GoalBlocked"].state, "blocked")
+    equal(byId1["*:GoalReady"].state, "running")
+    equal(byId1["*:GoalPrereq"].state, "running")
+
+    -- 2. While prerequisite Ingot is queued on furnace, GoalReady runs first and GoalPrereq reports queued prerequisite
+    furnace.idle = false
+    furnace.queueItem = "Ingot"
+    furnace.queueCount = 20
+    snap.awaiting.Ingot = "st_furnace"
+    snap.queued.Ingot = 20
+    snap.pending.Ingot = 20
+    local action2 = planner.nextForGoals(snap, goals, nil, "camp1", {
+        runtime = runtime,
+        unlimitedBatch = true,
+        priorityBonus = { GoalPrereq = 10, GoalReady = 5 },
+        goalDiagnostics = runtime.goalDiagnostics,
+    })
+    assert(action2 ~= nil)
+    equal(action2.kind, "produce")
+    equal(action2.item, "GoalReady")
+    equal(action2.goalId, "*:GoalReady")
+    equal(runtime.goalDiagnostics["*:GoalBlocked"].code, "material")
+    equal(runtime.goalDiagnostics["*:GoalReady"].code, "ready")
+    equal(runtime.goalDiagnostics["*:GoalReady"].phase, "ready")
+    equal(runtime.goalDiagnostics["*:GoalPrereq"].code, "queue")
+    equal(runtime.goalDiagnostics["*:GoalPrereq"].phase, "prerequisite")
+    equal(runtime.goalDiagnostics["*:GoalPrereq"].item, "Ingot")
+
+    local eval2 = goalMod.evaluate(snap, goals, runtime)
+    local byId2 = {}
+    for _, r in ipairs(eval2.rows) do byId2[r.id] = r end
+    equal(byId2["*:GoalBlocked"].state, "blocked")
+    equal(byId2["*:GoalReady"].state, "running")
+    equal(byId2["*:GoalPrereq"].state, "running")
+end)
+
+test("v0.7.0 Gatherer blocker precision (energy/path/access/station) vs healthy fallback gatherer", function()
+    local goalMod = require("industrial_goal")
+    local function makeSnap(gatherers)
+        local camp = { id = "camp_oil", name = "原油基地", stock = {} }
+        local bench = {
+            id = "st_bench", camp = "camp_oil", idle = true, outputCount = 0,
+            workSuitability = 5, recipes = { r_plastic = true },
+        }
+        return {
+            camps = { camp },
+            campById = { camp_oil = camp },
+            stock = {}, pending = {}, queued = {}, buffered = {}, inTransit = {},
+            awaiting = {}, unknownPending = {},
+            stations = { bench },
+            stationIds = { st_bench = bench },
+            gatherers = gatherers,
+            recipes = {
+                r_plastic = { id = "r_plastic", output = "Plastic", count = 1, materials = { CrudeOil = 2 } },
+            },
+        }
+    end
+    local goals = { { id = "*:Plastic", campId = "*", itemId = "Plastic", target = 10, enabled = true, hysteresisPct = 0 } }
+
+    -- 1. Crude Oil Extractor waiting for power -> energy blocker (NOT phase="materials")
+    local rt1 = goalMod.newRuntimeState()
+    local snapEnergy = makeSnap({
+        { id = "oil_ext_1", camp = "camp_oil", productItem = "CrudeOil", isWorkable = true,
+          energyRequired = true, energyWaiting = true, cannotApproach = false, workSuitability = 9 },
+    })
+    local act1, why1 = planner.nextForGoals(snapEnergy, goals, nil, "camp_oil", { runtime = rt1, goalDiagnostics = rt1.goalDiagnostics })
+    equal(act1, nil)
+    equal(why1.code, "energy")
+    equal(why1.phase, nil)
+    equal(why1.station, "oil_ext_1")
+    equal(why1.suitability, 4)
+    equal(goalMod.evaluate(snapEnergy, goals, rt1).rows[1].state, "blocked")
+
+    -- 2. Gatherer with cannotApproach=true -> path blocker
+    local rt2 = goalMod.newRuntimeState()
+    local snapPath = makeSnap({
+        { id = "oil_ext_1", camp = "camp_oil", productItem = "CrudeOil", isWorkable = true,
+          energyRequired = true, energyWaiting = false, cannotApproach = true, workSuitability = 9 },
+    })
+    local act2, why2 = planner.nextForGoals(snapPath, goals, nil, "camp_oil", { runtime = rt2, goalDiagnostics = rt2.goalDiagnostics })
+    equal(act2, nil)
+    equal(why2.code, "path")
+    equal(why2.phase, nil)
+    equal(why2.station, "oil_ext_1")
+    equal(goalMod.evaluate(snapPath, goals, rt2).rows[1].state, "blocked")
+
+    -- 3. Manually disabled gatherer -> access blocker
+    local rt3 = goalMod.newRuntimeState()
+    local snapDis = makeSnap({
+        { id = "oil_ext_1", camp = "camp_oil", productItem = "CrudeOil", isWorkable = true,
+          energyRequired = true, energyWaiting = false, cannotApproach = false, workSuitability = 9 },
+    })
+    local act3, why3 = planner.nextForGoals(snapDis, goals, nil, "camp_oil", {
+        runtime = rt3, goalDiagnostics = rt3.goalDiagnostics, disabledStations = { oil_ext_1 = true },
+    })
+    equal(act3, nil)
+    equal(why3.code, "access")
+    equal(why3.phase, nil)
+    equal(why3.station, "oil_ext_1")
+    equal(goalMod.evaluate(snapDis, goals, rt3).rows[1].state, "blocked")
+
+    -- 4. Unworkable gatherer (isWorkable=false) -> station blocker
+    local rt4 = goalMod.newRuntimeState()
+    local snapUnwork = makeSnap({
+        { id = "oil_ext_1", camp = "camp_oil", productItem = "CrudeOil", isWorkable = false,
+          energyRequired = true, energyWaiting = false, cannotApproach = false, workSuitability = 9 },
+    })
+    local act4, why4 = planner.nextForGoals(snapUnwork, goals, nil, "camp_oil", { runtime = rt4, goalDiagnostics = rt4.goalDiagnostics })
+    equal(act4, nil)
+    equal(why4.code, "station")
+    equal(why4.phase, nil)
+    equal(why4.station, "oil_ext_1")
+    equal(goalMod.evaluate(snapUnwork, goals, rt4).rows[1].state, "blocked")
+
+    -- 5. Multiple broken gatherers prioritize higher-severity blocker (energy rank 1 > unworkable rank 4)
+    local snapMultiBad = makeSnap({
+        { id = "oil_ext_unwork", camp = "camp_oil", productItem = "CrudeOil", isWorkable = false, workSuitability = 9 },
+        { id = "oil_ext_nopower", camp = "camp_oil", productItem = "CrudeOil", isWorkable = true,
+          energyRequired = true, energyWaiting = true, workSuitability = 9 },
+    })
+    local act5, why5 = planner.nextForGoals(snapMultiBad, goals, nil, "camp_oil")
+    equal(act5, nil)
+    equal(why5.code, "energy")
+    equal(why5.phase, nil)
+    equal(why5.station, "oil_ext_nopower")
+
+    -- 6. Adding a second healthy gatherer resolves cleanly to phase="materials" and non-blocking running state
+    local rt6 = goalMod.newRuntimeState()
+    local snapHealthy = makeSnap({
+        { id = "oil_ext_1", camp = "camp_oil", productItem = "CrudeOil", isWorkable = true,
+          energyRequired = true, energyWaiting = true, cannotApproach = false, workSuitability = 9 },
+        { id = "oil_ext_healthy", camp = "camp_oil", productItem = "CrudeOil", isWorkable = true,
+          energyRequired = true, energyWaiting = false, cannotApproach = false, workSuitability = 9 },
+    })
+    local act6, why6 = planner.nextForGoals(snapHealthy, goals, nil, "camp_oil", { runtime = rt6, goalDiagnostics = rt6.goalDiagnostics })
+    equal(act6, nil)
+    equal(why6.code, "material")
+    equal(why6.phase, "materials")
+    equal(why6.station, "oil_ext_healthy")
+    equal(goalMod.evaluate(snapHealthy, goals, rt6).rows[1].state, "running")
+end)
+
+test("v0.7.0 E2E production workflow: direct order, multi-layer pit->furnace->bench, Pal suitability handoff & interruption recovery", function()
+    local goalMod = require("industrial_goal")
+    local wfOpt = require("industrial_workforce_opt")
+
+    local campId = string.rep("1", 32)
+    local furnaceId = string.rep("2", 32)
+    local benchId = string.rep("3", 32)
+    local storageKey = string.rep("9", 32)
+    local campGuid = { A = 101, B = 0, C = 0, D = 0 }
+    local pitWorkGuid = { A = 201, B = 0, C = 0, D = 0 }
+    local furnaceWorkGuid = { A = 202, B = 0, C = 0, D = 0 }
+    local benchWorkGuid = { A = 203, B = 0, C = 0, D = 0 }
+    local function palId(n)
+        return { PlayerUId = { A = 0, B = 0, C = 0, D = 0 }, InstanceId = { A = n, B = 0, C = 0, D = 0 }, DebugName = "" }
+    end
+
+    local goalPath = temporaryPath()
+    local journalPath = temporaryPath()
+    os.remove(goalPath)
+    os.remove(journalPath)
+
+    local okRun, errRun = pcall(function()
+        local camp = { id = campId, name = "全自动工厂", guid = campGuid, storageKey = storageKey, stock = { DirectMat = 20 } }
+        local copperPit = {
+            id = "pit_copper", camp = campId, campGuid = campGuid, masterId = "CopperPit",
+            productItem = "CopperOre", isWorkable = true, workState = 1,
+            workId = "w_pit", workGuid = pitWorkGuid, assignableFixedType = 0,
+            assignedWorkers = 0, fixedWorkers = 0, maxWorkers = 2, workSuitability = 8,
+            energyWaiting = false, cannotApproach = false, assignedPalIds = {},
+        }
+        local furnace = {
+            id = furnaceId, camp = campId, campGuid = campGuid, masterId = "BlastFurnace",
+            idle = true, queueCount = 0, outputCount = 0, workState = 1,
+            workId = "w_furnace", workGuid = furnaceWorkGuid, assignableFixedType = 0,
+            assignedWorkers = 0, fixedWorkers = 0, maxWorkers = 2, workSuitability = 1,
+            energyWaiting = false, cannotApproach = false, assignedPalIds = {},
+            recipes = { r_ingot = true },
+        }
+        local bench = {
+            id = benchId, camp = campId, campGuid = campGuid, masterId = "Workbench",
+            idle = true, queueCount = 0, outputCount = 0, workState = 1,
+            workId = "w_bench", workGuid = benchWorkGuid, assignableFixedType = 0,
+            assignedWorkers = 0, fixedWorkers = 0, maxWorkers = 2, workSuitability = 5,
+            energyWaiting = false, cannotApproach = false, assignedPalIds = {},
+            recipes = { r_direct = true, r_circuit = true },
+        }
+        local snap = {
+            camps = { camp },
+            campById = { [campId] = camp },
+            stock = { DirectMat = 20 },
+            pending = {}, queued = {}, buffered = {}, inTransit = {},
+            awaiting = {}, unknownPending = {},
+            stations = { furnace, bench },
+            stationIds = { [furnaceId] = furnace, [benchId] = bench },
+            gatherers = { copperPit },
+            recipes = {
+                r_direct = { id = "r_direct", output = "DirectItem", count = 1, materials = { DirectMat = 2 } },
+                r_ingot = { id = "r_ingot", output = "Ingot", count = 1, materials = { CopperOre = 2 } },
+                r_circuit = { id = "r_circuit", output = "CircuitBoard", count = 1, materials = { Ingot = 2 } },
+            },
+        }
+        local wf = {
+            readable = true,
+            camps = {
+                [campId] = {
+                    { instKey = "p_miner", name = "碎岩龟", palIdTable = palId(1), isFixed = false,
+                      suitabilities = { [8] = 4 }, craftSpeeds = { [8] = 160 }, sanity = 95, stomachRate = 0.9 },
+                    { instKey = "p_smelter", name = "腾炎龙", palIdTable = palId(2), isFixed = false,
+                      suitabilities = { [1] = 4 }, craftSpeeds = { [1] = 200 }, sanity = 95, stomachRate = 0.9 },
+                    { instKey = "p_crafter", name = "阿努比斯", palIdTable = palId(3), isFixed = false,
+                      suitabilities = { [5] = 4 }, craftSpeeds = { [5] = 220 }, sanity = 95, stomachRate = 0.9 },
+                },
+            },
+        }
+
+        -- Sub-flow 1: Materials sufficient -> direct native order for final product
+        local directGoals = { { id = "*:DirectItem", campId = "*", itemId = "DirectItem", target = 5, enabled = true, hysteresisPct = 0 } }
+        local directAct = planner.nextForGoals(snap, directGoals, nil, campId, { unlimitedBatch = true })
+        assert(directAct ~= nil)
+        equal(directAct.kind, "produce")
+        equal(directAct.item, "DirectItem")
+        equal(directAct.station.id, benchId)
+        equal(directAct.batches, 5)
+
+        -- Sub-flow 2: Multi-layer chain (CopperOre -> Ingot -> CircuitBoard) with Pal matching & interruption recovery
+        local goalList = {}
+        assert(goalMod.upsert(goalList, "*", "CircuitBoard", 4, { enabled = true, hysteresisPct = 0 }))
+        assert(goalMod.write(goalPath, goalList))
+
+        local runtime = goalMod.newRuntimeState()
+        local optState = {}
+        local managed = {}
+
+        -- Stage 1: Ore missing -> planner waits for gathering pit & workforceOpt assigns Mining Pal
+        local act1, why1 = planner.nextForGoals(snap, goalList, nil, campId, {
+            runtime = runtime, unlimitedBatch = true, goalDiagnostics = runtime.goalDiagnostics,
+        })
+        equal(act1, nil)
+        equal(why1.code, "material")
+        equal(why1.phase, "materials")
+        equal(why1.item, "CopperOre")
+
+        local missing1 = planner.collectMissingMaterials(snap, goalList)
+        equal(missing1.CopperOre, 16)
+        local dp1 = wfOpt.dispatchPlan(snap, wf, managed, optState, {
+            now = 1000, missingMaterials = missing1, requirePalIdTable = true,
+        })
+        equal(#dp1.unassigns, 0)
+        equal(#dp1.assigns, 1)
+        equal(dp1.assigns[1].kind, "gather")
+        equal(dp1.assigns[1].instKey, "p_miner")
+        equal(dp1.assigns[1].suit, 8)
+        equal(dp1.assigns[1].stationId, "pit_copper")
+        managed.p_miner = {
+            kind = "gather", productItem = "CopperOre", instKey = "p_miner", campKey = campId, campGuid = campGuid,
+            stationId = "pit_copper", workId = "w_pit", workGuid = pitWorkGuid,
+            palIdTable = palId(1), suit = 8, assignedAt = 1000,
+        }
+        copperPit.assignedWorkers = 1
+        copperPit.assignedPalIds = { p_miner = true }
+
+        -- Stage 2: Ore arrives -> Furnace smelts Ingot, Mining Pal unassigned, Kindling Pal assigned
+        camp.stock.CopperOre, snap.stock.CopperOre = 16, 16
+        local missing2 = planner.collectMissingMaterials(snap, goalList)
+        equal(missing2.CopperOre, nil)
+
+        local act2 = planner.nextForGoals(snap, goalList, nil, campId, {
+            runtime = runtime, unlimitedBatch = true, goalDiagnostics = runtime.goalDiagnostics,
+        })
+        assert(act2 ~= nil)
+        equal(act2.kind, "produce")
+        equal(act2.item, "Ingot")
+        equal(act2.station.id, furnaceId)
+        equal(act2.batches, 8)
+        equal(runtime.goalDiagnostics["*:CircuitBoard"].phase, "prerequisite")
+
+        -- Persist Ingot native order to journal before execution, then simulate engine accepting queue
+        local orders = {
+            Ingot = {
+                kind = "P", item = "Ingot", first = furnaceId, second = campId,
+                count = 8, baseline = 0, seen = false, recipe = "r_ingot",
+                missingSince = 1010, storageKey = storageKey, manual = false,
+            },
+        }
+        assert(journal.write(journalPath, orders))
+        camp.stock.CopperOre, snap.stock.CopperOre = 0, 0
+        furnace.idle, furnace.activeRecipe, furnace.queueItem, furnace.queueCount = false, "r_ingot", "Ingot", 8
+        snap.awaiting.Ingot, snap.queued.Ingot, snap.pending.Ingot = furnaceId, 8, 8
+
+        local obsSeen, missSeen = journal.observe(orders.Ingot, snap, 1012)
+        equal(obsSeen, "seen")
+        equal(missSeen, 0)
+        orders.Ingot.seen = true
+        assert(journal.write(journalPath, orders))
+
+        local dp2 = wfOpt.dispatchPlan(snap, wf, managed, optState, {
+            now = 1015, missingMaterials = missing2, requirePalIdTable = true,
+        })
+        equal(#dp2.unassigns, 1)
+        equal(dp2.unassigns[1].instKey, "p_miner")
+        equal(dp2.unassigns[1].reason, "material_satisfied")
+        equal(#dp2.assigns, 1)
+        equal(dp2.assigns[1].instKey, "p_smelter")
+        equal(dp2.assigns[1].stationId, furnaceId)
+        equal(dp2.assigns[1].suit, 1)
+        managed.p_miner = nil
+        copperPit.assignedWorkers, copperPit.assignedPalIds = 0, {}
+        managed.p_smelter = {
+            instKey = "p_smelter", campKey = campId, campGuid = campGuid,
+            stationId = furnaceId, workId = "w_furnace", workGuid = furnaceWorkGuid,
+            palIdTable = palId(2), suit = 1, assignedAt = 1015,
+        }
+        furnace.assignedWorkers = 1
+        furnace.assignedPalIds = { p_smelter = true }
+
+        -- Stage 3: Interruption mid-production -> reload goals + journal from disk, verify NO duplicate Ingot order!
+        local reloadedGoals, goalReadErr = goalMod.read(goalPath)
+        equal(goalReadErr, nil)
+        equal(#reloadedGoals, 1)
+        equal(reloadedGoals[1].itemId, "CircuitBoard")
+        local reloadedOrders, journalReadErr = journal.read(journalPath)
+        equal(journalReadErr, nil)
+        assert(reloadedOrders.Ingot ~= nil)
+        equal(reloadedOrders.Ingot.seen, true)
+        equal(reloadedOrders.Ingot.count, 8)
+
+        local obsWait, missWait = journal.observe(reloadedOrders.Ingot, snap, 1025)
+        equal(obsWait, "waiting")
+        equal(missWait, 0)
+        snap.awaiting = { Ingot = reloadedOrders.Ingot.first }
+        snap.queued = { Ingot = furnace.queueCount }
+        snap.pending = { Ingot = furnace.queueCount + missWait }
+
+        local reloadedRuntime = goalMod.newRuntimeState()
+        local dupAct, dupWhy = planner.nextForGoals(snap, reloadedGoals, nil, campId, {
+            runtime = reloadedRuntime, unlimitedBatch = true, goalDiagnostics = reloadedRuntime.goalDiagnostics,
+        })
+        equal(dupAct, nil)
+        equal(dupWhy.code, "queue")
+        equal(dupWhy.phase, "prerequisite")
+        equal(dupWhy.item, "Ingot")
+        equal(goalMod.evaluate(snap, reloadedGoals, reloadedRuntime).rows[1].state, "running")
+
+        -- Stage 4: Ingot finishes & received -> Workbench crafts CircuitBoard, Kindling Pal unassigned, Handcraft Pal assigned
+        furnace.idle, furnace.activeRecipe, furnace.queueItem, furnace.queueCount = true, nil, nil, 0
+        camp.stock.Ingot, snap.stock.Ingot = 8, 8
+        local obsIngotDone, missIngotDone = journal.observe(reloadedOrders.Ingot, snap, 1040)
+        equal(obsIngotDone, "received")
+        equal(missIngotDone, 0)
+        reloadedOrders.Ingot = nil
+        assert(journal.write(journalPath, reloadedOrders))
+        snap.awaiting, snap.queued, snap.pending = {}, {}, {}
+
+        local act4 = planner.nextForGoals(snap, reloadedGoals, nil, campId, {
+            runtime = reloadedRuntime, unlimitedBatch = true, goalDiagnostics = reloadedRuntime.goalDiagnostics,
+        })
+        assert(act4 ~= nil)
+        equal(act4.kind, "produce")
+        equal(act4.item, "CircuitBoard")
+        equal(act4.station.id, benchId)
+        equal(act4.batches, 4)
+        equal(reloadedRuntime.goalDiagnostics["*:CircuitBoard"].phase, "ready")
+
+        reloadedOrders.CircuitBoard = {
+            kind = "P", item = "CircuitBoard", first = benchId, second = campId,
+            count = 4, baseline = 0, seen = true, recipe = "r_circuit",
+            missingSince = 1041, storageKey = storageKey, manual = false,
+        }
+        assert(journal.write(journalPath, reloadedOrders))
+        camp.stock.Ingot, snap.stock.Ingot = 0, 0
+        bench.idle, bench.activeRecipe, bench.queueItem, bench.queueCount = false, "r_circuit", "CircuitBoard", 4
+        snap.awaiting.CircuitBoard, snap.queued.CircuitBoard, snap.pending.CircuitBoard = benchId, 4, 4
+
+        local dp4 = wfOpt.dispatchPlan(snap, wf, managed, optState, {
+            now = 1045, missingMaterials = {}, requirePalIdTable = true,
+        })
+        equal(#dp4.unassigns, 1)
+        equal(dp4.unassigns[1].instKey, "p_smelter")
+        equal(dp4.unassigns[1].reason, "station_idle")
+        equal(#dp4.assigns, 1)
+        equal(dp4.assigns[1].instKey, "p_crafter")
+        equal(dp4.assigns[1].stationId, benchId)
+        equal(dp4.assigns[1].suit, 5)
+        managed.p_smelter = nil
+        furnace.assignedWorkers, furnace.assignedPalIds = 0, {}
+        managed.p_crafter = {
+            instKey = "p_crafter", campKey = campId, campGuid = campGuid,
+            stationId = benchId, workId = "w_bench", workGuid = benchWorkGuid,
+            palIdTable = palId(3), suit = 5, assignedAt = 1045,
+        }
+        bench.assignedWorkers = 1
+        bench.assignedPalIds = { p_crafter = true }
+
+        -- Stage 5: CircuitBoard finishes & received -> Handcraft Pal unassigned, Goal met!
+        bench.idle, bench.activeRecipe, bench.queueItem, bench.queueCount = true, nil, nil, 0
+        camp.stock.CircuitBoard, snap.stock.CircuitBoard = 4, 4
+        local obsFinal, missFinal = journal.observe(reloadedOrders.CircuitBoard, snap, 1080)
+        equal(obsFinal, "received")
+        equal(missFinal, 0)
+        reloadedOrders.CircuitBoard = nil
+        assert(journal.write(journalPath, reloadedOrders))
+        snap.awaiting, snap.queued, snap.pending = {}, {}, {}
+
+        local dp5 = wfOpt.dispatchPlan(snap, wf, managed, optState, {
+            now = 1085, missingMaterials = {}, requirePalIdTable = true,
+        })
+        equal(#dp5.unassigns, 1)
+        equal(dp5.unassigns[1].instKey, "p_crafter")
+        equal(dp5.unassigns[1].reason, "station_idle")
+        equal(#dp5.assigns, 0)
+
+        local finalEval = goalMod.evaluate(snap, reloadedGoals, reloadedRuntime)
+        equal(finalEval.rows[1].state, "met")
+        equal(reloadedRuntime.met["*:CircuitBoard"], true)
+        local finalAct, finalWhy = planner.nextForGoals(snap, reloadedGoals, nil, campId, {
+            runtime = reloadedRuntime, unlimitedBatch = true, goalDiagnostics = reloadedRuntime.goalDiagnostics,
+        })
+        equal(finalAct, nil)
+        equal(finalWhy.code, "covered")
+    end)
+
+    os.remove(goalPath)
+    os.remove(goalPath .. ".previous")
+    os.remove(journalPath)
+    os.remove(journalPath .. ".previous")
+    if not okRun then error(errRun, 0) end
+end)
+
+test("v0.7.0 UI Goal Console: all 5 production statuses (zh-CN & en-US), clickable blocked chip, blocked reason, and 0 steady-state rebuilds", function()
+    local panel = require("industrial_panel")
+    local i18n = require("industrial_i18n")
+    local function boxesOverlap(a, b)
+        return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+    end
+
+    local expectedByLang = {
+        ["zh-CN"] = {
+            statuses = { "材料充足", "待补充材料", "前置生产中", "生产中", "生产受阻" },
+            reason = "缺少原料 · 六棱晶矿（无可用采集点）",
+            campLabel = "工业总控基地",
+            itemLabel = "六棱晶锭",
+        },
+        ["en-US"] = {
+            statuses = { "Ready", "Need materials", "Preparing", "Producing", "Blocked" },
+            reason = "Missing raw material: Hexolite Ore (no gatherer)",
+            campLabel = "Main Factory",
+            itemLabel = "Hexolite Ingot",
+        },
+    }
+
+    for _, lang in ipairs({ "zh-CN", "en-US" }) do
+        local exp = expectedByLang[lang]
+        local h = newPanelHarness()
+        local pawn = h.makePawn("GoalConsolePawn_" .. lang)
+        local pc = h.makePC("GoalConsolePC_" .. lang, pawn, false)
+        local ctx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+        local snap = {
+            camps = { { id = "c1", name = exp.campLabel, stock = {} } },
+            campById = { c1 = { id = "c1", name = exp.campLabel, stock = {} } },
+            stock = {}, pending = {}, queued = {}, buffered = {}, inTransit = {},
+            unknownPending = {}, manualReview = {}, stations = {}, stationIds = {}, recipes = {},
+        }
+        local rows = {
+            { id = "*:ItemReady", itemId = "ItemReady", itemLabel = "ItemReady", campLabel = exp.campLabel,
+              current = 5, target = 20, pending = 0, state = "running", productionStatus = "ready", enabled = true },
+            { id = "*:ItemMat", itemId = "ItemMat", itemLabel = "ItemMat", campLabel = exp.campLabel,
+              current = 2, target = 20, pending = 0, state = "running", productionStatus = "materials", enabled = true },
+            { id = "*:ItemPre", itemId = "ItemPre", itemLabel = "ItemPre", campLabel = exp.campLabel,
+              current = 0, target = 20, pending = 0, state = "running", productionStatus = "prerequisite", enabled = true },
+            { id = "*:ItemProd", itemId = "ItemProd", itemLabel = "ItemProd", campLabel = exp.campLabel,
+              current = 10, target = 20, pending = 10, state = "running", productionStatus = "producing", enabled = true },
+            { id = "*:HexoliteIngot", itemId = "HexoliteIngot", itemLabel = exp.itemLabel, campLabel = exp.campLabel,
+              current = 0, target = 20, pending = 0, state = "blocked", productionStatus = "blocked", enabled = true },
+        }
+        local view = dashboard.goalConsole(snap, rows, {
+            lang = lang,
+            automation = true,
+            campId = "c1",
+            campLabel = exp.campLabel,
+            itemId = "HexoliteIngot",
+            itemLabel = exp.itemLabel,
+            selectedStock = 0,
+            selectedPending = 0,
+            selectedStatus = "blocked",
+            selectedReason = exp.reason,
+            candidates = {
+                { id = "ItemReady", label = "ItemReady", stock = 5, status = "ready" },
+                { id = "ItemMat", label = "ItemMat", stock = 2, status = "materials" },
+                { id = "ItemPre", label = "ItemPre", stock = 0, status = "prerequisite" },
+                { id = "HexoliteIngot", label = exp.itemLabel, stock = 0, status = "blocked" },
+            },
+            candPage = 1,
+            candPages = 1,
+            totalCandidates = 4,
+            page = 1,
+        })
+        local payload = {
+            lang = lang,
+            content = view,
+        }
+        panel.show(ctx, payload)
+
+        local labels, interactives = {}, {}
+        local renderedTexts = {}
+        local blockedChipHit = nil
+        for _, s in ipairs(h.activeWidgets()) do
+            local w = s._widget
+            assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940,
+                ("out of bounds in %s: %s"):format(lang, tostring(w._text)))
+            if w._cls:find("TextBlock", 1, true) then
+                for _, o in ipairs(labels) do
+                    assert(not boxesOverlap(s, o),
+                        ("label overlap in %s: %s / %s"):format(lang, tostring(w._text), tostring(o._widget._text)))
+                end
+                labels[#labels + 1] = s
+                renderedTexts[#renderedTexts + 1] = tostring(w._text or "")
+            elseif w._cls:find("Button", 1, true) or w._cls:find("EditableTextBox", 1, true) then
+                for _, o in ipairs(interactives) do
+                    assert(not boxesOverlap(s, o), "interactive overlap in " .. lang)
+                end
+                interactives[#interactives + 1] = s
+                if w._cls:find("Button", 1, true) then
+                    w._pressed = true
+                    local hit = panel.hitTest(ctx)
+                    w._pressed = false
+                    if hit and hit.action == "goalPickItem" and hit.id == "HexoliteIngot" then
+                        blockedChipHit = hit
+                    end
+                end
+            end
+        end
+
+        -- Verify all 5 i18n production statuses and the blocked reason are actually rendered
+        local function hasText(needle)
+            for _, t in ipairs(renderedTexts) do
+                if t == needle or t:find(needle, 1, true) then return true end
+            end
+            return false
+        end
+        for idx, statusKey in ipairs({ "ready", "materials", "prerequisite", "producing", "blocked" }) do
+            local expectedLabel = exp.statuses[idx]
+            equal(i18n.t(lang, "goal_production_" .. statusKey), expectedLabel)
+            assert(hasText(expectedLabel), ("missing status %s (%s) in %s"):format(statusKey, expectedLabel, lang))
+        end
+        assert(hasText(exp.reason), ("missing blocked selectedReason in %s"):format(lang))
+        assert(blockedChipHit ~= nil, ("blocked candidate chip must remain clickable via goalPickItem in %s"):format(lang))
+
+        -- Steady-state redraw: 0 ClearChildren, 0 widget rebuilds, 0 StaticFindObject
+        h.resetCounts()
+        panel.show(ctx, payload)
+        equal(h.counts.clearChildren, 0)
+        equal(h.counts.staticConstruct, 0)
+        equal(h.counts.staticFind, 0)
+        panel.close(ctx)
+    end
+end)
+
+test("v0.7.0-rc.2 Review fix #1: partial in-flight prerequisite keeps remaining raw deficit and Mining Pal assigned", function()
+    local wfOpt = require("industrial_workforce_opt")
+    local campId = string.rep("4", 32)
+    local furnaceId = string.rep("5", 32)
+    local benchId = string.rep("6", 32)
+    local campGuid = { A = 301, B = 0, C = 0, D = 0 }
+    local pitWorkGuid = { A = 302, B = 0, C = 0, D = 0 }
+    local furnaceWorkGuid = { A = 303, B = 0, C = 0, D = 0 }
+    local palId = { PlayerUId = { A = 0, B = 0, C = 0, D = 0 }, InstanceId = { A = 41, B = 0, C = 0, D = 0 }, DebugName = "" }
+
+    local camp = { id = campId, name = "精炼厂", guid = campGuid, stock = {} }
+    local copperPit = {
+        id = "pit_copper", camp = campId, campGuid = campGuid, masterId = "CopperPit",
+        productItem = "CopperOre", isWorkable = true, workState = 1,
+        workId = "w_pit", workGuid = pitWorkGuid, assignableFixedType = 0,
+        assignedWorkers = 1, fixedWorkers = 1, maxWorkers = 2, workSuitability = 8,
+        energyWaiting = false, cannotApproach = false, assignedPalIds = { p_miner = true },
+    }
+    local furnace = {
+        id = furnaceId, camp = campId, campGuid = campGuid, masterId = "BlastFurnace",
+        idle = false, activeRecipe = "r_ingot", queueItem = "Ingot", queueCount = 2, outputCount = 0,
+        workState = 1, workId = "w_furnace", workGuid = furnaceWorkGuid, assignableFixedType = 0,
+        assignedWorkers = 0, fixedWorkers = 0, maxWorkers = 2, workSuitability = 1,
+        energyWaiting = false, cannotApproach = false, assignedPalIds = {},
+        recipes = { r_ingot = true },
+    }
+    local bench = {
+        id = benchId, camp = campId, campGuid = campGuid, masterId = "Workbench",
+        idle = true, queueCount = 0, outputCount = 0, workSuitability = 5,
+        recipes = { r_circuit = true },
+    }
+    -- Goal: 4 CircuitBoard -> needs 8 Ingot. 2 Ingot are in-flight (awaiting + pending=2) -> 6 Ingot short -> 12 CopperOre short.
+    local snap = {
+        camps = { camp },
+        campById = { [campId] = camp },
+        stock = {},
+        pending = { Ingot = 2 },
+        queued = { Ingot = 2 },
+        buffered = {},
+        inTransit = {},
+        awaiting = { Ingot = furnaceId },
+        unknownPending = {},
+        stations = { furnace, bench },
+        stationIds = { [furnaceId] = furnace, [benchId] = bench },
+        gatherers = { copperPit },
+        recipes = {
+            r_ingot = { id = "r_ingot", output = "Ingot", count = 1, materials = { CopperOre = 2 } },
+            r_circuit = { id = "r_circuit", output = "CircuitBoard", count = 1, materials = { Ingot = 2 } },
+        },
+    }
+    local goals = { { id = "*:CircuitBoard", campId = "*", itemId = "CircuitBoard", target = 4, enabled = true, hysteresisPct = 0 } }
+    local missing = planner.collectMissingMaterials(snap, goals, { onlyCamp = campId })
+    equal(missing.CopperOre, 12)
+
+    -- workforceOpt must keep the Mining Pal assigned (NO material_satisfied unassign)
+    local wf = {
+        readable = true,
+        camps = {
+            [campId] = {
+                { instKey = "p_miner", name = "碎岩龟", palIdTable = palId, isFixed = true,
+                  suitabilities = { [8] = 4 }, craftSpeeds = { [8] = 160 }, sanity = 95, stomachRate = 0.9 },
+            },
+        },
+    }
+    local managed = {
+        p_miner = {
+            kind = "gather", productItem = "CopperOre", instKey = "p_miner", campKey = campId, campGuid = campGuid,
+            stationId = "pit_copper", workId = "w_pit", workGuid = pitWorkGuid,
+            palIdTable = palId, suit = 8, assignedAt = 1000,
+        },
+    }
+    local dp = wfOpt.dispatchPlan(snap, wf, managed, {}, {
+        now = 1010, missingMaterials = missing, requirePalIdTable = true,
+    })
+    equal(#dp.unassigns, 0)
+
+    -- Once pending covers the full 8 Ingots, remaining deficit drops to 0 (nil)
+    furnace.queueCount = 8
+    snap.pending.Ingot, snap.queued.Ingot = 8, 8
+    local missingCovered = planner.collectMissingMaterials(snap, goals, { onlyCamp = campId })
+    equal(missingCovered.CopperOre, nil)
+
+    -- Unknown native pending count still fails closed and aborts traversal
+    furnace.queueCount = 2
+    snap.pending.Ingot, snap.queued.Ingot = 2, 2
+    snap.unknownPending.Ingot = true
+    local missingUnknown = planner.collectMissingMaterials(snap, goals, { onlyCamp = campId })
+    equal(missingUnknown.CopperOre, nil)
+end)
+
+test("v0.7.0-rc.2 Review fix #2: busy/remote ready recipe strictly beats ungatherable no-pit alternate in planner and missing-material forecast", function()
+    local goalMod = require("industrial_goal")
+
+    -- Case A: Direct goal has busy ready furnace (Ore=2 in stock) vs idle bench needing ungatherable RareDrop
+    local campA = { id = "campA", name = "主基地", stock = { Ore = 2 } }
+    local campB = { id = "campB", name = "分基地", stock = { Ore = 2 } }
+    local busyFurnace = {
+        id = "st_busy", camp = "campA", idle = false, queueItem = "OtherItem", queueCount = 3, outputCount = 0,
+        workSuitability = 1, recipes = { r_ready = true },
+    }
+    local idleRareBench = {
+        id = "st_rare", camp = "campA", idle = true, outputCount = 0,
+        workSuitability = 5, recipes = { r_rare = true },
+    }
+    local snapDirect = {
+        camps = { campA },
+        campById = { campA = campA },
+        stock = { Ore = 2 }, pending = {}, queued = {}, buffered = {}, inTransit = {},
+        awaiting = {}, unknownPending = {},
+        stations = { busyFurnace, idleRareBench },
+        stationIds = { st_busy = busyFurnace, st_rare = idleRareBench },
+        gatherers = {},
+        recipes = {
+            r_ready = { id = "r_ready", output = "Alloy", count = 1, materials = { Ore = 2 } },
+            r_rare = { id = "r_rare", output = "Alloy", count = 1, materials = { RareDrop = 1 } },
+        },
+    }
+    local goalsA = { { id = "*:Alloy", campId = "*", itemId = "Alloy", target = 1, enabled = true, hysteresisPct = 0 } }
+    local rtA = goalMod.newRuntimeState()
+    local actA, whyA = planner.nextForGoals(snapDirect, goalsA, nil, "campA", {
+        runtime = rtA, goalDiagnostics = rtA.goalDiagnostics,
+    })
+    equal(actA, nil)
+    equal(whyA.code, "queue")
+    equal(whyA.station, "st_busy")
+    equal(goalMod.evaluate(snapDirect, goalsA, rtA).rows[1].state, "running")
+    local missA = planner.collectMissingMaterials(snapDirect, goalsA, { onlyCamp = "campA" })
+    equal(missA.RareDrop, nil)
+    equal(missA.Ore, nil)
+
+    -- Case B: Prerequisite X has busy ready furnace vs idle ungatherable RareDrop alternate
+    local benchMain = {
+        id = "st_main", camp = "campA", idle = true, outputCount = 0,
+        workSuitability = 5, recipes = { r_final = true },
+    }
+    local snapPrereq = {
+        camps = { campA },
+        campById = { campA = campA },
+        stock = { Ore = 2 }, pending = {}, queued = {}, buffered = {}, inTransit = {},
+        awaiting = {}, unknownPending = {},
+        stations = { busyFurnace, idleRareBench, benchMain },
+        stationIds = { st_busy = busyFurnace, st_rare = idleRareBench, st_main = benchMain },
+        gatherers = {},
+        recipes = {
+            r_final = { id = "r_final", output = "FinalGadget", count = 1, materials = { Alloy = 1 } },
+            r_ready = { id = "r_ready", output = "Alloy", count = 1, materials = { Ore = 2 } },
+            r_rare = { id = "r_rare", output = "Alloy", count = 1, materials = { RareDrop = 1 } },
+        },
+    }
+    local goalsB = { { id = "*:FinalGadget", campId = "*", itemId = "FinalGadget", target = 1, enabled = true, hysteresisPct = 0 } }
+    local rtB = goalMod.newRuntimeState()
+    local actB, whyB = planner.nextForGoals(snapPrereq, goalsB, nil, "campA", {
+        runtime = rtB, goalDiagnostics = rtB.goalDiagnostics,
+    })
+    equal(actB, nil)
+    equal(whyB.code, "queue")
+    equal(whyB.phase, "prerequisite")
+    equal(whyB.item, "Alloy")
+    equal(goalMod.evaluate(snapPrereq, goalsB, rtB).rows[1].state, "running")
+    local missB = planner.collectMissingMaterials(snapPrereq, goalsB, { onlyCamp = "campA" })
+    equal(missB.RareDrop, nil)
+
+    -- Case C: Remote ready station strictly beats local idle ungatherable RareDrop alternate
+    local remoteReady = {
+        id = "st_remote", camp = "campB", idle = true, outputCount = 0,
+        workSuitability = 1, recipes = { r_ready = true },
+    }
+    local snapRemote = {
+        camps = { campA, campB },
+        campById = { campA = campA, campB = campB },
+        stock = { Ore = 4 }, pending = {}, queued = {}, buffered = {}, inTransit = {},
+        awaiting = {}, unknownPending = {},
+        stations = { idleRareBench, remoteReady },
+        stationIds = { st_rare = idleRareBench, st_remote = remoteReady },
+        gatherers = {},
+        recipes = {
+            r_ready = { id = "r_ready", output = "Alloy", count = 1, materials = { Ore = 2 } },
+            r_rare = { id = "r_rare", output = "Alloy", count = 1, materials = { RareDrop = 1 } },
+        },
+    }
+    local actC, whyC = planner.nextForGoals(snapRemote, goalsA, nil, "campA")
+    equal(actC, nil)
+    equal(whyC.code, "access")
+    equal(whyC.camp, "campB")
+    local missC = planner.collectMissingMaterials(snapRemote, goalsA, { onlyCamp = "campA" })
+    equal(missC.RareDrop, nil)
+end)
+
+test("v0.7.0-rc.2 Review fix #3: depth-2+ multi-hop alternate recipe preserves rigid sibling input via propagated route", function()
+    local state = chain()
+    local camp, bench = state.campById.c, state.stations[2]
+    camp.stock[ore], state.stock[ore] = 1, 1
+    camp.stock.Wood, state.stock.Wood = 1, 1
+    bench.recipes = { makeProduct = true, makeA = true, fromOre = true, fromWood = true }
+    state.stations = { bench }
+    state.stationIds = { [bench.id] = bench }
+    state.recipes = {
+        makeProduct = { id = "makeProduct", output = product, count = 1, materials = { A = 1, [ore] = 1 } },
+        makeA = { id = "makeA", output = "A", count = 1, materials = { B = 1 } },
+        fromOre = { id = "fromOre", output = "B", count = 1, materials = { [ore] = 1 } },
+        fromWood = { id = "fromWood", output = "B", count = 1, materials = { Wood = 1 } },
+    }
+    local goals = { { itemId = product, target = 1 } }
+
+    -- Step 1: Must pick fromWood at depth 3 so Ore=1 remains intact for Product
+    local act1 = assert(planner.nextForGoals(state, goals, nil, camp.id))
+    equal(act1.kind, "produce")
+    equal(act1.item, "B")
+    equal(act1.recipe.id, "fromWood")
+    equal(planner.collectMissingMaterials(state, goals, { onlyCamp = camp.id })[ore], nil)
+    equal(planner.collectMissingMaterials(state, goals, { onlyCamp = camp.id }).Wood, nil)
+
+    -- Step 2: B crafted from Wood -> A crafted from B -> Product crafted from A + preserved Ore
+    camp.stock.Wood, state.stock.Wood = 0, 0
+    camp.stock.B, state.stock.B = 1, 1
+    local act2 = assert(planner.nextForGoals(state, goals, nil, camp.id))
+    equal(act2.recipe.id, "makeA")
+
+    camp.stock.B, state.stock.B = 0, 0
+    camp.stock.A, state.stock.A = 1, 1
+    local act3 = assert(planner.nextForGoals(state, goals, nil, camp.id))
+    equal(act3.recipe.id, "makeProduct")
+end)
+
+test("v0.7.0-rc.2 Review fix #4: collectMissingMaterials prefers local station over earlier-sorted remote station sharing recipe.id", function()
+    local campLocal = { id = "camp_local", name = "本地基地", stock = {} }
+    local campRemote = { id = "camp_remote", name = "异地基地", stock = {} }
+    -- st_1_remote sorts BEFORE st_2_local and shares recipe id "a_shared".
+    -- Without local/remote key separation, st_1_remote hides st_2_local and causes b_alt (Coal) to beat a_shared (Wood).
+    local stRemote = {
+        id = "st_1_remote", camp = "camp_remote", idle = true, outputCount = 0,
+        workSuitability = 5, recipes = { a_shared = true },
+    }
+    local stLocalShared = {
+        id = "st_2_local", camp = "camp_local", idle = true, outputCount = 0,
+        workSuitability = 5, recipes = { a_shared = true },
+    }
+    local stLocalAlt = {
+        id = "st_3_local", camp = "camp_local", idle = true, outputCount = 0,
+        workSuitability = 5, recipes = { b_alt = true },
+    }
+    local snap = {
+        camps = { campLocal, campRemote },
+        campById = { camp_local = campLocal, camp_remote = campRemote },
+        stock = {}, pending = {}, queued = {}, buffered = {}, inTransit = {},
+        awaiting = {}, unknownPending = {},
+        stations = { stRemote, stLocalShared, stLocalAlt },
+        stationIds = { st_1_remote = stRemote, st_2_local = stLocalShared, st_3_local = stLocalAlt },
+        gatherers = {
+            { id = "pit_wood", camp = "camp_local", productItem = "Wood", isWorkable = true, workSuitability = 7 },
+            { id = "pit_coal", camp = "camp_local", productItem = "Coal", isWorkable = true, workSuitability = 8 },
+        },
+        recipes = {
+            a_shared = { id = "a_shared", output = "Carbon", count = 1, materials = { Wood = 2 } },
+            b_alt = { id = "b_alt", output = "Carbon", count = 1, materials = { Coal = 2 } },
+        },
+    }
+    local goals = { { id = "*:Carbon", campId = "*", itemId = "Carbon", target = 3, enabled = true, hysteresisPct = 0 } }
+    local missing = planner.collectMissingMaterials(snap, goals, { onlyCamp = "camp_local" })
+    equal(missing.Wood, 6)
+    equal(missing.Coal, nil)
+end)
+
+test("v0.7.0-rc.2 Review fix #5: journal latches seen on buffered output and invalidateRecipeEligibility resets catalog retry timer", function()
+    -- 1. Fast async craft already moved to output buffer before first observe tick -> latches seen and never false-timeouts as uncertain
+    local record = {
+        kind = "P", item = product, first = idA, second = idB, count = 4, baseline = 10,
+        seen = false, recipe = "craft", storageKey = idA, manual = false,
+    }
+    local station = {
+        camp = idB, idle = false, activeRecipe = nil, queueItem = nil, queueCount = 0,
+        outputItem = product, outputCount = 4,
+    }
+    local state = {
+        stationIds = { [idA] = station },
+        campById = { [idB] = { stock = { [product] = 10 }, storageKey = idA } },
+        stock = { [product] = 10 },
+    }
+    local status1, missing1 = journal.observe(record, state, 100)
+    equal(status1, "seen")
+    equal(missing1, 0)
+    record.seen = true
+
+    -- After output is hauled into storage, station becomes idle and stock rises by 4 -> cleanly "received"
+    station.outputItem, station.outputCount, station.idle = nil, 0, true
+    state.campById[idB].stock[product] = 14
+    local status2, missing2 = journal.observe(record, state, 250)
+    equal(status2, "received")
+    equal(missing2, 0)
+
+    -- 2. invalidateRecipeEligibility resets recipeCatalogRetryAt so failed cold-start catalog read retries immediately
+    game.resetCaches()
+    local oldName, oldFindAll, oldStaticFind = FName, FindAllOf, StaticFindObject
+    local oldTime, now = os.time, os.time()
+    os.time = function() return now end
+    local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+    local function valid() return true end
+    FName = function(value) return { ToString = function() return value end } end
+    local camp, guild = guid(91), guid(92)
+    local base = { IsValid = valid, IsAvailable = valid, GetGroupIdBelongTo = function() return guild end }
+    local rowCalls = 0
+    local access = {
+        IsValid = valid,
+        GetRowNames = function()
+            rowCalls = rowCalls + 1
+            if rowCalls == 1 then error("cold-start catalog not ready") end
+            return { FName("r_late") }
+        end,
+        BP_FindRow = function(_, fname, outResult)
+            if fname:ToString() == "r_late" then
+                if outResult then outResult.bResult = true end
+                return { Product_Id = FName("LateItem"), Product_Count = 1 }
+            end
+            if outResult then outResult.bResult = false end
+            return nil
+        end,
+    }
+    local technology = {
+        IsValid = valid,
+        IsUnlockCraftRecipe = function() return true end,
+        IsDeniedRecipe = function() return false end,
+    }
+    local context = {
+        guild = game.guid(guild),
+        playerState = { GuildBelongTo = { BaseCampIds = { camp } }, GetTechnologyData = function() return technology end },
+        baseManager = { TryGetModel = function(_, _, result) result.OutModel = base; return true end },
+        mapManager = { FindConcreteModel = function() return nil end, FindModel = function() return base end },
+    }
+    FindAllOf = function() return {} end
+    StaticFindObject = function() return { GetItemRecipeDataTableAccess = function() return access end } end
+
+    local okRun, errRun = pcall(function()
+        local snap1 = game.snapshot(context)
+        equal(rowCalls, 1)
+        equal(snap1.recipeCatalogByOutput, nil)
+
+        -- Within 60s retry window, snapshot does not spam GetRowNames
+        now = now + 5
+        local snap2 = game.snapshot(context)
+        equal(rowCalls, 1)
+        equal(snap2.recipeCatalogByOutput, nil)
+
+        -- Manual Re-plan & Retry calls invalidateRecipeEligibility -> retries immediately without waiting 60s
+        game.invalidateRecipeEligibility()
+        local snap3 = game.snapshot(context)
+        equal(rowCalls, 2)
+        assert(snap3.recipeCatalogByOutput and snap3.recipeCatalogByOutput.LateItem ~= nil)
+    end)
+
+    os.time = oldTime
+    FName, FindAllOf, StaticFindObject = oldName, oldFindAll, oldStaticFind
+    game.resetCaches()
+    if not okRun then error(errRun, 0) end
+end)
+
+test("Batch goal persistence (8-column + legacy 5/7-column + fail-closed 6-column) and one-shot evaluation semantics", function()
+    local goalMod = require("industrial_goal")
+    local path = temporaryPath()
+    os.remove(path)
+    os.remove(path .. ".previous")
+
+    local okRun, errRun = pcall(function()
+        local goals = {}
+        assert(goalMod.upsert(goals, "*", "Ingot", 313, { enabled = true, hysteresisPct = 10, baseStock = 303, batchCount = 10 }))
+        assert(goalMod.upsert(goals, "*", "CopperOre", 100, { enabled = true, hysteresisPct = 10 }))
+        assert(goalMod.write(path, goals))
+
+        -- Verify persisted file has header + 5-column legacy row + 8-column batch row
+        local fh = assert(io.open(path, "rb"))
+        local content = fh:read("*a")
+        fh:close()
+        local lines = {}
+        for line in content:gmatch("[^\r\n]+") do lines[#lines + 1] = line end
+        equal(lines[1], "PalIndustrialGoals\t1")
+        equal(#lines, 3)
+        local saw5, saw8 = false, false
+        for i = 2, #lines do
+            local cols = 1
+            for _ in lines[i]:gmatch("\t") do cols = cols + 1 end
+            if cols == 5 then saw5 = true end
+            if cols == 8 then saw8 = true end
+        end
+        equal(saw5, true)
+        equal(saw8, true)
+
+        -- Round-trip read preserves both 8-column batch goal and 5-column legacy goal
+        local loaded, readErr = goalMod.read(path)
+        equal(readErr, nil)
+        equal(#loaded, 2)
+        local byItem = {}
+        for _, g in ipairs(loaded) do byItem[g.itemId] = g end
+        equal(byItem.Ingot.target, 313)
+        equal(byItem.Ingot.baseStock, 303)
+        equal(byItem.Ingot.batchCount, 10)
+        equal(byItem.Ingot.completed, false)
+        equal(byItem.Ingot.hysteresisPct, 10)
+        equal(byItem.CopperOre.target, 100)
+        equal(byItem.CopperOre.baseStock, nil)
+        equal(byItem.CopperOre.batchCount, nil)
+        equal(byItem.CopperOre.completed, nil)
+        equal(byItem.CopperOre.hysteresisPct, 10)
+
+        -- Evaluate progress clamping, one-shot completion, and NO hysteresis auto-resume for batch goals
+        -- while legacy 5-column goals still hysteresis-resume when stock drops below threshold
+        local rt = goalMod.newRuntimeState()
+        local function makeSnap(ingotStock, oreStock)
+            return {
+                camps = { { id = "c1", name = "Main", stock = { Ingot = ingotStock, CopperOre = oreStock } } },
+                campById = { c1 = { id = "c1", name = "Main", stock = { Ingot = ingotStock, CopperOre = oreStock } } },
+                stock = { Ingot = ingotStock, CopperOre = oreStock },
+                pending = {}, stations = {}, recipes = {},
+            }
+        end
+        local function rowsByItem(evalRes)
+            local m = {}
+            for _, r in ipairs(evalRes.rows) do m[r.itemId] = r end
+            return m
+        end
+
+        -- Below baseStock -> batchProduced clamps to 0, progress = 0
+        local rLow = rowsByItem(goalMod.evaluate(makeSnap(290, 50), loaded, rt))
+        equal(rLow.Ingot.isBatch, true)
+        equal(rLow.Ingot.batchProduced, 0)
+        equal(rLow.Ingot.progress, 0)
+        equal(rLow.Ingot.state, "running")
+        equal(rLow.Ingot.need, 23)
+
+        -- Mid-batch: 307 - 303 = 4 / 10
+        local rMid = rowsByItem(goalMod.evaluate(makeSnap(307, 100), loaded, rt))
+        equal(rMid.Ingot.batchProduced, 4)
+        equal(rMid.Ingot.progress, 0.4)
+        equal(rMid.Ingot.state, "running")
+        equal(rMid.Ingot.need, 6)
+        equal(rMid.CopperOre.state, "met")
+        equal(rMid.CopperOre.need, 0)
+
+        -- Batch reaches target (313) -> one-shot met, need == 0, clamped at 10/10 even if stock exceeds target
+        local evalMet = goalMod.evaluate(makeSnap(318, 100), loaded, rt)
+        local rMet = rowsByItem(evalMet)
+        equal(rMet.Ingot.batchProduced, 10)
+        equal(rMet.Ingot.progress, 1)
+        equal(rMet.Ingot.state, "met")
+        equal(rMet.Ingot.need, 0)
+        equal(rt.met["*:Ingot"], true)
+        equal(#evalMet.activeGoals, 0)
+
+        -- Stock later drops sharply for both goals:
+        -- Batch goal MUST stay met (one-shot, no hysteresis auto-resume, need == 0)
+        -- Legacy 5-column goal MUST hysteresis-resume at/below 100 - 10 = 90
+        local evalDrop = goalMod.evaluate(makeSnap(100, 89), loaded, rt)
+        local rDrop = rowsByItem(evalDrop)
+        equal(rDrop.Ingot.state, "met")
+        equal(rDrop.Ingot.need, 0)
+        equal(rt.met["*:Ingot"], true)
+        equal(rDrop.CopperOre.state, "running")
+        equal(rDrop.CopperOre.need, 11)
+        equal(rt.met["*:CopperOre"], false)
+        equal(#evalDrop.activeGoals, 1)
+        equal(evalDrop.activeGoals[1].itemId, "CopperOre")
+
+        -- Fail-closed rejection on malformed 6-column row
+        local badFile = assert(io.open(path, "wb"))
+        assert(badFile:write("PalIndustrialGoals\t1\n*\tIngot\t313\t1\t0\t303\n"))
+        badFile:close()
+        local badLoaded, badErr = goalMod.read(path)
+        equal(#badLoaded, 0)
+        assert(type(badErr) == "string" and badErr ~= "", "malformed 6-column row must fail closed")
+
+        -- Fail-closed rejection on 7-column row with invalid batchCount == 0
+        local badBatchFile = assert(io.open(path, "wb"))
+        assert(badBatchFile:write("PalIndustrialGoals\t1\n*\tIngot\t313\t1\t0\t303\t0\n"))
+        badBatchFile:close()
+        local badBatchLoaded, badBatchErr = goalMod.read(path)
+        equal(#badBatchLoaded, 0)
+        assert(type(badBatchErr) == "string" and badBatchErr ~= "", "7-column row with batchCount=0 must fail closed")
+    end)
+
+    os.remove(path)
+    os.remove(path .. ".previous")
+    if not okRun then error(errRun, 0) end
+end)
+
+test("Chinese Pal & Station localization (palLabel prefix strip, DB fallback, stationLabel, caching) and PalWorkBase foreign-camp scan safety", function()
+    game.resetCaches()
+    local oldName, oldFindAll, oldStaticFind = FName, FindAllOf, StaticFindObject
+    local function valid() return true end
+    local function asName(v) return { ToString = function() return v end } end
+    local function guid(a, b, c, d) return { A = a, B = b or 0, C = c or 0, D = d or 0 } end
+    local function remoteParam(v) return { get = function() return v end } end
+
+    local okRun, errRun = pcall(function()
+        FName = asName
+        local displayCalls, dbCalls, mapObjCalls = 0, 0, 0
+        local nickMap = {
+            Anubis = "阿努比斯",
+            FoxMage = "焰巫狐",
+            ElecPanda = "暴电熊",
+        }
+        local dbMap = {
+            DarkScorpion = "冥铠蝎",
+            Umihebi_Fire = "腾炎龙",
+        }
+        local stationMap = {
+            BlastFurnace = "电气炉",
+            Workbench = "作业流水线工厂",
+        }
+
+        local uiUtil = {
+            IsValid = valid,
+            GetDisplayNickName = function(_, _, fname, _, out)
+                displayCalls = displayCalls + 1
+                local key = fname:ToString()
+                if nickMap[key] then
+                    out.OutNickName = asName(nickMap[key])
+                elseif key == "BOSS_Anubis" then
+                    -- Simulate raw prefixed ID returning itself unchanged -> triggers prefix strip
+                    out.OutNickName = asName(key)
+                elseif key == "PREDATOR_FoxMage" or key == "GYM_ElecPanda" then
+                    -- Simulate raw prefixed ID returning empty -> triggers prefix strip
+                    out.OutNickName = asName("")
+                end
+            end,
+            GetMapObjectName = function(_, _, fname, out)
+                mapObjCalls = mapObjCalls + 1
+                local key = fname:ToString()
+                if stationMap[key] then
+                    out.outName = asName(stationMap[key])
+                end
+            end,
+        }
+        local dbParam = {
+            IsValid = valid,
+            GetLocalizedCharacterName = function(_, fname, out)
+                dbCalls = dbCalls + 1
+                local key = fname:ToString()
+                if dbMap[key] then
+                    out.OutText = asName(dbMap[key])
+                end
+            end,
+        }
+        local palUtil = {
+            IsValid = valid,
+            GetDatabaseCharacterParameter = function() return dbParam end,
+        }
+        StaticFindObject = function(path)
+            if path == "/Script/Pal.Default__PalUIUtility" then return uiUtil end
+            if path == "/Script/Pal.Default__PalUtility" then return palUtil end
+            return nil
+        end
+
+        local ctx = { pc = { IsValid = valid } }
+
+        -- 1. Direct GetDisplayNickName resolution + caching
+        equal(game.palLabel(ctx, "Anubis"), "阿努比斯")
+        local callsAfterAnubis = displayCalls
+        equal(game.palLabel(ctx, "Anubis"), "阿努比斯")
+        equal(displayCalls, callsAfterAnubis)
+
+        -- 2. Prefix stripping: BOSS_, PREDATOR_, GYM_ when raw ID returns unchanged/empty
+        equal(game.palLabel(ctx, "BOSS_Anubis"), "阿努比斯")
+        equal(game.palLabel(ctx, "PREDATOR_FoxMage"), "焰巫狐")
+        equal(game.palLabel(ctx, "GYM_ElecPanda"), "暴电熊")
+
+        -- 3. Fallback to GetDatabaseCharacterParameter:GetLocalizedCharacterName (with prefix strip & caching)
+        equal(game.palLabel(ctx, "BOSS_DarkScorpion"), "冥铠蝎")
+        local dbCallsAfterScorp = dbCalls
+        equal(game.palLabel(ctx, "BOSS_DarkScorpion"), "冥铠蝎")
+        equal(dbCalls, dbCallsAfterScorp)
+        equal(game.palLabel(ctx, "Umihebi_Fire"), "腾炎龙")
+
+        -- 4. stationLabel via GetMapObjectName + caching
+        equal(game.stationLabel(ctx, "BlastFurnace"), "电气炉")
+        local mapCallsAfterFurnace = mapObjCalls
+        equal(game.stationLabel(ctx, "BlastFurnace"), "电气炉")
+        equal(mapObjCalls, mapCallsAfterFurnace)
+        equal(game.stationLabel(ctx, "UnknownFacility"), "UnknownFacility")
+
+        -- 5. resetCaches() clears both palLabelCache and stationLabelCache
+        nickMap.Anubis = "阿努比斯(更新)"
+        stationMap.BlastFurnace = "超级电气炉"
+        game.resetCaches()
+        equal(game.palLabel(ctx, "Anubis"), "阿努比斯(更新)")
+        equal(game.stationLabel(ctx, "BlastFurnace"), "超级电气炉")
+
+        -- 6. workforce.scanLiveWorkers: hasCustomNick true/false, skips foreign BaseCampIdBelongTo works
+        --    without calling GetId(), and still never triggers GetDatabaseCharacterParameter trap
+        local ownCampGuid = guid(71, 0, 0, 0)
+        local foreignCampGuid = guid(72, 0, 0, 0)
+        local ownCampKey = game.guid(ownCampGuid)
+        local ownContainerGuid = guid(73, 0, 0, 0)
+        local ownWorkGuid = guid(74, 0, 0, 0)
+        local ownWorkKey = game.guid(ownWorkGuid)
+        local nickPalGuid = guid(75, 0, 0, 0)
+        local plainPalGuid = guid(76, 0, 0, 0)
+        local zeroGuid = guid(0, 0, 0, 0)
+
+        local foreignGetIdCalls, trapCalls = 0, 0
+        StaticFindObject = function()
+            return {
+                IsValid = valid,
+                GetDatabaseCharacterParameter = function()
+                    trapCalls = trapCalls + 1
+                    return { IsValid = valid, MonsterParameterDataTable = { IsValid = valid, ForEachRow = function() trapCalls = trapCalls + 1 end } }
+                end,
+            }
+        end
+
+        local foreignWork = {
+            IsValid = valid,
+            BaseCampIdBelongTo = foreignCampGuid,
+            GetId = function()
+                foreignGetIdCalls = foreignGetIdCalls + 1
+                return guid(999, 0, 0, 0)
+            end,
+            AssignRepInfoArray = {
+                Items = {
+                    remoteParam({
+                        WorkAssign = {
+                            IsValid = valid,
+                            IsAssigned = function() return true end,
+                            IsFixed = function() return true end,
+                            GetAssignedIndividualId = function() return { PlayerUId = zeroGuid, InstanceId = nickPalGuid } end,
+                        },
+                    }),
+                },
+            },
+        }
+        local ownWork = {
+            IsValid = valid,
+            BaseCampIdBelongTo = ownCampGuid,
+            GetId = function() return ownWorkGuid end,
+            AssignRepInfoArray = {
+                Items = {
+                    remoteParam({
+                        WorkAssign = {
+                            IsValid = valid,
+                            IsAssigned = function() return true end,
+                            IsFixed = function() return true end,
+                            GetAssignedIndividualId = function() return { PlayerUId = zeroGuid, InstanceId = plainPalGuid } end,
+                        },
+                    }),
+                },
+            },
+        }
+        local function makeWorker(instGuid, charId, nick)
+            return {
+                IsValid = valid,
+                IndividualId = { PlayerUId = zeroGuid, InstanceId = instGuid },
+                SaveParameter = {
+                    IsPlayer = false,
+                    SlotId = { ContainerId = { ID = ownContainerGuid } },
+                    CharacterID = asName(charId),
+                    NickName = asName(nick),
+                    PassiveSkillList = {},
+                    WorkSuitabilityOptionInfo = { OffWorkSuitabilityList = {} },
+                },
+                GetWorkSuitabilityRankWithCharacterRank = function(_, s) return s == 5 and 4 or 0 end,
+                GetCraftSpeed_withBuff_WorkSuitability = function(_, s) return s == 5 and 200 or 0 end,
+                GetSanityValue = function() return 100 end,
+                GetFullStomachRate = function() return 1.0 end,
+                GetWorkerSick = function() return 0 end,
+                IsSleeping = function() return false end,
+                IsDead = function() return false end,
+                IsNocturnal = function() return false end,
+                GetCurrentWorkSuitability = function() return 5 end,
+            }
+        end
+        local dir = {
+            IsValid = valid,
+            BaseCampId = ownCampGuid,
+            CharacterContainer = { IsValid = valid, ID = { ID = ownContainerGuid } },
+        }
+        FindAllOf = function(cls)
+            if cls == "PalBaseCampWorkerDirector" then return { dir } end
+            if cls == "PalWorkBase" then return { foreignWork, ownWork } end
+            if cls == "PalIndividualCharacterParameter" then
+                return {
+                    makeWorker(nickPalGuid, "Anubis", "专属工匠"),
+                    makeWorker(plainPalGuid, "FoxMage", ""),
+                }
+            end
+            return {}
+        end
+
+        local wf = workforce.scanLiveWorkers({}, { campById = { [ownCampKey] = { id = ownCampKey, name = "主基地" } } })
+        equal(foreignGetIdCalls, 0)
+        equal(trapCalls, 0)
+        equal(wf.totalWorkers, 2)
+        local byKey = {}
+        for _, p in ipairs(wf.camps[ownCampKey]) do byKey[p.instKey] = p end
+        local nickPal = byKey[game.guid(nickPalGuid)]
+        local plainPal = byKey[game.guid(plainPalGuid)]
+        assert(nickPal and plainPal)
+        equal(nickPal.name, "专属工匠")
+        equal(nickPal.hasCustomNick, true)
+        equal(nickPal.isFixed, false)
+        equal(plainPal.name, "FoxMage")
+        equal(plainPal.hasCustomNick, false)
+        equal(plainPal.isFixed, true)
+        equal(plainPal.fixedWorkId, ownWorkKey)
+    end)
+
+    FName, FindAllOf, StaticFindObject = oldName, oldFindAll, oldStaticFind
+    game.resetCaches()
+    if not okRun then error(errRun, 0) end
+end)
+
+test("Recipe availability cache reuses availMap within 300s TTL when facilitiesSig is unchanged and invalidates cleanly", function()
+    game.resetCaches()
+    local oldName, oldFindAll, oldStaticFind = FName, FindAllOf, StaticFindObject
+    local oldTime, now = os.time, 10000
+    os.time = function() return now end
+    local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+    local function valid() return true end
+
+    local okRun, errRun = pcall(function()
+        FName = function(v) return { ToString = function() return v end } end
+        local camp, guild, st1Id, st2Id = guid(81), guid(82), guid(83), guid(84)
+        local base = { IsValid = valid, IsAvailable = valid, GetGroupIdBelongTo = function() return guild end }
+        local st1 = {
+            IsValid = valid, GetBaseCampIdBelongTo = function() return camp end,
+            GetInstanceId = function() return st1Id end, GetModelInstanceId = function() return st1Id end,
+            RecipeIds = { FName("r_built") }, GetCurrentRecipeId = function() return FName("None") end,
+            GetRemainCreateNum = function() return 0 end, GetProductSlot = function() return nil end,
+        }
+        local st2 = {
+            IsValid = valid, GetBaseCampIdBelongTo = function() return camp end,
+            GetInstanceId = function() return st2Id end, GetModelInstanceId = function() return st2Id end,
+            RecipeIds = { FName("r_second") }, GetCurrentRecipeId = function() return FName("None") end,
+            GetRemainCreateNum = function() return 0 end, GetProductSlot = function() return nil end,
+        }
+        local activeStations = { st1 }
+        local unlocked = { r_built = true, r_second = false }
+        local unlockCalls = 0
+        local technology = {
+            IsValid = valid,
+            IsUnlockCraftRecipe = function(_, id)
+                unlockCalls = unlockCalls + 1
+                return unlocked[id:ToString()] == true
+            end,
+            IsDeniedRecipe = function() return false end,
+        }
+        local access = {
+            IsValid = valid,
+            GetRowNames = function() return { FName("r_built"), FName("r_second") } end,
+            BP_FindRow = function(_, id, out)
+                local key = id:ToString()
+                if out then out.bResult = true end
+                if key == "r_built" then return { Product_Id = FName("BuiltItem"), Product_Count = 1 } end
+                if key == "r_second" then return { Product_Id = FName("SecondItem"), Product_Count = 1 } end
+                return nil
+            end,
+        }
+        local context = {
+            world = "WORLD_CACHE_TEST",
+            playerId = game.guid(guid(85)),
+            guild = game.guid(guild),
+            playerState = { GuildBelongTo = { BaseCampIds = { camp } }, GetTechnologyData = function() return technology end },
+            baseManager = { TryGetModel = function(_, _, result) result.OutModel = base; return true end },
+            mapManager = {
+                FindConcreteModel = function(_, id) return id.A == 83 and st1 or (id.A == 84 and st2 or nil) end,
+                FindModel = function() return base end,
+            },
+        }
+        FindAllOf = function(cls) return cls == "PalMapObjectConvertItemModel" and activeStations or {} end
+        StaticFindObject = function() return { GetItemRecipeDataTableAccess = function() return access end } end
+
+        -- Snapshot 1 populates recipeAvailability cache
+        local snap1 = game.snapshot(context)
+        equal(snap1.recipeAvailability.BuiltItem.hasFacility, true)
+        equal(snap1.recipeAvailability.SecondItem.unlocked, false)
+        equal(snap1.recipeAvailability.SecondItem.hasFacility, false)
+        local callsAfter1 = unlockCalls
+        assert(callsAfter1 >= 2)
+
+        -- Snapshot 2 within 300s TTL with unchanged facilitiesSig reuses exact availMap with 0 unlock checks
+        now = now + 299
+        local snap2 = game.snapshot(context)
+        assert(snap2.recipeAvailability == snap1.recipeAvailability, "recipeAvailability table must be reused within 300s window")
+        equal(unlockCalls, callsAfter1)
+
+        -- invalidateRecipeEligibility() forces immediate rebuild even within TTL
+        unlocked.r_second = true
+        game.invalidateRecipeEligibility()
+        local snap3 = game.snapshot(context)
+        assert(snap3.recipeAvailability ~= snap1.recipeAvailability, "invalidateRecipeEligibility must drop cached recipeAvailability")
+        assert(unlockCalls > callsAfter1)
+        equal(snap3.recipeAvailability.SecondItem.unlocked, true)
+        equal(snap3.recipeAvailability.SecondItem.hasFacility, false)
+
+        -- Adding a new facility changes facilitiesSig -> rebuilds recipeAvailability even within TTL
+        activeStations = { st1, st2 }
+        local snap4 = game.snapshot(context)
+        assert(snap4.recipeAvailability ~= snap3.recipeAvailability, "changed facilitiesSig must invalidate cached recipeAvailability")
+        equal(snap4.recipeAvailability.SecondItem.hasFacility, true)
+
+        -- resetCaches() invalidates recipeAvailability and forces fresh recomputation
+        local callsBeforeReset = unlockCalls
+        game.resetCaches()
+        local snap5 = game.snapshot(context)
+        assert(snap5.recipeAvailability ~= snap4.recipeAvailability, "resetCaches must clear cached recipeAvailability")
+        assert(unlockCalls > callsBeforeReset)
+    end)
+
+    os.time = oldTime
+    FName, FindAllOf, StaticFindObject = oldName, oldFindAll, oldStaticFind
+    game.resetCaches()
+    if not okRun then error(errRun, 0) end
+end)
+
+test("Goal Console UI overhaul: top bar, Row 1 qty label, Row 2 deduplication, batch goal rows & 0 steady-state rebuilds (zh-CN & en-US)", function()
+    local panel = require("industrial_panel")
+    local i18n = require("industrial_i18n")
+    local function boxesOverlap(a, b)
+        return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+    end
+
+    local expectations = {
+        ["zh-CN"] = {
+            langBtn = "中 / EN",
+            closeBtn = "✕ 关闭",
+            qtyLabel = "本次生产：",
+            pickedPrefix = "已选：",
+            doneBadge = "已完成",
+            metBadge = "已达标",
+            midBatchText = "4/10 · 存307→313",
+            pendingBatchText = "0/10 (+10) · 存303",
+            campLabel = "全局",
+            selectedLabel = "金属铸块",
+            offPageLabel = "精炼金属铸块",
+        },
+        ["en-US"] = {
+            langBtn = "中 / EN",
+            closeBtn = "✕ Close",
+            qtyLabel = "Produce:",
+            pickedPrefix = "Picked: ",
+            doneBadge = "Done",
+            metBadge = "Met",
+            midBatchText = "4/10 · 307->313",
+            pendingBatchText = "0/10 (+10) · 303",
+            campLabel = "Global",
+            selectedLabel = "Ingot",
+            offPageLabel = "Refined Ingot",
+        },
+    }
+
+    for _, lang in ipairs({ "zh-CN", "en-US" }) do
+        local exp = expectations[lang]
+        equal(i18n.t(lang, "goal_lang_btn"), exp.langBtn)
+        equal(i18n.t(lang, "goal_qty_label"), exp.qtyLabel)
+        equal(i18n.t(lang, "goal_selected_prefix"), exp.pickedPrefix)
+        equal(i18n.t(lang, "goal_state_done"), exp.doneBadge)
+
+        local h = newPanelHarness()
+        local pawn = h.makePawn("OverhaulPawn_" .. lang)
+        local pc = h.makePC("OverhaulPC_" .. lang, pawn, false)
+        local ctx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+        local snap = {
+            camps = { { id = "c1", name = exp.campLabel, stock = {} } },
+            campById = { c1 = { id = "c1", name = exp.campLabel, stock = {} } },
+            stock = {}, pending = {}, queued = {}, buffered = {}, inTransit = {},
+            unknownPending = {}, manualReview = {}, stations = {}, stationIds = {}, recipes = {},
+        }
+
+        local function inspectLayout(payload)
+            panel.show(ctx, payload)
+            local labels, interactives, actions, texts = {}, {}, {}, {}
+            local row1Controls = {}
+            local qtySlot, targetSlot = nil, nil
+            for _, s in ipairs(h.activeWidgets()) do
+                local w = s._widget
+                assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940,
+                    ("widget out of bounds in %s: %s"):format(lang, tostring(w._text)))
+                if w._cls:find("TextBlock", 1, true) then
+                    for _, o in ipairs(labels) do
+                        assert(not boxesOverlap(s, o),
+                            ("label overlap in %s: %s / %s"):format(lang, tostring(w._text), tostring(o._widget._text)))
+                    end
+                    labels[#labels + 1] = s
+                    local txt = tostring(w._text or "")
+                    texts[#texts + 1] = txt
+                    if txt == exp.qtyLabel then
+                        qtySlot = s
+                        row1Controls[#row1Controls + 1] = s
+                    end
+                elseif w._cls:find("Button", 1, true) or w._cls:find("EditableTextBox", 1, true) then
+                    for _, o in ipairs(interactives) do
+                        assert(not boxesOverlap(s, o), "interactive overlap in " .. lang)
+                    end
+                    interactives[#interactives + 1] = s
+                    if s.y >= 90 and s.y <= 145 then
+                        row1Controls[#row1Controls + 1] = s
+                    end
+                    if w._cls:find("EditableTextBox", 1, true) and s.x > 500 then
+                        targetSlot = s
+                    end
+                    if w._cls:find("Button", 1, true) then
+                        w._pressed = true
+                        local hit = panel.hitTest(ctx)
+                        w._pressed = false
+                        if hit and hit.action then
+                            actions[hit.action] = (actions[hit.action] or 0) + 1
+                        end
+                    end
+                end
+            end
+            for i = 1, #row1Controls do
+                for j = i + 1, #row1Controls do
+                    assert(not boxesOverlap(row1Controls[i], row1Controls[j]),
+                        ("Row 1 control overlap in %s"):format(lang))
+                end
+            end
+            return {
+                labels = labels, interactives = interactives, actions = actions, texts = texts,
+                qtySlot = qtySlot, targetSlot = targetSlot,
+            }
+        end
+
+        local function countExactText(texts, needle)
+            local n = 0
+            for _, t in ipairs(texts) do
+                if t == needle then n = n + 1 end
+            end
+            return n
+        end
+
+        -- Case A: Selected item IS in visible candidates -> displayed exactly once (no left Picked card)
+        -- Also tests batch goal rows: mid-batch, pending batch, met batch (Done), and met legacy (Met)
+        local goalRows = {
+            { id = "*:Ingot", itemId = "Ingot", itemLabel = exp.selectedLabel, campLabel = exp.campLabel,
+              isBatch = true, baseStock = 303, batchCount = 10, batchProduced = 4,
+              current = 307, target = 313, pending = 0, state = "running", productionStatus = "ready", enabled = true },
+            { id = "*:Polymer", itemId = "Polymer", itemLabel = "Polymer", campLabel = exp.campLabel,
+              isBatch = true, baseStock = 303, batchCount = 10, batchProduced = 0,
+              current = 303, target = 313, pending = 10, state = "running", productionStatus = "producing", enabled = true },
+            { id = "*:Circuit", itemId = "Circuit", itemLabel = "Circuit", campLabel = exp.campLabel,
+              isBatch = true, baseStock = 50, batchCount = 10, batchProduced = 10,
+              current = 60, target = 60, pending = 0, state = "met", enabled = true },
+            { id = "*:LegacyWood", itemId = "LegacyWood", itemLabel = "LegacyWood", campLabel = exp.campLabel,
+              current = 200, target = 200, pending = 0, state = "met", enabled = true },
+        }
+        local viewInPage = dashboard.goalConsole(snap, goalRows, {
+            lang = lang,
+            automation = true,
+            campId = "*",
+            campLabel = exp.campLabel,
+            itemId = "Ingot",
+            itemLabel = exp.selectedLabel,
+            selectedStock = 307,
+            selectedPending = 0,
+            selectedStatus = "ready",
+            candidates = {
+                { id = "Ingot", label = exp.selectedLabel, stock = 307, status = "ready" },
+                { id = "Polymer", label = "Polymer", stock = 303, status = "producing" },
+                { id = "Circuit", label = "Circuit", stock = 60, status = "materials" },
+            },
+            candPage = 1,
+            candPages = 2,
+            totalCandidates = 6,
+            page = 1,
+        })
+        local payloadInPage = {
+            lang = lang,
+            content = viewInPage,
+        }
+        local resA = inspectLayout(payloadInPage)
+
+        -- Top bar assertions on single-screen Goal Console: ONLY toggleLanguage & close
+        equal(resA.actions.toggleLanguage, 1)
+        equal(resA.actions.close, 1)
+        equal(resA.actions.manualRefresh, nil)
+        equal(resA.actions.enterAdvanced, nil)
+        equal(resA.actions.enterConsole, nil)
+        equal(countExactText(resA.texts, exp.langBtn), 1)
+        equal(countExactText(resA.texts, exp.closeBtn), 1)
+
+        -- Row 1 explicit qty label directly before targetBox
+        assert(resA.qtySlot ~= nil, "Row 1 must render explicit qty label in " .. lang)
+        assert(resA.targetSlot ~= nil, "Row 1 must render targetBox in " .. lang)
+        assert(resA.qtySlot.x + resA.qtySlot.w <= resA.targetSlot.x,
+            ("qty label must sit before targetBox in %s"):format(lang))
+
+        -- Row 2 deduplication: selected searched item appears exactly once in Row 2 (no left Picked card)
+        local row2SelectedCount = 0
+        local row2PickedPrefixCount = 0
+        for _, s in ipairs(resA.labels) do
+            if s.y >= 150 and s.y <= 198 then
+                local txt = tostring(s._widget._text or "")
+                if txt:find(exp.selectedLabel, 1, true) then
+                    row2SelectedCount = row2SelectedCount + 1
+                end
+                if txt:find(exp.pickedPrefix, 1, true) then
+                    row2PickedPrefixCount = row2PickedPrefixCount + 1
+                end
+            end
+        end
+        equal(row2SelectedCount, 1)
+        equal(row2PickedPrefixCount, 0)
+
+        -- Batch goal rows formatting and Done vs Met badges
+        equal(countExactText(resA.texts, exp.midBatchText), 1)
+        equal(countExactText(resA.texts, exp.pendingBatchText), 1)
+        equal(countExactText(resA.texts, exp.doneBadge), 1)
+        equal(countExactText(resA.texts, exp.metBadge), 1)
+
+        -- 0 steady-state widget constructions on redraw
+        h.resetCounts()
+        panel.show(ctx, payloadInPage)
+        equal(h.counts.clearChildren, 0)
+        equal(h.counts.staticConstruct, 0)
+        equal(h.counts.staticFind, 0)
+
+        -- Case B: Selected item is OFF-PAGE -> left Picked card IS shown, zero overlap
+        local viewOffPage = dashboard.goalConsole(snap, goalRows, {
+            lang = lang,
+            automation = true,
+            campId = "*",
+            campLabel = exp.campLabel,
+            itemId = "RefinedIngot",
+            itemLabel = exp.offPageLabel,
+            selectedStock = 42,
+            selectedPending = 5,
+            selectedStatus = "producing",
+            candidates = {
+                { id = "Ingot", label = exp.selectedLabel, stock = 307, status = "ready" },
+                { id = "Polymer", label = "Polymer", stock = 303, status = "producing" },
+            },
+            candPage = 2,
+            candPages = 2,
+            totalCandidates = 6,
+            page = 1,
+        })
+        local resB = inspectLayout({
+            lang = lang,
+            content = viewOffPage,
+        })
+        local row2OffPagePicked = 0
+        for _, s in ipairs(resB.labels) do
+            if s.y >= 150 and s.y <= 198 then
+                local txt = tostring(s._widget._text or "")
+                if txt:find(exp.pickedPrefix, 1, true) and txt:find(exp.offPageLabel, 1, true) then
+                    row2OffPagePicked = row2OffPagePicked + 1
+                end
+            end
+        end
+        equal(row2OffPagePicked, 1)
+
+        panel.close(ctx)
+    end
+end)
+
+test("Review fixes: completed batch releases stock reserves, persists completed=1 across restart, and palLabel/stationLabel guard invalid PC", function()
+    local goalMod = require("industrial_goal")
+    local path = temporaryPath()
+    os.remove(path)
+    os.remove(path .. ".previous")
+
+    local okRun, errRun = pcall(function()
+        -- P1-1: Completed batch goal (303 -> 313, completed = true) must NOT reserve 313 Ingots
+        -- in planner.materialStock, planner.nextForGoals, or planner.collectMissingMaterials,
+        -- and must be excluded from goalMod.toLegacyTargets; legacy maintenance goals still reserve.
+        local camp = { id = "campA", name = "主据点", stock = { Ingot = 313, Stone = 40 } }
+        local bench = {
+            id = "st_bench", camp = "campA", idle = true, outputCount = 0, workSuitability = 5,
+            recipes = { r_nails = true, r_sphere = true },
+        }
+        local snap = {
+            camps = { camp },
+            campById = { campA = camp },
+            stock = { Ingot = 313, Stone = 40 },
+            pending = {}, queued = {}, buffered = {}, inTransit = {},
+            awaiting = {}, unknownPending = {},
+            stations = { bench },
+            stationIds = { st_bench = bench },
+            gatherers = {},
+            recipes = {
+                r_nails = { id = "r_nails", output = "Nail", count = 1, materials = { Ingot = 100 } },
+                r_sphere = { id = "r_sphere", output = "PalSphere", count = 1, materials = { Stone = 50 } },
+            },
+        }
+
+        local goalList = {}
+        assert(goalMod.upsert(goalList, "*", "Ingot", 313, { enabled = true, baseStock = 303, batchCount = 10, completed = true }))
+        assert(goalMod.upsert(goalList, "*", "Nail", 3, { enabled = true, baseStock = 0, batchCount = 3, completed = false }))
+        assert(goalMod.upsert(goalList, "*", "Stone", 40, { enabled = true })) -- legacy maintenance goal still reserves 40
+
+        -- toLegacyTargets excludes completed batch goal (Ingot) but keeps active batch (Nail) and legacy (Stone)
+        local legacy = goalMod.toLegacyTargets(goalList)
+        equal(legacy.Ingot, nil)
+        equal(legacy.Nail, 3)
+        equal(legacy.Stone, 40)
+
+        -- materialStock exposes all 313 Ingots (0 reserved) while keeping 40 Stone reserved (0 available)
+        local matStock = planner.materialStock(snap, goalList)
+        equal(matStock("campA", "Ingot"), 313)
+        equal(matStock("campA", "Stone"), 0)
+
+        -- nextForGoals immediately schedules Nail ×3 using the released 313 Ingots
+        local rtPlan = goalMod.newRuntimeState()
+        local act, why = planner.nextForGoals(snap, goalList, {}, "campA", { runtime = rtPlan })
+        assert(act ~= nil, "expected Nail production action, got: " .. tostring(why and why.message))
+        equal(act.kind, "produce")
+        equal(act.item, "Nail")
+        equal(act.batches, 3)
+
+        -- collectMissingMaterials sees 0 missing Ingot when 313 Ingot covers Nail ×3 (300 needed)
+        local miss = planner.collectMissingMaterials(snap, goalList, { runtime = rtPlan, onlyCamp = "campA" })
+        equal(miss.Ingot, nil)
+
+        -- P1-2 & P3-1: 8-column completed=1 round-trip + 7-column backwards compatibility
+        assert(goalMod.write(path, goalList))
+        local reloaded, reloadErr = goalMod.read(path)
+        equal(reloadErr, nil)
+        local byItem = {}
+        for _, g in ipairs(reloaded) do byItem[g.itemId] = g end
+        equal(byItem.Ingot.baseStock, 303)
+        equal(byItem.Ingot.batchCount, 10)
+        equal(byItem.Ingot.completed, true)
+        equal(byItem.Nail.completed, false)
+        equal(byItem.Stone.completed, nil)
+
+        -- Fresh runtime (simulating restart) + stock dropped far below baseStock (313 -> 50):
+        -- Completed batch goal MUST stay "met" with batchProduced == batchCount (10) & progress == 1 & need == 0
+        local freshRt = goalMod.newRuntimeState()
+        local lowSnap = {
+            camps = { { id = "campA", name = "主据点", stock = { Ingot = 50, Stone = 40 } } },
+            campById = { campA = { id = "campA", name = "主据点", stock = { Ingot = 50, Stone = 40 } } },
+            stock = { Ingot = 50, Stone = 40 },
+            pending = {}, stations = {}, recipes = {},
+        }
+        local evRestart = goalMod.evaluate(lowSnap, { byItem.Ingot }, freshRt)
+        equal(evRestart.rows[1].state, "met")
+        equal(evRestart.rows[1].completed, true)
+        equal(evRestart.rows[1].justCompleted, false)
+        equal(evRestart.rows[1].batchProduced, 10)
+        equal(evRestart.rows[1].progress, 1)
+        equal(evRestart.rows[1].need, 0)
+        equal(freshRt.met["*:Ingot"], true)
+        equal(#evRestart.activeGoals, 0)
+
+        -- First completion sets justCompleted = true once, then false on subsequent evaluations
+        local activeBatch = { id = "*:Polymer", campId = "*", itemId = "Polymer", target = 20, enabled = true, hysteresisPct = 10, baseStock = 10, batchCount = 10, completed = false }
+        local rtOnce = goalMod.newRuntimeState()
+        local polySnap = { camps = {}, campById = {}, stock = { Polymer = 20 }, pending = {}, stations = {}, recipes = {} }
+        local evFirst = goalMod.evaluate(polySnap, { activeBatch }, rtOnce)
+        equal(evFirst.rows[1].justCompleted, true)
+        equal(evFirst.rows[1].completed, true)
+        equal(activeBatch.completed, true)
+        local evSecond = goalMod.evaluate(polySnap, { activeBatch }, rtOnce)
+        equal(evSecond.rows[1].justCompleted, false)
+
+        -- Backwards-compatible 7-column batch row reads with completed == false
+        local fh7 = assert(io.open(path, "wb"))
+        assert(fh7:write("PalIndustrialGoals\t1\n*\tIngot\t313\t1\t10\t303\t10\n"))
+        fh7:close()
+        local loaded7, err7 = goalMod.read(path)
+        equal(err7, nil)
+        equal(#loaded7, 1)
+        equal(loaded7[1].baseStock, 303)
+        equal(loaded7[1].batchCount, 10)
+        equal(loaded7[1].completed, false)
+
+        -- Invalid 8th column (not 0/1) fails closed
+        local fhBad8 = assert(io.open(path, "wb"))
+        assert(fhBad8:write("PalIndustrialGoals\t1\n*\tIngot\t313\t1\t10\t303\t10\t2\n"))
+        fhBad8:close()
+        local bad8, errBad8 = goalMod.read(path)
+        equal(#bad8, 0)
+        assert(type(errBad8) == "string" and errBad8 ~= "", "invalid col8 must fail closed")
+
+        -- P2-3 & P3-4: palLabel and stationLabel skip ALL native calls when context.pc fails IsValid(),
+        -- and English locale BOSS_Anubis -> Anubis is preserved rather than rejected.
+        game.resetCaches()
+        local oldName, oldStaticFind = FName, StaticFindObject
+        local nativeCalls = 0
+        FName = function(v) return { ToString = function() return v end } end
+        StaticFindObject = function(objPath)
+            nativeCalls = nativeCalls + 1
+            if objPath == "/Script/Pal.Default__PalUIUtility" then
+                return {
+                    IsValid = function() return true end,
+                    GetDisplayNickName = function(_, _, fn, _, out)
+                        if fn:ToString() == "BOSS_Anubis" then
+                            out.OutNickName = { ToString = function() return "Anubis" end }
+                        end
+                    end,
+                    GetMapObjectName = function(_, _, fn, out)
+                        out.outName = { ToString = function() return "Workbench" end }
+                    end,
+                }
+            end
+            return nil
+        end
+
+        local okLbl, errLbl = pcall(function()
+            local invalidCtx = { pc = { IsValid = function() return false end } }
+            equal(game.palLabel(invalidCtx, "BOSS_Anubis"), "BOSS_Anubis")
+            equal(game.palLabel({}, "BOSS_Anubis"), "BOSS_Anubis")
+            equal(game.stationLabel(invalidCtx, "WorkBench"), "WorkBench")
+            equal(game.stationLabel(nil, "WorkBench"), "WorkBench")
+            equal(nativeCalls, 0)
+
+            -- Valid PC resolves English BOSS_Anubis -> Anubis without rejecting cleanId
+            local validCtx = { pc = { IsValid = function() return true end } }
+            equal(game.palLabel(validCtx, "BOSS_Anubis"), "Anubis")
+            assert(nativeCalls >= 1)
+        end)
+
+        FName, StaticFindObject = oldName, oldStaticFind
+        game.resetCaches()
+        if not okLbl then error(errLbl, 0) end
+    end)
+
+    os.remove(path)
+    os.remove(path .. ".previous")
+    if not okRun then error(errRun, 0) end
+end)
+
+test("Streamlined config: legacy config-*.tsv backwards-compatibility, lean write, and fail-closed corruption", function()
+    local configMod = require("industrial_config")
+    local path = temporaryPath()
+    os.remove(path)
+    os.remove(path .. ".previous")
+
+    local campHex = "abcdef1234567890abcdef1234567890"
+    local stationHex = "11223344556677889900aabbccddeeff"
+    local legacyKeys = {
+        "mode", "advisorEnabled", "advisorStrategy", "advisorAdvanced",
+        "spoilerHide", "forecastMode", "workforceOptEnabled", "adaptiveEnabled",
+    }
+
+    local okRun, errRun = pcall(function()
+        -- 1. Reading a real-world legacy config-*.tsv succeeds cleanly with core keys preserved
+        local fh = assert(io.open(path, "wb"))
+        assert(fh:write(table.concat({
+            "PalIndustrialConfig\t1",
+            "mode\tvanilla_balanced",
+            "language\ten-US",
+            "goalHysteresisPct\t15",
+            "advisorEnabled\t1",
+            "advisorStrategy\tmax_throughput",
+            "advisorAdvanced\t1",
+            "spoilerHide\t1",
+            "forecastMode\tadvisory",
+            "workforceOptEnabled\t1",
+            "adaptiveEnabled\t1",
+            "palAutoDispatch\t0",
+            "experimentalRemoteDispatch\t1",
+            "experimentalPalAutoAssign\t1",
+            "experimentalAutoExpedition\t1",
+            "role." .. campHex .. "\tsmelting",
+            "disable." .. stationHex .. "\t1",
+        }, "\n") .. "\n"))
+        fh:close()
+
+        local loaded, err = configMod.read(path)
+        equal(err, nil)
+        equal(loaded.language, "en-US")
+        equal(loaded.goalHysteresisPct, 15)
+        equal(loaded.palAutoDispatch, false)
+        equal(loaded.experimentalRemoteDispatch, true)
+        equal(loaded.experimentalPalAutoAssign, true)
+        equal(loaded.experimentalAutoExpedition, true)
+        equal(loaded.campRoles[campHex], "smelting")
+        equal(loaded.disabledStations[stationHex], true)
+        for _, legacyKey in ipairs(legacyKeys) do
+            equal(loaded[legacyKey], nil)
+        end
+
+        -- 2. Re-writing produces ONLY lean core keys (0 legacy keys serialized)
+        assert(configMod.write(path, loaded))
+        local rawFh = assert(io.open(path, "rb"))
+        local rawText = rawFh:read("*a")
+        rawFh:close()
+        for _, legacyKey in ipairs(legacyKeys) do
+            assert(not rawText:find(legacyKey .. "\t", 1, true),
+                "lean config write must not emit legacy key: " .. legacyKey)
+        end
+        local writtenKeys = {}
+        local lineIdx = 0
+        for line in rawText:gmatch("[^\r\n]+") do
+            lineIdx = lineIdx + 1
+            if lineIdx == 1 then
+                equal(line, "PalIndustrialConfig\t1")
+            else
+                local k = line:match("^([^\t]+)\t")
+                assert(k, "expected key\\tvalue line")
+                writtenKeys[k] = true
+            end
+        end
+        local allowedCore = {
+            language = true,
+            goalHysteresisPct = true,
+            palAutoDispatch = true,
+            experimentalRemoteDispatch = true,
+            experimentalPalAutoAssign = true,
+            experimentalAutoExpedition = true,
+            ["role." .. campHex] = true,
+            ["disable." .. stationHex] = true,
+        }
+        for k in pairs(writtenKeys) do
+            assert(allowedCore[k], "unexpected key written by lean config: " .. k)
+        end
+        for k in pairs(allowedCore) do
+            assert(writtenKeys[k], "missing expected core key in lean config: " .. k)
+        end
+
+        -- 3. Fail-closed on bad header -> returns defaults + error message
+        local fhBadHdr = assert(io.open(path, "wb"))
+        assert(fhBadHdr:write("PalIndustrialConfig\t99\nlanguage\ten-US\n"))
+        fhBadHdr:close()
+        local badHdrCfg, badHdrErr = configMod.read(path)
+        assert(type(badHdrErr) == "string" and badHdrErr ~= "", "bad header must return error")
+        equal(badHdrCfg.language, "zh-CN")
+        equal(badHdrCfg.palAutoDispatch, true)
+
+        -- 4. Fail-closed on corrupt line (missing tab) -> returns defaults + error message
+        local fhCorrupt = assert(io.open(path, "wb"))
+        assert(fhCorrupt:write("PalIndustrialConfig\t1\nlanguage\ten-US\ncorrupt_line_no_tab\n"))
+        fhCorrupt:close()
+        local corruptCfg, corruptErr = configMod.read(path)
+        assert(type(corruptErr) == "string" and corruptErr ~= "", "corrupt line must fail closed")
+        equal(corruptCfg.language, "zh-CN")
+        equal(corruptCfg.palAutoDispatch, true)
+    end)
+
+    os.remove(path)
+    os.remove(path .. ".previous")
+    if not okRun then error(errRun, 0) end
+end)
+
+test("In-place Review & Takeover Modal (drawReviewModal) in zh-CN & en-US: 4-card 3-line layout (+4 more), 1-click acknowledgeAndResume, zero overlap & pooling", function()
+    local panel = require("industrial_panel")
+    local i18n = require("industrial_i18n")
+    local function boxesOverlap(a, b)
+        return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+    end
+
+    for _, lang in ipairs({ "zh-CN", "en-US" }) do
+        local en = lang == "en-US"
+        local h = newPanelHarness()
+        local pawn = h.makePawn("ReviewPawn_" .. lang)
+        local pc = h.makePC("ReviewPC_" .. lang, pawn, false)
+        local ctx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+        local snap = {
+            camps = { { id = "c1", name = en and "Main Base" or "主基地", stock = {} } },
+            campById = { c1 = { id = "c1", name = en and "Main Base" or "主基地", stock = {} } },
+            stock = {}, pending = {}, queued = {}, buffered = {}, inTransit = {},
+            unknownPending = {}, manualReview = {}, stations = {}, stationIds = {}, recipes = {},
+        }
+
+        local items8 = {}
+        for i = 1, 8 do
+            items8[i] = {
+                kind = (i % 2 == 0) and "transfer" or "order",
+                item = (en and "Item_" or "工业品_") .. i,
+                camp = en and "Main Base (120, -340)" or "主基地 (120, -340)",
+                status = en and "Pending" or "待核验",
+                reasonLabel = (en and "Reason_" or "原因标签_") .. i,
+                evidence = (en and "Evidence: baseline 10 -> now 14 (#" or "现场证据：基线 10 -> 当前 14 (#") .. i .. ")",
+                checkHint = (en and "Hint: check chest & furnace #" or "核查建议：检查箱子与熔炉 #") .. i,
+                detail = (en and "Verify queue/chest #" or "核对队列/仓库 #") .. i,
+            }
+        end
+
+        local function inspectModal(viewData, tag)
+            panel.show(ctx, { lang = lang, content = viewData })
+            local active = h.activeWidgets()
+            local backdropZ = -1
+            for _, s in ipairs(active) do
+                local w = s._widget
+                assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940,
+                    tag .. ": widget out of bounds")
+                if w._cls:find("Border", 1, true) and s.x == 0 and s.y == 0 and s.w == 1720 and s.h == 940 and s.z > backdropZ then
+                    backdropZ = s.z
+                end
+            end
+            assert(backdropZ > 1, tag .. ": expected modal backdrop above background shell")
+
+            local modalLabels, modalInteractives, texts, actions = {}, {}, {}, {}
+            for _, s in ipairs(active) do
+                local w = s._widget
+                if w._cls:find("Button", 1, true) then
+                    w._pressed = true
+                    local hit = panel.hitTest(ctx)
+                    w._pressed = false
+                    if hit and hit.action then
+                        actions[hit.action] = (actions[hit.action] or 0) + 1
+                    end
+                end
+                if s.z > backdropZ then
+                    if w._cls:find("TextBlock", 1, true) then
+                        for _, o in ipairs(modalLabels) do
+                            assert(not boxesOverlap(s, o),
+                                ("%s: overlapping modal labels %s / %s"):format(tag, tostring(w._text), tostring(o._widget._text)))
+                        end
+                        modalLabels[#modalLabels + 1] = s
+                        texts[#texts + 1] = tostring(w._text or "")
+                    elseif w._cls:find("Button", 1, true) or w._cls:find("EditableTextBox", 1, true) then
+                        for _, o in ipairs(modalInteractives) do
+                            assert(not boxesOverlap(s, o), tag .. ": overlapping modal interactive widgets")
+                        end
+                        modalInteractives[#modalInteractives + 1] = s
+                    end
+                end
+            end
+            equal(panel.focusedInput(ctx), nil)
+            return { texts = texts, actions = actions }
+        end
+
+        local function hasText(texts, needle)
+            for _, t in ipairs(texts) do
+                if t == needle or t:find(needle, 1, true) then return true end
+            end
+            return false
+        end
+
+        -- 0. Banner button on Goal Console when needsReview = true & reviewCount = 8 (modal closed)
+        local bannerView = dashboard.goalConsole(snap, {}, {
+            lang = lang, automation = false, campId = "c1",
+            needsReview = true, reviewCount = 8,
+            exceptions = { { code = "review", title = "Review", detail = "Check", canReview = true } },
+        })
+        panel.show(ctx, { lang = lang, content = bannerView })
+        local bannerActions = {}
+        for _, s in ipairs(h.activeWidgets()) do
+            local w = s._widget
+            if w._cls:find("Button", 1, true) then
+                w._pressed = true
+                local hit = panel.hitTest(ctx)
+                w._pressed = false
+                if hit and hit.action then bannerActions[hit.action] = (bannerActions[hit.action] or 0) + 1 end
+            end
+        end
+        equal(bannerActions.reviewOrders, 1)
+
+        -- 1. canAcknowledge = true with 8 items -> renders 4 spacious 3-line cards + "+4 more",
+        --    renders reasonLabel/evidence/checkHint, emits acknowledgeAndResume, acknowledge & closeReviewModal
+        local viewAck = dashboard.goalConsole(snap, {}, {
+            lang = lang, automation = false, campId = "c1",
+            needsReview = true, reviewCount = 8,
+            reviewModal = {
+                canAcknowledge = true,
+                items = items8,
+            },
+        })
+        local resAck = inspectModal(viewAck, "review_ack:" .. lang)
+        equal(resAck.actions.acknowledgeAndResume, 1)
+        equal(resAck.actions.acknowledge, 1)
+        equal(resAck.actions.closeReviewModal, 2) -- top-right X + footer Close
+        equal(resAck.actions.automation, nil)
+        equal(resAck.actions.goalAddAndStart, nil)
+        equal(resAck.actions.toggleLanguage, nil)
+        equal(resAck.actions.close, nil)
+        for k in pairs(resAck.actions) do
+            assert(k == "acknowledgeAndResume" or k == "acknowledge" or k == "closeReviewModal",
+                ("review_ack:%s unexpected action: %s"):format(lang, k))
+        end
+        for idx = 1, 4 do
+            assert(hasText(resAck.texts, items8[idx].item), ("item %d must render"):format(idx))
+            assert(hasText(resAck.texts, items8[idx].reasonLabel), ("item %d reasonLabel must render"):format(idx))
+            assert(hasText(resAck.texts, items8[idx].evidence), ("item %d evidence must render"):format(idx))
+            assert(hasText(resAck.texts, items8[idx].checkHint), ("item %d checkHint must render"):format(idx))
+        end
+        for idx = 5, 8 do
+            assert(not hasText(resAck.texts, items8[idx].item), ("item %d must not render individually"):format(idx))
+        end
+        assert(hasText(resAck.texts, i18n.t(lang, "review_more"):format(4)), "must show +4 more overflow text")
+
+        -- Steady-state redraw for canAcknowledge = true: 0 ClearChildren, 0 StaticConstructObject, 0 StaticFindObject
+        h.resetCounts()
+        panel.show(ctx, { lang = lang, content = viewAck })
+        equal(h.counts.clearChildren, 0)
+        equal(h.counts.staticConstruct, 0)
+        equal(h.counts.staticFind, 0)
+
+        -- 2. canAcknowledge = false + needsPause = true -> emits automation ("Pause first") & closeReviewModal,
+        --    ZERO acknowledge & ZERO acknowledgeAndResume
+        local pauseHintText = i18n.t(lang, "review_pause_hint")
+        local viewPause = dashboard.goalConsole(snap, {}, {
+            lang = lang, automation = true, campId = "c1",
+            needsReview = true, reviewCount = 8,
+            reviewModal = {
+                canAcknowledge = false,
+                needsPause = true,
+                pauseHint = pauseHintText,
+                items = items8,
+            },
+        })
+        local resPause = inspectModal(viewPause, "review_pause:" .. lang)
+        equal(resPause.actions.acknowledge, nil)
+        equal(resPause.actions.acknowledgeAndResume, nil)
+        equal(resPause.actions.automation, 1)
+        equal(resPause.actions.closeReviewModal, 2)
+        for k in pairs(resPause.actions) do
+            assert(k == "automation" or k == "closeReviewModal",
+                ("review_pause:%s unexpected action: %s"):format(lang, k))
+        end
+        assert(hasText(resPause.texts, pauseHintText), "pauseHint text must render")
+        assert(hasText(resPause.texts, i18n.t(lang, "review_pause_first")), "Pause first button label must render")
+
+        -- 3. canAcknowledge = false + needsPause = false (journalError while paused) ->
+        --    ZERO automation, ZERO acknowledge, ZERO acknowledgeAndResume
+        local viewErr = dashboard.goalConsole(snap, {}, {
+            lang = lang, automation = false, campId = "c1",
+            needsReview = true, reviewCount = 8,
+            reviewModal = {
+                canAcknowledge = false,
+                needsPause = false,
+                pauseHint = "Journal write error",
+                items = items8,
+            },
+        })
+        local resErr = inspectModal(viewErr, "review_err:" .. lang)
+        equal(resErr.actions.acknowledge, nil)
+        equal(resErr.actions.acknowledgeAndResume, nil)
+        equal(resErr.actions.automation, nil)
+        equal(resErr.actions.closeReviewModal, 2)
+        assert(hasText(resErr.texts, "Journal write error"), "journalError pauseHint must render")
+
+        -- Steady-state redraw for canAcknowledge = false: 0 ClearChildren, 0 StaticConstructObject, 0 StaticFindObject
+        h.resetCounts()
+        panel.show(ctx, { lang = lang, content = viewPause })
+        equal(h.counts.clearChildren, 0)
+        equal(h.counts.staticConstruct, 0)
+        equal(h.counts.staticFind, 0)
+
+        panel.close(ctx)
+    end
+end)
+
+test("Cleaned Exception Detail Modal (drawExceptionDetail) in zh-CN & en-US: ONLY retryException & closeExceptionDetail, zero overlap", function()
+    local panel = require("industrial_panel")
+    local function boxesOverlap(a, b)
+        return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+    end
+
+    for _, lang in ipairs({ "zh-CN", "en-US" }) do
+        local en = lang == "en-US"
+        local h = newPanelHarness()
+        local pawn = h.makePawn("ExcPawn_" .. lang)
+        local pc = h.makePC("ExcPC_" .. lang, pawn, false)
+        local ctx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+        local snap = {
+            camps = { { id = "c1", name = en and "Main Base" or "主基地", stock = {} } },
+            campById = { c1 = { id = "c1", name = en and "Main Base" or "主基地", stock = {} } },
+            stock = {}, pending = {}, queued = {}, buffered = {}, inTransit = {},
+            unknownPending = {}, manualReview = {}, stations = {}, stationIds = {}, recipes = {},
+        }
+        local excObj = {
+            code = "energy",
+            title = en and "No Power (Main Base)" or "设备缺电（主基地）",
+            detail = en and "Electric Furnace waiting for power" or "电气炉等待发电帕鲁供电",
+            orderSummary = en and "Goal: Refined Ingot | Camp: Main Base | Stock: 0 / 50" or "异常目标：精炼金属锭 ｜ 据点：主基地 ｜ 库存：0 / 50",
+            cause = en and "Power generator has no active Electricity Pal assigned." or "发电设备当前无在岗发电帕鲁。",
+            steps = en and { "Assign an Electricity Pal to the generator", "Click Re-plan & Retry" }
+                or { "为发电机分配发电适应性帕鲁", "点击立即重规划并重试" },
+            canReview = true,
+        }
+        local view = dashboard.goalConsole(snap, {}, {
+            lang = lang,
+            automation = true,
+            campId = "c1",
+            needsReview = true,
+            exceptions = { excObj },
+            exceptionDetail = excObj,
+        })
+        panel.show(ctx, { lang = lang, content = view })
+
+        local active = h.activeWidgets()
+        local backdropZ = -1
+        for _, s in ipairs(active) do
+            assert(s.x >= 0 and s.y >= 0 and s.x + s.w <= 1720 and s.y + s.h <= 940,
+                "exc_detail:" .. lang .. " out of bounds")
+            if s._widget._cls:find("Border", 1, true) and s.x == 0 and s.y == 0 and s.w == 1720 and s.h == 940 and s.z > backdropZ then
+                backdropZ = s.z
+            end
+        end
+        assert(backdropZ > 1, "exc_detail must draw modal backdrop")
+
+        local modalLabels, modalInteractives, actions = {}, {}, {}
+        for _, s in ipairs(active) do
+            local w = s._widget
+            if w._cls:find("Button", 1, true) then
+                w._pressed = true
+                local hit = panel.hitTest(ctx)
+                w._pressed = false
+                if hit and hit.action then
+                    actions[hit.action] = (actions[hit.action] or 0) + 1
+                end
+            end
+            if s.z > backdropZ then
+                if w._cls:find("TextBlock", 1, true) then
+                    for _, o in ipairs(modalLabels) do
+                        assert(not boxesOverlap(s, o),
+                            ("exc_detail:%s overlapping labels %s / %s"):format(lang, tostring(w._text), tostring(o._widget._text)))
+                    end
+                    modalLabels[#modalLabels + 1] = s
+                elseif w._cls:find("Button", 1, true) or w._cls:find("EditableTextBox", 1, true) then
+                    for _, o in ipairs(modalInteractives) do
+                        assert(not boxesOverlap(s, o), "exc_detail:" .. lang .. " overlapping interactives")
+                    end
+                    modalInteractives[#modalInteractives + 1] = s
+                end
+            end
+        end
+
+        equal(actions.retryException, 1)
+        equal(actions.closeExceptionDetail, 2) -- top-right X + footer Close
+        equal(actions.viewReview, nil)
+        equal(actions.openAdvisorFromException, nil)
+        equal(actions.goalAddAndStart, nil)
+        equal(actions.reviewOrders, nil)
+        for k in pairs(actions) do
+            assert(k == "retryException" or k == "closeExceptionDetail",
+                ("exc_detail:%s unexpected action: %s"):format(lang, k))
+        end
+        equal(panel.focusedInput(ctx), nil)
+
+        -- Steady-state redraw: 0 ClearChildren, 0 StaticConstructObject, 0 StaticFindObject
+        h.resetCounts()
+        panel.show(ctx, { lang = lang, content = view })
+        equal(h.counts.clearChildren, 0)
+        equal(h.counts.staticConstruct, 0)
+        equal(h.counts.staticFind, 0)
+
+        panel.close(ctx)
+    end
+end)
+
+test("Single-screen Goal Console header exposes ONLY toggleLanguage & close (ZERO enterAdvanced/enterConsole/manualRefresh)", function()
+    local panel = require("industrial_panel")
+    for _, lang in ipairs({ "zh-CN", "en-US" }) do
+        local h = newPanelHarness()
+        local pawn = h.makePawn("HeaderPawn_" .. lang)
+        local pc = h.makePC("HeaderPC_" .. lang, pawn, false)
+        local ctx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+        local view = dashboard.goalConsole(nil, {}, { lang = lang, automation = false, campId = "c1" })
+        panel.show(ctx, { lang = lang, content = view })
+
+        local headerActions, allActions = {}, {}
+        for _, s in ipairs(h.activeWidgets()) do
+            local w = s._widget
+            if w._cls:find("Button", 1, true) then
+                w._pressed = true
+                local hit = panel.hitTest(ctx)
+                w._pressed = false
+                if hit and hit.action then
+                    allActions[hit.action] = (allActions[hit.action] or 0) + 1
+                    if s.y < 68 then
+                        headerActions[hit.action] = (headerActions[hit.action] or 0) + 1
+                    end
+                end
+            end
+        end
+
+        equal(headerActions.toggleLanguage, 1)
+        equal(headerActions.close, 1)
+        for k in pairs(headerActions) do
+            assert(k == "toggleLanguage" or k == "close",
+                ("header:%s unexpected button action: %s"):format(lang, k))
+        end
+        equal(allActions.enterAdvanced, nil)
+        equal(allActions.enterConsole, nil)
+        equal(allActions.manualRefresh, nil)
+
+        panel.close(ctx)
+    end
+end)
+
+test("Map coordinates (worldToMapCoords), campLabel formatting/fallbacks, and Goal Console top bar no doubled prefix", function()
+    local panel = require("industrial_panel")
+
+    -- 1. worldToMapCoords verified calibration points + invalid inputs
+    local mx1, my1 = game.worldToMapCoords(-167230, 96430)
+    equal(mx1, -134)
+    equal(my1, -94)
+    local mx2, my2 = game.worldToMapCoords(-288669, 329207)
+    equal(mx2, 373)
+    equal(my2, -359)
+    local badX, badY = game.worldToMapCoords(nil, 100)
+    equal(badX, nil)
+    equal(badY, nil)
+    local nanX, nanY = game.worldToMapCoords(0 / 0, 100)
+    equal(nanX, nil)
+    equal(nanY, nil)
+
+    -- 2. dashboard.campLabel formatting: generic/template names, custom names, nil coords fallback
+    local snap = {
+        campById = {
+            cGenericZh = { id = "cGenericZh", name = "据点", mapX = 120, mapY = -340 },
+            cGenericTpl = { id = "cGenericTpl", name = "テンプレート名", mapX = 120, mapY = -340 },
+            cGenericEn = { id = "cGenericEn", name = "BaseCamp", mapX = 120, mapY = -340 },
+            cCustom = { id = "cCustom", name = "铁矿基地", mapX = 120, mapY = -340 },
+            abcdef123456 = { id = "abcdef123456", name = "铁矿基地" },
+            fedcba654321 = { id = "fedcba654321", name = "テンプレート名" },
+        },
+    }
+    equal(dashboard.campLabel(snap, "cGenericZh", "zh-CN"), "据点 (120, -340)")
+    equal(dashboard.campLabel(snap, "cGenericTpl", "zh-CN"), "据点 (120, -340)")
+    equal(dashboard.campLabel(snap, "cGenericEn", "zh-CN"), "据点 (120, -340)")
+    equal(dashboard.campLabel(snap, "cGenericZh", "en-US"), "Base (120, -340)")
+    equal(dashboard.campLabel(snap, "cGenericTpl", "en-US"), "Base (120, -340)")
+    equal(dashboard.campLabel(snap, "cGenericEn", "en-US"), "Base (120, -340)")
+    equal(dashboard.campLabel(snap, "cCustom", "zh-CN"), "铁矿基地 (120, -340)")
+    equal(dashboard.campLabel(snap, "cCustom", "en-US"), "铁矿基地 (120, -340)")
+    -- Fallback to short GUID when mapX/mapY are nil
+    equal(dashboard.campLabel(snap, "abcdef123456", "zh-CN"), "铁矿基地 · abcdef")
+    equal(dashboard.campLabel(snap, "fedcba654321", "zh-CN"), "据点 fedcba")
+
+    -- 3. Goal Console top bar avoids doubled "据点：据点" (zh-CN) and "Camp: Base" (en-US)
+    for _, case in ipairs({
+        { lang = "zh-CN", campId = "cGenericTpl", expectText = "据点 (120, -340) >", forbid = "据点：据点" },
+        { lang = "en-US", campId = "cGenericTpl", expectText = "Base (120, -340) >", forbid = "Camp: Base" },
+        { lang = "zh-CN", campId = "cCustom", expectText = "据点：铁矿基地 (120, -340) >", forbid = "据点：据点" },
+        { lang = "en-US", campId = "cCustom", expectText = "Camp: 铁矿基地 (120, -340) >", forbid = "Camp: Base" },
+    }) do
+        local h = newPanelHarness()
+        local pawn = h.makePawn("CampBarPawn_" .. case.lang .. "_" .. case.campId)
+        local pc = h.makePC("CampBarPC_" .. case.lang .. "_" .. case.campId, pawn, false)
+        local ctx = { pc = pc, pawn = pawn, currentCamp = case.campId }
+        local view = dashboard.goalConsole(snap, {}, {
+            lang = case.lang,
+            automation = true,
+            campId = case.campId,
+        })
+        panel.show(ctx, { lang = case.lang, content = view })
+        local foundExpected = false
+        for _, s in ipairs(h.activeWidgets()) do
+            local w = s._widget
+            if w._cls:find("TextBlock", 1, true) then
+                local txt = tostring(w._text or "")
+                assert(not txt:find(case.forbid, 1, true),
+                    ("top bar doubled prefix '%s' in '%s'"):format(case.forbid, txt))
+                if txt == case.expectText then
+                    foundExpected = true
+                end
+            end
+        end
+        assert(foundExpected, ("expected top bar camp pill '%s' in %s"):format(case.expectText, case.lang))
+        panel.close(ctx)
+    end
+end)
+
+test("Expedition Pal visibility, missionLabel (GetTeamMissionName + guard/cache/reset), readExpeditions & Card 1 rendering", function()
+    game.resetCaches()
+    local panel = require("industrial_panel")
+    local oldName, oldFindAll, oldStaticFind = FName, FindAllOf, StaticFindObject
+    local function valid() return true end
+    local function asName(v) return { ToString = function() return v end } end
+    local function guid(a, b, c, d) return { A = a, B = b or 0, C = c or 0, D = d or 0 } end
+    local function remoteParam(v) return { get = function() return v end } end
+    local function approxColor(actual, r, g, b)
+        assert(actual ~= nil, "expected color table")
+        assert(math.abs(actual.R - r / 255) < 0.01 and math.abs(actual.G - g / 255) < 0.01 and math.abs(actual.B - b / 255) < 0.01,
+            ("color mismatch: got (%.3f,%.3f,%.3f) expected (%.3f,%.3f,%.3f)"):format(
+                actual.R or -1, actual.G or -1, actual.B or -1, r / 255, g / 255, b / 255))
+    end
+    local function boxesOverlap(a, b)
+        return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+    end
+
+    local okRun, errRun = pcall(function()
+        FName = asName
+        local missionCalls = 0
+        local missionNames = {
+            Mission_ForestCave = "森林洞穴远征",
+        }
+        local palNames = {
+            Anubis = "阿努比斯",
+            JetDragon = "空涡龙",
+        }
+        local tribeMap = {
+            [42] = "Anubis",
+            [99] = "JetDragon",
+        }
+        local nowTicks = (os.time() + 62135596800) * 10000000
+        local startTicks = nowTicks - 300 * 10000000
+        local completeTicks = nowTicks + 900 * 10000000
+
+        local uiUtil = {
+            IsValid = valid,
+            GetTeamMissionName = function(_, _, fname, out)
+                missionCalls = missionCalls + 1
+                local key = fname:ToString()
+                if missionNames[key] then
+                    out.OutMissionName = asName(missionNames[key])
+                end
+            end,
+            GetDisplayNickName = function(_, _, fname, _, out)
+                local key = fname:ToString()
+                if palNames[key] then
+                    out.OutNickName = asName(palNames[key])
+                end
+            end,
+        }
+        local palUtil = {
+            IsValid = valid,
+            GetCharacterIDFromTribeID = function(_, tid)
+                return asName(tribeMap[tid] or "None")
+            end,
+            GetItemRecipeDataTableAccess = function() return { IsValid = valid } end,
+        }
+        local mathLib = {
+            IsValid = valid,
+            UtcNow = function() return { Ticks = nowTicks } end,
+        }
+        local masterDataUtil = {
+            IsValid = valid,
+            GetItemRecipeDataTableAccess = function() return { IsValid = valid } end,
+        }
+        StaticFindObject = function(path)
+            if path == "/Script/Pal.Default__PalUIUtility" then return uiUtil end
+            if path == "/Script/Pal.Default__PalUtility" then return palUtil end
+            if path == "/Script/Pal.Default__PalMasterDataTablesUtility" then return masterDataUtil end
+            if path == "/Script/Engine.Default__KismetMathLibrary" then return mathLib end
+            return nil
+        end
+
+        -- 1. game.missionLabel: invalid-PC guard, GetTeamMissionName, cache, and resetCaches
+        local invalidCtx = { pc = { IsValid = function() return false end } }
+        equal(game.missionLabel(invalidCtx, "Mission_ForestCave"), "Mission_ForestCave")
+        equal(game.missionLabel({}, "Mission_ForestCave"), "Mission_ForestCave")
+        equal(missionCalls, 0)
+
+        local validCtx = { pc = { IsValid = valid } }
+        equal(game.missionLabel(validCtx, "Mission_ForestCave"), "森林洞穴远征")
+        equal(missionCalls, 1)
+        equal(game.missionLabel(validCtx, "Mission_ForestCave"), "森林洞穴远征")
+        equal(missionCalls, 1) -- served from missionLabelCache
+
+        missionNames.Mission_ForestCave = "森林洞穴远征(刷新)"
+        game.resetCaches()
+        equal(game.missionLabel(validCtx, "Mission_ForestCave"), "森林洞穴远征(刷新)")
+        equal(missionCalls, 2)
+
+        -- 2. readExpeditions via game.snapshot: AssignedInfo.RepInfoArray.Items, NickName + GetCharacterIDFromTribeID fallback,
+        --    MissionStartDateTime/MissionCompleteDateTime -> remainSeconds/progress, zero raw UObjects retained
+        local guildGuid = guid(910)
+        local campGuid = guid(11)
+        local expGuid = guid(201)
+        local baseModel = {
+            IsValid = valid,
+            IsAvailable = valid,
+            GetGroupIdBelongTo = function() return guildGuid end,
+            GetBaseCampName = function() return asName("矿场据点") end,
+            GetTransform = function() return { Translation = { X = -167230, Y = 96430, Z = 100 } } end,
+        }
+        local repItems = {
+            remoteParam({ IndividualInfo = { NickName = asName(" 小火狐 "), Strength = 1200, TribeId = 42 } }),
+            { IndividualInfo = { NickName = asName(""), Strength = 2500, TribeId = 42 } },
+            { IndividualInfo = { NickName = asName("None"), Strength = 3300, TribeId = 99 } },
+        }
+        local expModel = {
+            IsValid = valid,
+            GetBaseCampIdBelongTo = function() return campGuid end,
+            GetInstanceId = function() return expGuid end,
+            GetModelInstanceId = function() return expGuid end,
+            State = 2,
+            TargetMissionId = asName("Mission_ForestCave"),
+            AssignedInfo = {
+                IsValid = valid,
+                RepInfoArray = { Items = repItems },
+            },
+            MissionStartDateTime = { Ticks = startTicks },
+            MissionCompleteDateTime = { Ticks = completeTicks },
+        }
+        local snapCtx = {
+            pc = { IsValid = valid },
+            guild = game.guid(guildGuid),
+            playerState = {
+                GuildBelongTo = { BaseCampIds = { campGuid } },
+                GetTechnologyData = function() return { IsValid = valid } end,
+            },
+            baseManager = {
+                TryGetModel = function(_, _, res) res.OutModel = baseModel; return true end,
+            },
+            mapManager = {
+                FindConcreteModel = function(_, id) return id.A == 201 and expModel or nil end,
+                FindModel = function() return { IsValid = valid } end,
+            },
+        }
+        FindAllOf = function(cls)
+            if cls == "PalMapObjectCharacterTeamMissionModel" then return { expModel } end
+            return {}
+        end
+
+        local snap = game.snapshot(snapCtx)
+        equal(#snap.camps, 1)
+        equal(snap.camps[1].mapX, -134)
+        equal(snap.camps[1].mapY, -94)
+        equal(#snap.expeditions, 1)
+        local exp = snap.expeditions[1]
+        equal(exp.state, 2)
+        equal(exp.targetMissionId, "Mission_ForestCave")
+        equal(exp.assignedCount, 3)
+        equal(exp.totalStrength, 7000)
+        equal(#exp.assignedPals, 3)
+        equal(exp.assignedPals[1], "小火狐")
+        equal(exp.assignedPals[2], "阿努比斯")
+        equal(exp.assignedPals[3], "空涡龙")
+        for _, palName in ipairs(exp.assignedPals) do
+            equal(type(palName), "string") -- zero raw UObjects retained in assignedPals
+        end
+        equal(exp.totalSeconds, 1200)
+        equal(exp.remainSeconds, 900)
+        assert(type(exp.progress) == "number" and math.abs(exp.progress - 0.25) < 0.001,
+            "expected progress ~0.25, got " .. tostring(exp.progress))
+        equal(exp.AssignedInfo, nil)
+        equal(exp.MissionStartDateTime, nil)
+        equal(exp.MissionCompleteDateTime, nil)
+
+        -- 3. Card 1 renders kind == "expedition" rows: expState == 2 cyan, expState == 3 amber, NO fake SAN
+        for _, lang in ipairs({ "zh-CN", "en-US" }) do
+            local en = lang == "en-US"
+            local h = newPanelHarness()
+            local pawn = h.makePawn("ExpCardPawn_" .. lang)
+            local pc = h.makePC("ExpCardPC_" .. lang, pawn, false)
+            local uiCtx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+            local uiSnap = {
+                camps = { { id = "c1", name = en and "Mine Base" or "矿场据点", mapX = -134, mapY = -94, stock = {} } },
+                campById = { c1 = { id = "c1", name = en and "Mine Base" or "矿场据点", mapX = -134, mapY = -94, stock = {} } },
+                stock = {}, pending = {}, queued = {}, buffered = {}, inTransit = {},
+                unknownPending = {}, manualReview = {}, stations = {}, stationIds = {}, recipes = {},
+            }
+            local view = dashboard.goalConsole(uiSnap, {}, {
+                lang = lang,
+                automation = true,
+                campId = "c1",
+                dispatchedPals = {
+                    {
+                        kind = "expedition",
+                        expState = 2,
+                        name = en and "Fox +2" or "小火狐 等3只",
+                        target = en and "Forest Cave" or "森林洞穴远征",
+                        stateLabel = en and "15m left" or "剩余15分",
+                        sanity = 99, -- must NEVER display fake SAN for expedition rows
+                    },
+                    {
+                        kind = "expedition",
+                        expState = 3,
+                        name = en and "Anubis +1" or "阿努比斯 等2只",
+                        target = en and "Volcano Cavern" or "火山洞窟远征",
+                        stateLabel = en and "Claim Rewards" or "待领奖",
+                        sanity = 80, -- must NEVER display fake SAN for expedition rows
+                    },
+                    {
+                        kind = "work",
+                        name = en and "Jormuntide" or "腾炎龙",
+                        target = en and "Furnace" or "电气炉",
+                        suitLabel = en and "Kindling" or "生火",
+                        rank = 4,
+                        sanity = 88,
+                        stateLabel = en and "Working" or "作业中",
+                    },
+                },
+            })
+            panel.show(uiCtx, { lang = lang, content = view })
+            local card1Labels = {}
+            local foundExp2Stripe, foundExp3Stripe = false, false
+            local foundExp2Status, foundExp3Status = false, false
+            local foundWorkSan = false
+            for _, s in ipairs(h.activeWidgets()) do
+                local w = s._widget
+                if s.x >= 1110 and s.x + s.w <= 1680 and s.y >= 370 and s.y <= 500 then
+                    if w._cls:find("Border", 1, true) and s.x == 1112 and s.w == 4 and s.h == 38 then
+                        if s.y == 374 then
+                            approxColor(w._brushColor, 76, 224, 246) -- palette.accent (cyan)
+                            foundExp2Stripe = true
+                        elseif s.y == 415 then
+                            approxColor(w._brushColor, 255, 204, 108) -- palette.warning (amber)
+                            foundExp3Stripe = true
+                        end
+                    elseif w._cls:find("TextBlock", 1, true) then
+                        local txt = tostring(w._text or "")
+                        for _, o in ipairs(card1Labels) do
+                            assert(not boxesOverlap(s, o),
+                                ("card1:%s overlapping labels '%s' / '%s'"):format(lang, txt, tostring(o._widget._text)))
+                        end
+                        card1Labels[#card1Labels + 1] = s
+                        if s.y >= 374 and s.y < 415 then
+                            assert(not txt:find("SAN", 1, true), "expState=2 row must NOT render fake SAN: " .. txt)
+                            if s.x == 1502 then
+                                approxColor(w._color.SpecifiedColor, 76, 224, 246)
+                                foundExp2Status = true
+                            end
+                        elseif s.y >= 415 and s.y < 456 then
+                            assert(not txt:find("SAN", 1, true), "expState=3 row must NOT render fake SAN: " .. txt)
+                            if s.x == 1502 then
+                                approxColor(w._color.SpecifiedColor, 255, 204, 108)
+                                foundExp3Status = true
+                            end
+                        elseif s.y >= 456 and s.y < 497 and s.x == 1502 then
+                            assert(txt:find("SAN 88%%", 1) ~= nil, "normal work row should still render SAN 88%")
+                            foundWorkSan = true
+                        end
+                    end
+                end
+            end
+            assert(foundExp2Stripe and foundExp2Status, "expState=2 cyan stripe & status must render in " .. lang)
+            assert(foundExp3Stripe and foundExp3Status, "expState=3 amber stripe & status must render in " .. lang)
+            assert(foundWorkSan, "normal worker SAN must render in " .. lang)
+            panel.close(uiCtx)
+        end
+    end)
+
+    FName, FindAllOf, StaticFindObject = oldName, oldFindAll, oldStaticFind
+    game.resetCaches()
+    if not okRun then error(errRun, 0) end
+end)
+
+test("Healthy-vs-blocked goalMod.evaluate and Card 2 Red (error) vs Amber (warn) rendering in zh-CN & en-US", function()
+    local goalMod = require("industrial_goal")
+    local panel = require("industrial_panel")
+    local function approxColor(actual, r, g, b)
+        assert(actual ~= nil, "expected color table")
+        assert(math.abs(actual.R - r / 255) < 0.01 and math.abs(actual.G - g / 255) < 0.01 and math.abs(actual.B - b / 255) < 0.01,
+            ("color mismatch: got (%.3f,%.3f,%.3f) expected (%.3f,%.3f,%.3f)"):format(
+                actual.R or -1, actual.G or -1, actual.B or -1, r / 255, g / 255, b / 255))
+    end
+    local function boxesOverlap(a, b)
+        return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+    end
+
+    -- 1. goalMod.evaluate keeps prerequisite, pending > 0 (non-hard-fault), and paused access as "running" (never "blocked")
+    local snap = {
+        camps = { { id = "c1", name = "Main", stock = { Ingot = 0, Nail = 0, Cement = 0, Circuit = 0 } } },
+        campById = { c1 = { id = "c1", name = "Main", stock = { Ingot = 0, Nail = 0, Cement = 0, Circuit = 0 } } },
+        stock = { Ingot = 0, Nail = 0, Cement = 0, Circuit = 0 },
+        pending = { Ingot = 0, Nail = 10, Cement = 0, Circuit = 5 },
+        stations = {},
+        recipes = {},
+    }
+    local goals = {
+        { id = "*:Ingot", campId = "*", itemId = "Ingot", target = 20, enabled = true },
+        { id = "*:Nail", campId = "*", itemId = "Nail", target = 20, enabled = true },
+        { id = "*:Cement", campId = "*", itemId = "Cement", target = 20, enabled = true },
+        { id = "*:Circuit", campId = "*", itemId = "Circuit", target = 20, enabled = true },
+    }
+    local runtime = goalMod.newRuntimeState()
+    runtime.goalDiagnostics = {
+        ["*:Ingot"] = { code = "prerequisite", detail = "Mining Ore" },
+        ["*:Nail"] = { code = "materials", detail = "Short of Ingot while 10 already queued" },
+        ["*:Cement"] = { code = "access", detail = "Automation paused" },
+        ["*:Circuit"] = { code = "energy", detail = "Furnace has no power" },
+    }
+
+    local pausedRes = goalMod.evaluate(snap, goals, runtime, { automation = false })
+    equal(pausedRes.rows[1].state, "running") -- prerequisite -> never blocked
+    equal(pausedRes.rows[2].state, "running") -- pending > 0 + non-hard-fault -> never blocked
+    equal(pausedRes.rows[3].state, "running") -- paused access -> never blocked
+    equal(pausedRes.rows[4].state, "blocked") -- pending > 0 + hard runtime fault (energy) -> blocked
+
+    -- With automation = true, access with pending == 0 becomes blocked; prerequisite & pending non-hard-fault stay running
+    local activeRes = goalMod.evaluate(snap, goals, runtime, { automation = true })
+    equal(activeRes.rows[1].state, "running")
+    equal(activeRes.rows[2].state, "running")
+    equal(activeRes.rows[3].state, "blocked")
+    equal(activeRes.rows[4].state, "blocked")
+
+    -- 2. Card 2 renders severity == "warn" in amber and severity == "error" in red with zero overlap in zh-CN & en-US
+    for _, lang in ipairs({ "zh-CN", "en-US" }) do
+        local en = lang == "en-US"
+        local h = newPanelHarness()
+        local pawn = h.makePawn("Card2Pawn_" .. lang)
+        local pc = h.makePC("Card2PC_" .. lang, pawn, false)
+        local ctx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+
+        -- 2a. Warn-only Card 2 -> amber frame, amber title, amber stripe & warnBg button
+        local warnView = dashboard.goalConsole(snap, {}, {
+            lang = lang,
+            automation = false,
+            campId = "c1",
+            needsReview = false,
+            exceptions = {
+                {
+                    code = "access",
+                    severity = "warn",
+                    title = en and "Paused" or "自动运行已暂停",
+                    detail = en and "Resume auto-run to continue" or "恢复自动运行后继续派单",
+                },
+            },
+        })
+        panel.show(ctx, { lang = lang, content = warnView })
+        local foundAmberCardBorder, foundAmberTitle, foundAmberStripe, foundWarnBgBtn = false, false, false, false
+        local warnLabels, warnInteractives = {}, {}
+        for _, s in ipairs(h.activeWidgets()) do
+            local w = s._widget
+            if s.x >= 1090 and s.x + s.w <= 1695 and s.y >= 618 and s.y <= 920 then
+                if w._cls:find("Border", 1, true) then
+                    if s.x == 1092 and s.y == 620 and s.w == 600 and s.h == 296 then
+                        approxColor(w._brushColor, 255, 204, 108) -- palette.warning (amber)
+                        foundAmberCardBorder = true
+                    elseif s.x == 1112 and s.y == 680 and s.w == 4 and s.h == 40 then
+                        approxColor(w._brushColor, 255, 204, 108)
+                        foundAmberStripe = true
+                    end
+                elseif w._cls:find("Button", 1, true) then
+                    for _, o in ipairs(warnInteractives) do
+                        assert(not boxesOverlap(s, o), "card2_warn:" .. lang .. " overlapping buttons")
+                    end
+                    warnInteractives[#warnInteractives + 1] = s
+                    if s.x == 1112 and s.y == 680 and s.w == 560 and s.h == 40 then
+                        approxColor(w._bgColor, 62, 46, 30) -- palette.warnBg
+                        foundWarnBgBtn = true
+                    end
+                elseif w._cls:find("TextBlock", 1, true) then
+                    for _, o in ipairs(warnLabels) do
+                        assert(not boxesOverlap(s, o), "card2_warn:" .. lang .. " overlapping labels")
+                    end
+                    warnLabels[#warnLabels + 1] = s
+                    if s.x == 1112 and s.y == 634 then
+                        approxColor(w._color.SpecifiedColor, 255, 204, 108)
+                        foundAmberTitle = true
+                    end
+                end
+            end
+        end
+        assert(foundAmberCardBorder and foundAmberTitle and foundAmberStripe and foundWarnBgBtn,
+            "card2_warn:" .. lang .. " must render amber card/title/stripe/warnBg")
+
+        -- 2b. Mixed error + warn Card 2 -> red card frame & title; row 1 red (error), row 2 amber (warn), zero overlap
+        local mixedView = dashboard.goalConsole(snap, {}, {
+            lang = lang,
+            automation = true,
+            campId = "c1",
+            needsReview = false,
+            exceptions = {
+                {
+                    code = "energy",
+                    severity = "error",
+                    title = en and "No Power" or "设备缺电",
+                    detail = en and "Electric Furnace waiting for generator" or "电气炉等待发电帕鲁供电",
+                },
+                {
+                    code = "busy",
+                    severity = "warn",
+                    title = en and "Station Busy" or "工位繁忙",
+                    detail = en and "Waiting for current batch to finish" or "等待当前批次完成后自动续单",
+                },
+            },
+        })
+        panel.show(ctx, { lang = lang, content = mixedView })
+        local foundRedCardBorder, foundRedTitle = false, false
+        local foundErrRowStripe, foundErrRowBtn, foundErrRowTitle = false, false, false
+        local foundWarnRowStripe, foundWarnRowBtn, foundWarnRowTitle = false, false, false
+        local mixLabels, mixInteractives = {}, {}
+        for _, s in ipairs(h.activeWidgets()) do
+            local w = s._widget
+            if s.x >= 1090 and s.x + s.w <= 1695 and s.y >= 618 and s.y <= 920 then
+                if w._cls:find("Border", 1, true) then
+                    if s.x == 1092 and s.y == 620 and s.w == 600 and s.h == 296 then
+                        approxColor(w._brushColor, 250, 71, 82) -- palette.danger (red)
+                        foundRedCardBorder = true
+                    elseif s.x == 1112 and s.y == 680 and s.w == 4 and s.h == 40 then
+                        approxColor(w._brushColor, 250, 71, 82) -- error stripe red
+                        foundErrRowStripe = true
+                    elseif s.x == 1112 and s.y == 726 and s.w == 4 and s.h == 40 then
+                        approxColor(w._brushColor, 255, 204, 108) -- warn stripe amber
+                        foundWarnRowStripe = true
+                    end
+                elseif w._cls:find("Button", 1, true) then
+                    for _, o in ipairs(mixInteractives) do
+                        assert(not boxesOverlap(s, o), "card2_mixed:" .. lang .. " overlapping buttons")
+                    end
+                    mixInteractives[#mixInteractives + 1] = s
+                    if s.x == 1112 and s.y == 680 and s.w == 560 and s.h == 40 then
+                        approxColor(w._bgColor, 61, 13, 20) -- palette.dangerBg
+                        foundErrRowBtn = true
+                    elseif s.x == 1112 and s.y == 726 and s.w == 560 and s.h == 40 then
+                        approxColor(w._bgColor, 62, 46, 30) -- palette.warnBg
+                        foundWarnRowBtn = true
+                    end
+                elseif w._cls:find("TextBlock", 1, true) then
+                    for _, o in ipairs(mixLabels) do
+                        assert(not boxesOverlap(s, o),
+                            ("card2_mixed:%s overlapping labels '%s' / '%s'"):format(lang, tostring(w._text), tostring(o._widget._text)))
+                    end
+                    mixLabels[#mixLabels + 1] = s
+                    if s.x == 1112 and s.y == 634 then
+                        approxColor(w._color.SpecifiedColor, 250, 71, 82)
+                        foundRedTitle = true
+                    elseif s.x == 1126 and s.y == 689 then
+                        approxColor(w._color.SpecifiedColor, 250, 71, 82)
+                        foundErrRowTitle = true
+                    elseif s.x == 1126 and s.y == 735 then
+                        approxColor(w._color.SpecifiedColor, 255, 204, 108)
+                        foundWarnRowTitle = true
+                    end
+                end
+            end
+        end
+        assert(foundRedCardBorder and foundRedTitle, "card2_mixed:" .. lang .. " must render red frame & title")
+        assert(foundErrRowStripe and foundErrRowBtn and foundErrRowTitle, "card2_mixed:" .. lang .. " error row must be red")
+        assert(foundWarnRowStripe and foundWarnRowBtn and foundWarnRowTitle, "card2_mixed:" .. lang .. " warn row must be amber")
+
+        -- Steady-state redraw: 0 ClearChildren, 0 StaticConstructObject, 0 StaticFindObject
+        h.resetCounts()
+        panel.show(ctx, { lang = lang, content = mixedView })
+        equal(h.counts.clearChildren, 0)
+        equal(h.counts.staticConstruct, 0)
+        equal(h.counts.staticFind, 0)
+
+        panel.close(ctx)
+    end
+end)
+
+test("6-tier UTF-8 tolerant search (goalMod.normalizeSearchQuery & goalMod.scoreSearchMatch)", function()
+    local goalMod = require("industrial_goal")
+
+    -- normalizeSearchQuery checks
+    local qPunct = goalMod.normalizeSearchQuery("钉子'")
+    equal(qPunct.rawEmpty, false)
+    equal(qPunct.compact, "钉子")
+    equal(qPunct.cjkCore, "钉子")
+
+    local qSpaced = goalMod.normalizeSearchQuery("金属 锭")
+    equal(qSpaced.compact, "金属锭")
+    equal(#qSpaced.tokens, 2)
+
+    local qMixed = goalMod.normalizeSearchQuery("钉子abc")
+    equal(qMixed.compact, "钉子abc")
+    equal(qMixed.cjkCore, "钉子")
+
+    local qEmpty = goalMod.normalizeSearchQuery("   ")
+    equal(qEmpty.rawEmpty, true)
+    equal(goalMod.scoreSearchMatch(qEmpty, "钉子", "Nail"), 1)
+
+    -- Tier 1: Exact (100) after punctuation/space normalization
+    equal(goalMod.scoreSearchMatch("钉子'", "钉子", "Nail"), 100)
+    equal(goalMod.scoreSearchMatch("金属 锭", "金属锭", "CopperIngot"), 100)
+    equal(goalMod.scoreSearchMatch(qPunct, "钉子", "Nail"), 100) -- pre-normalized query table
+
+    -- Tier 2: Prefix (80) & Tier 3: Substring (60) & Tier 4: Multi-token AND (50)
+    equal(goalMod.scoreSearchMatch("金属", "金属锭", "CopperIngot"), 80)
+    equal(goalMod.scoreSearchMatch("属锭", "金属锭", "CopperIngot"), 60)
+    equal(goalMod.scoreSearchMatch("锭 金属", "金属锭", "CopperIngot"), 50)
+
+    -- Tier 5a: CJK-core exact (48) / substring (45) with IME/ASCII noise
+    equal(goalMod.scoreSearchMatch("钉子abc", "钉子", "Nail"), 48)
+    equal(goalMod.scoreSearchMatch("金属abc", "金属锭", "CopperIngot"), 45)
+
+    -- Tier 5b: Ordered UTF-8 subsequence (35)
+    equal(goalMod.scoreSearchMatch("金锭", "金属锭", "CopperIngot"), 35)
+
+    -- Tier 6: CJK bigram / >=50% char overlap fallback (>0, in 10..29)
+    local t6Score = goalMod.scoreSearchMatch("钉子啊", "钉子", "Nail")
+    assert(t6Score > 0 and t6Score >= 10 and t6Score <= 29,
+        "expected Tier 6 score in 10..29 for '钉子啊' on '钉子', got " .. tostring(t6Score))
+
+    -- Unrelated query -> 0
+    equal(goalMod.scoreSearchMatch("水泥", "钉子", "Nail"), 0)
+
+    -- Invalid UTF-8 bytes -> never crashes, degrades cleanly to ASCII fallback
+    local okBad1, normBad = pcall(goalMod.normalizeSearchQuery, "\255\254\128")
+    assert(okBad1 and type(normBad) == "table", "invalid UTF-8 bytes must not crash normalizeSearchQuery")
+    local okBad2, scoreBad = pcall(goalMod.scoreSearchMatch, "\255\254\128", "钉子", "Nail")
+    assert(okBad2 and scoreBad == 1, "invalid UTF-8 bytes with empty normalized query must fall back to default candidates (score 1)")
+    local okBad3, scoreAsciiFallback = pcall(goalMod.scoreSearchMatch, "ingot\255", "金属锭", "CopperIngot")
+    assert(okBad3 and scoreAsciiFallback == 60, "ASCII fallback on malformed UTF-8 should match CopperIngot substring")
+end)
+
+test("Pure-Lua panel.isSearchBoxActive() transitions cleanly across focus/blur/modal/close with 0 UObject / StaticFindObject calls", function()
+    local panel = require("industrial_panel")
+    local h = newPanelHarness()
+    local pawn = h.makePawn("SearchFocusPawn")
+    local pc = h.makePC("SearchFocusPC", pawn, false)
+    local ctx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+    local snap = {
+        camps = { { id = "c1", name = "主基地", stock = {} } },
+        campById = { c1 = { id = "c1", name = "主基地", stock = {} } },
+        stock = {}, pending = {}, queued = {}, buffered = {}, inTransit = {},
+        unknownPending = {}, manualReview = {}, stations = {}, stationIds = {}, recipes = {},
+    }
+    local baseView = dashboard.goalConsole(snap, {}, { lang = "zh-CN", automation = true, campId = "c1" })
+
+    local uobjCalls = 0
+    local function assertPureLuaQuery(expected, label)
+        h.resetCounts()
+        uobjCalls = 0
+        local oldSF, oldFA, oldFF, oldSC = StaticFindObject, FindAllOf, FindFirstOf, StaticConstructObject
+        StaticFindObject = function() error("StaticFindObject called inside isSearchBoxActive (" .. label .. ")") end
+        FindAllOf = function() error("FindAllOf called inside isSearchBoxActive (" .. label .. ")") end
+        FindFirstOf = function() error("FindFirstOf called inside isSearchBoxActive (" .. label .. ")") end
+        StaticConstructObject = function() error("StaticConstructObject called inside isSearchBoxActive (" .. label .. ")") end
+        local ok, got = pcall(panel.isSearchBoxActive)
+        StaticFindObject, FindAllOf, FindFirstOf, StaticConstructObject = oldSF, oldFA, oldFF, oldSC
+        assert(ok, "isSearchBoxActive threw during " .. label .. ": " .. tostring(got))
+        equal(got, expected)
+        equal(h.counts.staticFind, 0)
+        equal(h.counts.staticConstruct, 0)
+        equal(h.counts.getAllWidgetsOfClass, 0)
+        equal(h.counts.slotAsCanvasSlot, 0)
+        equal(uobjCalls, 0)
+    end
+
+    -- 1. Panel closed -> false
+    assertPureLuaQuery(false, "closed_initial")
+
+    -- 2. Panel opened (search box not focused) -> false
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
+    -- Instrument all EditableTextBox HasKeyboardFocus methods to catch any stray UObject call
+    for _, s in ipairs(h.activeWidgets()) do
+        local w = s._widget
+        if w._cls:find("EditableTextBox", 1, true) then
+            local origHasFocus = w.HasKeyboardFocus
+            w.HasKeyboardFocus = function(self)
+                uobjCalls = uobjCalls + 1
+                return origHasFocus(self)
+            end
+        end
+    end
+    assertPureLuaQuery(false, "open_unfocused")
+
+    -- 3. focusSearch -> true
+    equal(panel.focusSearch(ctx), true)
+    assertPureLuaQuery(true, "after_focusSearch")
+
+    -- 4. focusTarget -> false
+    equal(panel.focusTarget(ctx), true)
+    assertPureLuaQuery(false, "after_focusTarget")
+
+    -- 5. focusSearch -> true, then clearTextFocus -> false
+    equal(panel.focusSearch(ctx), true)
+    assertPureLuaQuery(true, "refocus_before_clear")
+    panel.clearTextFocus(ctx)
+    assertPureLuaQuery(false, "after_clearTextFocus")
+
+    -- 6. focusSearch -> true, then modalOverlayActive via reviewModal -> false (even if focusSearch is called while modal is up)
+    equal(panel.focusSearch(ctx), true)
+    assertPureLuaQuery(true, "refocus_before_modal")
+    local modalView = dashboard.goalConsole(snap, {}, {
+        lang = "zh-CN",
+        automation = false,
+        campId = "c1",
+        needsReview = true,
+        reviewModal = { canAcknowledge = true, items = {} },
+    })
+    panel.show(ctx, { lang = "zh-CN", content = modalView })
+    assertPureLuaQuery(false, "during_modalOverlayActive")
+    panel.focusSearch(ctx)
+    assertPureLuaQuery(false, "focusSearch_during_modalOverlayActive")
+
+    -- 7. Dismiss modal -> resyncs live Slate focus (true), clearTextFocus -> false, refocus -> true, close -> false
+    panel.show(ctx, { lang = "zh-CN", content = baseView })
+    assertPureLuaQuery(true, "after_modal_closed_resyncs_focus")
+    panel.clearTextFocus(ctx)
+    assertPureLuaQuery(false, "after_modal_closed_and_cleared")
+    equal(panel.focusSearch(ctx), true)
+    assertPureLuaQuery(true, "refocus_before_close")
+    panel.close(ctx)
+    assertPureLuaQuery(false, "after_close")
+end)
+
+test("Review fixes: live FDateTime Subtract_DateTimeDateTime countdown, punctuation-only query fallback, and infinity coord guard", function()
+    local goalMod = require("industrial_goal")
+    -- 1. Punctuation-only queries return score 1 (default candidates) instead of empty list
+    equal(goalMod.scoreSearchMatch("'", "钉子", "MachineParts"), 1)
+    equal(goalMod.scoreSearchMatch("，。", "钉子", "MachineParts"), 1)
+    equal(goalMod.scoreSearchMatch(" - ", "金属锭", "CopperIngot"), 1)
+
+    -- 2. worldToMapCoords rejects +/-infinity cleanly
+    local ix, iy = game.worldToMapCoords(math.huge, 0)
+    equal(ix, nil)
+    equal(iy, nil)
+    local nx, ny = game.worldToMapCoords(0, -math.huge)
+    equal(nx, nil)
+    equal(ny, nil)
+
+    -- 3. Live UE5 FDateTime (opaque struct with NO .Ticks field) via UKismetMathLibrary::Subtract_DateTimeDateTime + GetTotalSeconds
+    local savedFindAll, savedStaticFind = _G.FindAllOf, _G.StaticFindObject
+    local savedFName = _G.FName
+    local okRun, errRun = pcall(function()
+        game.resetCaches()
+        local valid = function() return true end
+        local campGuid = { A = 0x11111111, B = 0x22222222, C = 0x33333333, D = 0x44444444 }
+        local expGuid = { A = 0x55555555, B = 0x66666666, C = 0x77777777, D = 0x88888888 }
+        local guildGuid = { A = 1, B = 1, C = 1, D = 1 }
+        local startOpaque = { _sec = 1000 } -- intentionally NO .Ticks field!
+        local completeOpaque = { _sec = 2200 } -- 1200s total
+        local utcNowBad = { _sec = 1000 + 28800 } -- simulate timezone offset (+8h) out of window -> triggers Now() fallback
+        local localNowGood = { _sec = 1480 } -- 480s elapsed, 720s remaining -> 40% progress
+        local mathLib = {
+            IsValid = valid,
+            UtcNow = function() return utcNowBad end,
+            Now = function() return localNowGood end,
+            Subtract_DateTimeDateTime = function(_, a, b) return { _diff = (a._sec or 0) - (b._sec or 0) } end,
+            GetTotalSeconds = function(_, span) return span._diff end,
+        }
+        local campModel = {
+            IsValid = valid,
+            IsAvailable = valid,
+            GetGroupIdBelongTo = function() return guildGuid end,
+            GetId = function() return campGuid end,
+            GetBaseCampName = function() return { ToString = function() return "BaseCamp" end } end,
+            GetTransform = function() return { Translation = { X = -167230, Y = 96430, Z = 100 } } end,
+            ModuleMap = {},
+        }
+        local expModel = {
+            IsValid = valid,
+            bDisposed = false,
+            GetBaseCampIdBelongTo = function() return campGuid end,
+            GetInstanceId = function() return expGuid end,
+            GetModelInstanceId = function() return expGuid end,
+            State = 2,
+            TargetMissionId = { ToString = function() return "DUNGEON_GRASS" end },
+            MissionStartDateTime = startOpaque,
+            MissionCompleteDateTime = completeOpaque,
+            AssignedInfo = {
+                IsValid = valid,
+                RepInfoArray = { Items = {} },
+            },
+        }
+        local palUtil = {
+            IsValid = valid,
+            GetItemIDManager = function() return { IsValid = valid } end,
+            GetMasterDataTableAccess_ItemRecipe = function() return nil end,
+        }
+        local masterUtil = {
+            IsValid = valid,
+            GetItemRecipeDataTableAccess = function()
+                return { IsValid = valid, GetRowNames = function() return {} end }
+            end,
+        }
+        _G.FName = function(s) return { ToString = function() return tostring(s) end } end
+        _G.StaticFindObject = function(path)
+            if path == "/Script/Engine.Default__KismetMathLibrary" then return mathLib end
+            if path == "/Script/Pal.Default__PalUtility" then return palUtil end
+            if path == "/Script/Pal.Default__PalMasterDataTablesUtility" then return masterUtil end
+            return nil
+        end
+        _G.FindAllOf = function(cls)
+            if cls == "PalMapObjectCharacterTeamMissionModel" then return { expModel } end
+            return {}
+        end
+        local snap = game.snapshot({
+            pc = { IsValid = valid },
+            guild = game.guid(guildGuid),
+            playerState = {
+                GuildBelongTo = { BaseCampIds = { campGuid } },
+                GetTechnologyData = function() return { IsValid = valid } end,
+            },
+            baseManager = {
+                TryGetModel = function(_, _, res) res.OutModel = campModel; return true end,
+            },
+            mapManager = {
+                FindConcreteModel = function(_, id) return id.A == 0x55555555 and expModel or nil end,
+                FindModel = function() return { IsValid = valid } end,
+            },
+        })
+        equal(#snap.expeditions, 1)
+        local e = snap.expeditions[1]
+        equal(e.totalSeconds, 1200)
+        equal(e.remainSeconds, 720)
+        assert(math.abs((e.progress or 0) - 0.4) < 1e-6, "expected 0.4 progress via Subtract_DateTimeDateTime + Now() fallback")
+    end)
+    _G.FindAllOf, _G.StaticFindObject, _G.FName = savedFindAll, savedStaticFind, savedFName
+    game.resetCaches()
+    assert(okRun, errRun)
+end)
+
 assert(loadfile("PalIndustrialController/Scripts/main.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_config.lua"))
+assert(loadfile("PalIndustrialController/Scripts/industrial_dashboard.lua"))
+assert(loadfile("PalIndustrialController/Scripts/industrial_game.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_goal.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_i18n.lua"))
-assert(loadfile("PalIndustrialController/Scripts/industrial_forecast.lua"))
-assert(loadfile("PalIndustrialController/Scripts/industrial_workforce_opt.lua"))
-assert(loadfile("PalIndustrialController/Scripts/industrial_simulator.lua"))
-assert(loadfile("PalIndustrialController/Scripts/industrial_blueprint.lua"))
-assert(loadfile("PalIndustrialController/Scripts/industrial_api.lua"))
+assert(loadfile("PalIndustrialController/Scripts/industrial_journal.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_panel.lua"))
+assert(loadfile("PalIndustrialController/Scripts/industrial_planner.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_workforce.lua"))
-assert(loadfile("PalIndustrialController/Scripts/industrial_dashboard.lua"))
+assert(loadfile("PalIndustrialController/Scripts/industrial_workforce_opt.lua"))
 print(("%d regression cases passed (%s)"):format(passed, _VERSION))

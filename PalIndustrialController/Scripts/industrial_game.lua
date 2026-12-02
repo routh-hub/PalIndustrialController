@@ -1,12 +1,19 @@
 local M = {}
+local journal = require("industrial_journal")
 
 local ueHelpersOk, UEHelpers = pcall(require, "UEHelpers")
 local scriptCache = {}
 local recipeCache = {}
-local recipeEligibilityCache = { at = 0, byPlayer = nil, map = {} }
+local palLabelCache = {}
+local stationLabelCache = {}
+local missionLabelCache = {}
+local recipeCatalogByOutput
+local recipeCatalogRetryAt
+local recipeEligibilityCache = { at = 0, byPlayer = nil, map = {}, availSig = nil, availCatalog = nil, availMap = nil }
 local stationRecipesCache = { at = 0, byPlayer = nil, byStation = {} }
 local expeditionMissionsCache = { at = 0, byCamp = {} }
-local recipeEligibilityTtlSec = 60
+local recipeCatalogRetryTtlSec = 60
+local recipeEligibilityTtlSec = 300
 local expeditionMissionsTtlSec = 180
 local playerCache = nil
 
@@ -19,7 +26,12 @@ end
 function M.resetCaches()
     scriptCache = {}
     recipeCache = {}
-    recipeEligibilityCache = { at = 0, byPlayer = nil, map = {} }
+    palLabelCache = {}
+    stationLabelCache = {}
+    missionLabelCache = {}
+    recipeCatalogByOutput = nil
+    recipeCatalogRetryAt = nil
+    recipeEligibilityCache = { at = 0, byPlayer = nil, map = {}, availSig = nil, availCatalog = nil, availMap = nil }
     stationRecipesCache = { at = 0, byPlayer = nil, byStation = {} }
     expeditionMissionsCache = { at = 0, byCamp = {} }
     playerCache = nil
@@ -102,6 +114,29 @@ function M.name(value)
     if name and name ~= "" and name ~= "None" then return name end
 end
 
+local function toText(val)
+    if val == nil then return nil end
+    if type(val) == "string" then
+        return val ~= "" and val or nil
+    end
+    local ok, s = pcall(function() return val:ToString() end)
+    if ok and type(s) == "string" and s ~= "" then
+        return s
+    end
+    return nil
+end
+
+function M.worldToMapCoords(worldX, worldY)
+    if type(worldX) ~= "number" or type(worldY) ~= "number"
+        or worldX ~= worldX or worldY ~= worldY
+        or worldX == math.huge or worldX == -math.huge
+        or worldY == math.huge or worldY == -math.huge then
+        return nil, nil
+    end
+    return math.floor((worldY - 158000) / 459 + 0.5),
+           math.floor((worldX + 123888) / 459 + 0.5)
+end
+
 function M.player()
     local pc = M.localPlayerController()
     if not M.valid(pc) or not pc:IsLocalController() then return nil, "请先进入本地世界" end
@@ -143,6 +178,7 @@ end
 local function unpackRecipe(access, id)
     local result = {}
     local row = access:BP_FindRow(FName(id), result)
+    if not row or result.bResult == false then return nil end
     local output = M.name(row.Product_Id)
     local count = row.Product_Count
     if not output or type(count) ~= "number" or count < 1 then return nil end
@@ -150,11 +186,85 @@ local function unpackRecipe(access, id)
     for i = 1, 5 do
         local material = M.name(row["Material" .. i .. "_Id"])
         local units = row["Material" .. i .. "_Count"]
-        if material and units > 0 then
+        if type(units) == "number" and units > 0 then
+            if not material then return nil end
             materials[material] = (materials[material] or 0) + units
         end
     end
     return { id = id, output = output, count = count, materials = materials }
+end
+
+local function unwrapWorkItem(elem)
+    if elem == nil then return nil end
+    if type(elem) == "userdata" or type(elem) == "table" then
+        local ok, getter = pcall(function() return elem.get end)
+        if ok and type(getter) == "function" then
+            local okGet, val = pcall(getter, elem)
+            if okGet then return val end
+        end
+    end
+    return elem
+end
+
+local function recipeRowId(raw)
+    raw = unwrapWorkItem(raw)
+    local id = type(raw) == "string" and raw or M.name(raw)
+    if id and id ~= "" and id ~= "None" then return id end
+end
+
+local function readRecipeCatalog(access, readRecipe, checkpoint)
+    local now = os.time()
+    if recipeCatalogRetryAt and now < recipeCatalogRetryAt or recipeCatalogByOutput and not recipeCatalogRetryAt then
+        return recipeCatalogByOutput
+    end
+    if not access.GetRowNames then return recipeCatalogByOutput end
+    local ok, names = pcall(function() return access:GetRowNames() end)
+    local okLen, count
+    if ok and names then okLen, count = pcall(function() return #names end) end
+    local retryAt = now + recipeCatalogRetryTtlSec
+    if not okLen or type(count) ~= "number" or count <= 0 then
+        recipeCatalogRetryAt = retryAt
+        return recipeCatalogByOutput
+    end
+    local catalog = {}
+    local retry = false
+    if checkpoint then
+        -- Copy the native array into Lua before allowing a frame boundary.
+        local copied = {}
+        for i = 1, count do
+            local okId, id = pcall(function() return recipeRowId(names[i]) end)
+            if not okId then retry = true end
+            copied[i] = id or false
+        end
+        names = copied
+    end
+    for i = 1, count do
+        if checkpoint then checkpoint() end
+        local okId, id
+        if checkpoint then
+            okId, id = true, names[i]
+        else
+            okId, id = pcall(function() return recipeRowId(names[i]) end)
+        end
+        if not okId then
+            retry = true
+        elseif id then
+            local okRow, recipe = pcall(readRecipe, id)
+            if not okRow then
+                retry = true
+            elseif recipe then
+                local output = recipe.output
+                catalog[output] = catalog[output] or {}
+                catalog[output][#catalog[output] + 1] = recipe
+            end
+        end
+    end
+    recipeCatalogRetryAt = retryAt
+    if next(catalog) then
+        recipeCatalogByOutput = catalog
+        if not retry then recipeCatalogRetryAt = nil end
+    end
+    return recipeCatalogByOutput
 end
 
 local function readSlot(slot)
@@ -185,8 +295,9 @@ local function registeredCamp(context, model, camps)
     return camp, key, parent
 end
 
-local function readStorage(context, camps, snapshot)
+local function readStorage(context, camps, snapshot, checkpoint)
     for _, chest in ipairs(FindAllOf("PalMapObjectItemChestModel") or {}) do
+        if checkpoint then checkpoint() end
         local camp = registeredCamp(context, chest, camps)
         if camp then
             local privateOwner = M.guid(chest.PrivateLockPlayerUId)
@@ -282,18 +393,6 @@ local function inferSuitabilityFromProduct(productItem)
         return 8 -- Mining
     end
     return nil
-end
-
-local function unwrapWorkItem(elem)
-    if elem == nil then return nil end
-    if type(elem) == "userdata" or type(elem) == "table" then
-        local ok, getter = pcall(function() return elem.get end)
-        if ok and type(getter) == "function" then
-            local okGet, val = pcall(getter, elem)
-            if okGet then return val end
-        end
-    end
-    return elem
 end
 
 local function readStationRuntime(model, parent, station)
@@ -440,19 +539,26 @@ local function readStationRuntime(model, parent, station)
     end
 end
 
-local function readStations(context, camps, snapshot)
+local function readStations(context, camps, snapshot, checkpoint)
     local utility = findScript("/Script/Pal.Default__PalMasterDataTablesUtility")
     local access = utility:GetItemRecipeDataTableAccess(context.pc)
     if not M.valid(access) then error("配方表还未就绪") end
     local technology = context.playerState:GetTechnologyData()
     if not M.valid(technology) then error("科技列表还未就绪") end
+    local resumeCount = 0
+    local function advance()
+        if checkpoint() then
+            resumeCount = resumeCount + 1
+            if not M.valid(access) or not M.valid(technology) then error("配方或科技列表已失效") end
+        end
+    end
     local eligMap, stationRecMap = nil, nil
     if context and context.playerId ~= nil then
         local now = os.time()
         local eligKey = tostring(context.world or "") .. ":" .. tostring(context.playerId)
         if recipeEligibilityCache.byPlayer ~= eligKey
             or (now - (recipeEligibilityCache.at or 0)) >= recipeEligibilityTtlSec then
-            recipeEligibilityCache = { at = now, byPlayer = eligKey, map = {} }
+            recipeEligibilityCache = { at = now, byPlayer = eligKey, map = {}, availSig = nil, availCatalog = nil, availMap = nil }
             stationRecipesCache = { at = now, byPlayer = eligKey, byStation = {} }
         end
         eligMap = recipeEligibilityCache.map
@@ -460,7 +566,7 @@ local function readStations(context, camps, snapshot)
     end
     local craftable = {}
     local missingRecipes = {}
-    local function recipe(id)
+    local function readRecipe(id)
         if not id or missingRecipes[id] then return nil end
         local cached = recipeCache[id]
         if cached == nil then
@@ -471,48 +577,72 @@ local function readStations(context, camps, snapshot)
             end
             recipeCache[id] = cached
         end
-        snapshot.recipes[id] = cached
         return cached
     end
+    local function recipe(id)
+        local cached = readRecipe(id)
+        if cached then snapshot.recipes[id] = cached end
+        return cached
+    end
+    local function unlocked(id)
+        if eligMap and eligMap[id] ~= nil then return eligMap[id] end
+        local name = FName(id)
+        local allowed = technology:IsUnlockCraftRecipe(name) and not technology:IsDeniedRecipe(name)
+        if eligMap then eligMap[id] = allowed end
+        return allowed
+    end
+    local facilities = {}
     for _, model in ipairs(FindAllOf("PalMapObjectConvertItemModel") or {}) do
+        if checkpoint then advance() end
         local camp, id, parent = registeredCamp(context, model, camps)
         if camp and not snapshot.stationIds[id] then
+            local stationResume = resumeCount
             local station = { id = id, camp = camp.id, recipes = {}, model = model }
             local cachedIds = stationRecMap and stationRecMap[id] or nil
+            local unlockedList
             if cachedIds then
                 for i = 1, #cachedIds do
+                    if checkpoint then advance() end
                     local recipeId = cachedIds[i]
                     if recipe(recipeId) ~= nil then
                         station.recipes[recipeId] = true
+                        facilities[recipeId] = true
                     end
                 end
             else
                 local ids = model.RecipeIds
-                local unlockedList = stationRecMap and {} or nil
+                if checkpoint then
+                    local copied = {}
+                    for i = 1, #ids do copied[i] = M.name(ids[i]) or false end
+                    ids = copied
+                end
+                unlockedList = stationRecMap and {} or nil
                 for i = 1, #ids do
-                    local recipeId = M.name(ids[i])
+                    local recipeId
+                    if checkpoint then
+                        advance()
+                        recipeId = ids[i]
+                    else
+                        recipeId = M.name(ids[i])
+                    end
                     if recipeId then
                         if craftable[recipeId] == nil then
-                            local unlocked
-                            if eligMap and eligMap[recipeId] ~= nil then
-                                unlocked = eligMap[recipeId]
-                            else
-                                local name = FName(recipeId)
-                                unlocked = technology:IsUnlockCraftRecipe(name) and not technology:IsDeniedRecipe(name)
-                                if eligMap then eligMap[recipeId] = unlocked end
-                            end
-                            craftable[recipeId] = unlocked and recipe(recipeId) ~= nil
+                            craftable[recipeId] = unlocked(recipeId) and recipe(recipeId) ~= nil
                         end
                         if craftable[recipeId] then
                             station.recipes[recipeId] = true
+                            facilities[recipeId] = true
                             if unlockedList then unlockedList[#unlockedList + 1] = recipeId end
                         end
                     end
                 end
-                if stationRecMap and unlockedList then
-                    stationRecMap[id] = unlockedList
-                end
             end
+            if stationResume ~= resumeCount then
+                local liveCamp, liveId, liveParent = registeredCamp(context, model, camps)
+                if liveCamp ~= camp or liveId ~= id then error("扫描期间设备已变化") end
+                parent = liveParent
+            end
+            if unlockedList then stationRecMap[id] = unlockedList end
             local current = recipe(M.name(model:GetCurrentRecipeId()))
             local remaining = model:GetRemainCreateNum()
             local outputSlot = model:GetProductSlot()
@@ -540,17 +670,57 @@ local function readStations(context, camps, snapshot)
         end
     end
     table.sort(snapshot.stations, function(a, b) return a.id < b.id end)
+    snapshot.recipeCatalogByOutput = readRecipeCatalog(access, readRecipe, checkpoint and advance)
+    local facilitiesSig = nil
+    if eligMap then
+        local facKeys = {}
+        for id in pairs(facilities) do facKeys[#facKeys + 1] = id end
+        table.sort(facKeys)
+        facilitiesSig = table.concat(facKeys, ",")
+        if recipeEligibilityCache.availMap ~= nil
+            and recipeEligibilityCache.availSig == facilitiesSig
+            and recipeEligibilityCache.availCatalog == snapshot.recipeCatalogByOutput then
+            snapshot.recipeAvailability = recipeEligibilityCache.availMap
+            return
+        end
+    end
+    local availMap = {}
+    for output, recipes in pairs(snapshot.recipeCatalogByOutput or {}) do
+        if checkpoint then advance() end
+        local info = { hasRecipe = true, unlocked = false, hasFacility = false }
+        for _, candidate in ipairs(recipes) do
+            if facilities[candidate.id] then info.hasFacility = true end
+            if unlocked(candidate.id) then info.unlocked = true end
+            if info.hasFacility and info.unlocked then break end
+        end
+        availMap[output] = info
+    end
+    -- Keep recipe discovery available while the catalog is unavailable or syncing.
+    for id in pairs(facilities) do
+        local rec = snapshot.recipes[id]
+        if rec and rec.output then
+            availMap[rec.output] =
+                { hasRecipe = true, unlocked = true, hasFacility = true }
+        end
+    end
+    snapshot.recipeAvailability = availMap
+    if eligMap then
+        recipeEligibilityCache.availSig = facilitiesSig
+        recipeEligibilityCache.availCatalog = snapshot.recipeCatalogByOutput
+        recipeEligibilityCache.availMap = availMap
+    end
 end
 
 -- Reads registered resource gathering pits (PalMapObjectProductItemModel).
 -- Verified in CXXHeaderDump/Pal.hpp: bIsWorkable, ProductItemId, GetProductItemId().
-local function readGatherers(context, camps, snapshot)
+local function readGatherers(context, camps, snapshot, checkpoint)
     local okList, models = pcall(function()
         return FindAllOf and FindAllOf("PalMapObjectProductItemModel") or {}
     end)
     if not okList or type(models) ~= "table" then return end
     local seen = {}
     for _, model in ipairs(models) do
+        if checkpoint then checkpoint() end
         local okReg, camp, id, parent = pcall(registeredCamp, context, model, camps)
         if okReg and camp and id and not seen[id] then
             seen[id] = true
@@ -588,7 +758,7 @@ end
 -- Lightweight expedition station scan (PalMapObjectCharacterTeamMissionModel).
 -- Avoids calling GetSelectableMissionInfos(out) on every refresh to prevent UE4SS TArray<UStruct> GC churn & lag.
 -- Detailed UIModel + missions list are resolved lazily only when actually dispatching an expedition.
-local function readExpeditions(context, camps, snapshot)
+local function readExpeditions(context, camps, snapshot, checkpoint)
     local okList, models = pcall(function()
         return FindAllOf and FindAllOf("PalMapObjectCharacterTeamMissionModel") or {}
     end)
@@ -596,6 +766,7 @@ local function readExpeditions(context, camps, snapshot)
 
     local seen = {}
     for _, model in ipairs(models) do
+        if checkpoint then checkpoint() end
         local okReg, camp, id = pcall(registeredCamp, context, model, camps)
         if okReg and camp and id and not seen[id] then
             seen[id] = true
@@ -606,11 +777,146 @@ local function readExpeditions(context, camps, snapshot)
             pcall(function()
                 if model.TargetMissionId then targetMissionId = M.name(model.TargetMissionId) end
             end)
+            local assignedCount, totalStrength, assignedPals = 0, 0, {}
+            pcall(function()
+                local assignedInfo = model.AssignedInfo
+                if not M.valid(assignedInfo) then return end
+                local repArr = assignedInfo.RepInfoArray
+                local items = repArr and repArr.Items
+                if not items then return end
+                local count = math.min(#items, 20)
+                local palUtil = nil
+                for i = 1, count do
+                    pcall(function()
+                        local entry = unwrapWorkItem(items[i])
+                        local info = entry and entry.IndividualInfo
+                        if not info then return end
+                        assignedCount = assignedCount + 1
+                        local strVal = tonumber(info.Strength) or 0
+                        if strVal > 0 then totalStrength = totalStrength + strVal end
+                        if #assignedPals < 5 then
+                            local nick = toText(info.NickName)
+                            if nick then nick = nick:match("^%s*(.-)%s*$") end
+                            if nick and nick ~= "" and nick ~= "None" and nick ~= "NAME_None" then
+                                assignedPals[#assignedPals + 1] = nick
+                            else
+                                local tribeId = info.TribeId
+                                if tribeId ~= nil then
+                                    if palUtil == nil then
+                                        local okU, u = pcall(findScript, "/Script/Pal.Default__PalUtility")
+                                        palUtil = (okU and M.valid(u)) and u or false
+                                    end
+                                    if palUtil and palUtil.GetCharacterIDFromTribeID then
+                                        local charId = M.name(palUtil:GetCharacterIDFromTribeID(tribeId))
+                                        if charId then
+                                            local label = M.palLabel(context, charId)
+                                            if type(label) == "string" and label ~= "" then
+                                                assignedPals[#assignedPals + 1] = label
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end)
+                end
+            end)
+            local remainSeconds, totalSeconds, progress = nil, nil, nil
+            if stateVal == 2 then
+                pcall(function()
+                    local startDt = model.MissionStartDateTime
+                    local completeDt = model.MissionCompleteDateTime
+                    if not startDt or not completeDt then return end
+                    local mathLib = findScript("/Script/Engine.Default__KismetMathLibrary")
+                    -- Primary live UE5 path: FDateTime has no reflected .Ticks UPROPERTY; use UKismetMathLibrary
+                    if M.valid(mathLib) and mathLib.Subtract_DateTimeDateTime and mathLib.GetTotalSeconds then
+                        local okSpan, totalRaw = pcall(function()
+                            return mathLib:GetTotalSeconds(mathLib:Subtract_DateTimeDateTime(completeDt, startDt))
+                        end)
+                        if okSpan and type(totalRaw) == "number" and totalRaw > 0 and totalRaw == totalRaw
+                            and totalRaw ~= math.huge then
+                            local function computeWith(nowDt)
+                                if not nowDt then return nil, nil end
+                                local okR, remRaw = pcall(function()
+                                    return mathLib:GetTotalSeconds(mathLib:Subtract_DateTimeDateTime(completeDt, nowDt))
+                                end)
+                                local okE, elapRaw = pcall(function()
+                                    return mathLib:GetTotalSeconds(mathLib:Subtract_DateTimeDateTime(nowDt, startDt))
+                                end)
+                                if okR and okE and type(remRaw) == "number" and type(elapRaw) == "number"
+                                    and remRaw == remRaw and elapRaw == elapRaw then
+                                    return remRaw, elapRaw
+                                end
+                                return nil, nil
+                            end
+                            local remRaw, elapRaw
+                            if mathLib.UtcNow then
+                                local okU, dtU = pcall(function() return mathLib:UtcNow() end)
+                                if okU and dtU then remRaw, elapRaw = computeWith(dtU) end
+                            end
+                            local inActiveSpan = elapRaw and elapRaw >= -60 and elapRaw <= totalRaw + 60
+                            if not inActiveSpan and mathLib.Now then
+                                local okL, dtL = pcall(function() return mathLib:Now() end)
+                                if okL and dtL then
+                                    local rL, eL = computeWith(dtL)
+                                    if eL and ((eL >= -60 and eL <= totalRaw + 60)
+                                        or (not elapRaw and eL >= -3600 and eL <= totalRaw + 86400)) then
+                                        remRaw, elapRaw = rL, eL
+                                    end
+                                end
+                            end
+                            if remRaw and elapRaw and elapRaw >= -3600 and elapRaw <= totalRaw + 86400 then
+                                local totalSec = math.max(1, math.floor(totalRaw + 0.5))
+                                totalSeconds = totalSec
+                                remainSeconds = math.max(0, math.ceil(remRaw))
+                                progress = math.max(0, math.min(1, math.max(0, elapRaw) / totalSec))
+                                return
+                            end
+                        end
+                    end
+                    -- Fallback path for pure-Lua mocks exposing numeric .Ticks
+                    local startTicks = startDt.Ticks
+                    local completeTicks = completeDt.Ticks
+                    if type(startTicks) ~= "number" or type(completeTicks) ~= "number"
+                        or startTicks <= 0 or completeTicks <= startTicks then
+                        return
+                    end
+                    local ticksPerSec = 10000000
+                    local nowTicks = nil
+                    local okNow, dtNow = pcall(function()
+                        if M.valid(mathLib) and mathLib.UtcNow then
+                            return mathLib:UtcNow()
+                        end
+                        return nil
+                    end)
+                    if okNow and dtNow and type(dtNow.Ticks) == "number" and dtNow.Ticks > 0 then
+                        nowTicks = dtNow.Ticks
+                    else
+                        nowTicks = (os.time() + 62135596800) * ticksPerSec
+                    end
+                    if type(nowTicks) == "number"
+                        and nowTicks >= startTicks - 3600 * ticksPerSec
+                        and nowTicks <= completeTicks + 86400 * ticksPerSec then
+                        local totalSec = math.max(1, math.floor((completeTicks - startTicks) / ticksPerSec + 0.5))
+                        local remainSec = math.max(0, math.ceil((completeTicks - nowTicks) / ticksPerSec))
+                        local elapsedSec = math.max(0, (nowTicks - startTicks) / ticksPerSec)
+                        totalSeconds = totalSec
+                        remainSeconds = remainSec
+                        progress = math.max(0, math.min(1, elapsedSec / totalSec))
+                    end
+                end)
+            end
             snapshot.expeditions[#snapshot.expeditions + 1] = {
                 id = id,
                 camp = camp.id,
                 state = stateVal,
                 targetMissionId = targetMissionId,
+                assignedCount = assignedCount,
+                totalStrength = totalStrength,
+                assignedPals = assignedPals,
+                remainSeconds = remainSeconds,
+                totalSeconds = totalSeconds,
+                progress = progress,
                 model = model,
             }
         end
@@ -711,7 +1017,9 @@ function M.resolveExpeditionDetails(context, expedition)
     end
 end
 
-function M.snapshot(context)
+-- A checkpoint may suspend only on the game thread and returns true after
+-- resuming. A suspended pass is a display sample, not an atomic stock count.
+function M.snapshot(context, checkpoint)
     local snapshot = {
         camps = {}, campById = {}, stock = {}, storage = {}, stations = {}, stationIds = {},
         gatherers = {}, expeditions = {}, recipes = {}, chests = 0,
@@ -732,21 +1040,33 @@ function M.snapshot(context)
             local named, name = pcall(function() return model:GetBaseCampName():ToString() end)
             local camp = { id = id, guid = copyGuid(guid), name = named and name ~= "" and name or id, stationCount = 0, chestCount = 0,
                 stock = {}, containers = {}, storageIds = {} }
+            pcall(function()
+                local tf = (model.GetTransform and model:GetTransform()) or model.Transform
+                local loc = tf and (tf.Translation or tf.Location)
+                if loc and type(loc.X) == "number" and type(loc.Y) == "number"
+                    and not (loc.X == 0 and loc.Y == 0 and (loc.Z or 0) == 0) then
+                    camp.mapX, camp.mapY = M.worldToMapCoords(loc.X, loc.Y)
+                end
+            end)
             camps[id] = camp
             snapshot.camps[#snapshot.camps + 1] = camp
         end
     end
     table.sort(snapshot.camps, function(a, b) return a.id < b.id end)
-    readStorage(context, camps, snapshot)
+    if checkpoint then checkpoint() end
+    readStorage(context, camps, snapshot, checkpoint)
     for _, camp in ipairs(snapshot.camps) do
         table.sort(camp.storageIds)
         camp.chestCount = #camp.storageIds
         camp.storageKey = table.concat(camp.storageIds, ",")
         camp.storageIds = nil
     end
-    readStations(context, camps, snapshot)
-    readGatherers(context, camps, snapshot)
-    readExpeditions(context, camps, snapshot)
+    if checkpoint then checkpoint() end
+    readStations(context, camps, snapshot, checkpoint)
+    if checkpoint then checkpoint() end
+    readGatherers(context, camps, snapshot, checkpoint)
+    if checkpoint then checkpoint() end
+    readExpeditions(context, camps, snapshot, checkpoint)
     return snapshot
 end
 
@@ -761,9 +1081,173 @@ function M.itemLabel(context, id)
     return ok and label and label ~= "" and label or id
 end
 
+-- Safe Pal species display name localization (all calls guarded by pcall).
+-- Verified signatures in CXXHeaderDump/Pal.hpp:
+--   UPalUIUtility::GetDisplayNickName (Pal.hpp:37454)
+--   UPalUtility::GetDatabaseCharacterParameter (Pal.hpp:38211)
+--   UPalDatabaseCharacterParameter::GetLocalizedCharacterName (Pal.hpp:20375)
+function M.palLabel(context, characterId)
+    if type(characterId) ~= "string" or characterId == "" then
+        return characterId
+    end
+    local cached = palLabelCache[characterId]
+    if cached ~= nil then
+        return cached
+    end
+
+    local worldCtx = context and context.pc
+    if not M.valid(worldCtx) then
+        return characterId
+    end
+    local okUi, uiUtil = pcall(findScript, "/Script/Pal.Default__PalUIUtility")
+    if not okUi then uiUtil = nil end
+
+    local cleanId = characterId:gsub("^[Bb][Oo][Ss][Ss]_", "")
+        :gsub("^[Pp][Rr][Ee][Dd][Aa][Tt][Oo][Rr]_", "")
+        :gsub("^[Gg][Yy][Mm]_", "")
+    if cleanId == "" then cleanId = characterId end
+
+    local function isLocalized(s, rawId)
+        if type(s) ~= "string" or s == "" or s == "None" or s == "NAME_None" then
+            return false
+        end
+        if rawId ~= cleanId then
+            return s ~= rawId
+        end
+        return s ~= rawId and s ~= characterId and s ~= cleanId
+    end
+
+    local function queryDisplayNickName(id)
+        if not M.valid(uiUtil) or not uiUtil.GetDisplayNickName then return nil end
+        local ok, val = pcall(function()
+            local out = {}
+            local ret = uiUtil:GetDisplayNickName(worldCtx, FName(id), FName("None"), out)
+            return toText(out.OutNickName or out.outNickName or ret)
+        end)
+        if ok and isLocalized(val, id) then
+            return val
+        end
+        return nil
+    end
+
+    local resolved = queryDisplayNickName(characterId)
+    if not resolved and cleanId ~= characterId then
+        resolved = queryDisplayNickName(cleanId)
+    end
+
+    if not resolved then
+        local okDb, val = pcall(function()
+            local palUtil = findScript("/Script/Pal.Default__PalUtility")
+            if not M.valid(palUtil) or not palUtil.GetDatabaseCharacterParameter then return nil end
+            local db = palUtil:GetDatabaseCharacterParameter(worldCtx)
+            if not M.valid(db) or not db.GetLocalizedCharacterName then return nil end
+            local out = {}
+            local ret = db:GetLocalizedCharacterName(FName(cleanId), out)
+            return toText(out.OutText or out.outText or ret)
+        end)
+        if okDb and isLocalized(val, cleanId) then
+            resolved = val
+        end
+    end
+
+    if resolved then
+        palLabelCache[characterId] = resolved
+        return resolved
+    end
+    if M.valid(uiUtil) then
+        palLabelCache[characterId] = characterId
+    end
+    return characterId
+end
+
+-- Safe station / map object localized display name.
+-- Verified signature in CXXHeaderDump/Pal.hpp:37439:
+--   UPalUIUtility::GetMapObjectName(const UObject* WorldContextObject, const FName& MapObjectName, FText& outName)
+function M.stationLabel(context, masterId)
+    if type(masterId) ~= "string" or masterId == "" then
+        return masterId
+    end
+    local cached = stationLabelCache[masterId]
+    if cached ~= nil then
+        return cached
+    end
+
+    local worldCtx = context and context.pc
+    if not M.valid(worldCtx) then
+        return masterId
+    end
+    local okUi, uiUtil = pcall(findScript, "/Script/Pal.Default__PalUIUtility")
+    if not okUi then uiUtil = nil end
+
+    local resolved = nil
+    if M.valid(uiUtil) and uiUtil.GetMapObjectName then
+        local ok, val = pcall(function()
+            local out = {}
+            local ret = uiUtil:GetMapObjectName(worldCtx, FName(masterId), out)
+            return toText(out.outName or out.OutName or ret)
+        end)
+        if ok and type(val) == "string" and val ~= ""
+            and val ~= masterId and val ~= "None" and val ~= "NAME_None" then
+            resolved = val
+        end
+    end
+
+    if resolved then
+        stationLabelCache[masterId] = resolved
+        return resolved
+    end
+    if M.valid(uiUtil) then
+        stationLabelCache[masterId] = masterId
+    end
+    return masterId
+end
+
+-- Safe expedition mission localized display name.
+-- Verified signature in CXXHeaderDump/Pal.hpp:37414:
+--   UPalUIUtility::GetTeamMissionName(const UObject* WorldContextObject, const FName& MissionId, FText& OutMissionName)
+function M.missionLabel(context, missionId)
+    if type(missionId) ~= "string" or missionId == "" then
+        return missionId
+    end
+    local cached = missionLabelCache[missionId]
+    if cached ~= nil then
+        return cached
+    end
+
+    local worldCtx = context and context.pc
+    if not M.valid(worldCtx) then
+        return missionId
+    end
+    local okUi, uiUtil = pcall(findScript, "/Script/Pal.Default__PalUIUtility")
+    if not okUi then uiUtil = nil end
+
+    local resolved = nil
+    if M.valid(uiUtil) and uiUtil.GetTeamMissionName then
+        local ok, val = pcall(function()
+            local out = {}
+            local ret = uiUtil:GetTeamMissionName(worldCtx, FName(missionId), out)
+            return toText(out.OutMissionName or out.outMissionName or ret)
+        end)
+        if ok and type(val) == "string" and val ~= ""
+            and val ~= missionId and val ~= "None" and val ~= "NAME_None" then
+            resolved = val
+        end
+    end
+
+    if resolved then
+        missionLabelCache[missionId] = resolved
+        return resolved
+    end
+    if M.valid(uiUtil) then
+        missionLabelCache[missionId] = missionId
+    end
+    return missionId
+end
+
 function M.invalidateRecipeEligibility()
-    recipeEligibilityCache = { at = 0, byPlayer = nil, map = {} }
+    recipeEligibilityCache = { at = 0, byPlayer = nil, map = {}, availSig = nil, availCatalog = nil, availMap = nil }
     stationRecipesCache = { at = 0, byPlayer = nil, byStation = {} }
+    recipeCatalogRetryAt = 0
 end
 
 local function prepareOrder(context, station, recipe, batches)
@@ -858,6 +1342,9 @@ end
 function M.move(context, snapshot, request, beforeRequest, options)
     local source, destination = snapshot.campById[request.source], snapshot.campById[request.destination]
     if not source or not destination or source.id == destination.id then return nil, "调拨路径不可用" end
+    if journal.holdsStock(snapshot, request.item, source.id) or journal.holdsStock(snapshot, request.item, destination.id) then
+        return nil, "等待核验原版订单后调拨", "delivery"
+    end
     local remote = context.currentCamp ~= destination.id
     if remote then
         if not (options and options.experimentalRemoteDispatch == true) then
@@ -1015,9 +1502,23 @@ function M.startExpedition(context, expedition, options)
         local model = expedition.model
         if model.bDisposed then error("远征所已移除") end
 
+        if options.requireMissionMatch then
+            if not missionId or missionId == "" then return false, "没有与短缺材料匹配的远征任务" end
+            if M.name(model.TargetMissionId) ~= missionId then
+                if not hasUi or not expedition.uiModel.RequestSelectMission then
+                    return false, "远征所无法选择补料任务"
+                end
+                expedition.uiModel:RequestSelectMission(FName(missionId))
+                if M.name(model.TargetMissionId) ~= missionId then
+                    return false, "等待原版确认远征任务，尚未派出队伍"
+                end
+            end
+        end
+
         if hasUi then
             local um = expedition.uiModel
-            if missionId and missionId ~= "" and missionId ~= expedition.targetMissionId and um.RequestSelectMission then
+            if not options.requireMissionMatch and missionId and missionId ~= ""
+                and missionId ~= expedition.targetMissionId and um.RequestSelectMission then
                 um:RequestSelectMission(FName(missionId))
             end
             if um.RequestSelectAuto then

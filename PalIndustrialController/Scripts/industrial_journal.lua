@@ -88,6 +88,18 @@ end
 -- Keep the native queue, device output, and inferred unobserved quantity
 -- disjoint. A delivery is only inferred after seeing work at the same station
 -- and finding the matching quantity in the same camp with no station backlog.
+function M.holdsStock(snapshot, item, campId)
+    local stationId = snapshot.awaiting and snapshot.awaiting[item]
+    local camp = snapshot.awaitingCampByItem and snapshot.awaitingCampByItem[item]
+    if not camp and stationId and snapshot.stationIds then
+        local station = snapshot.stationIds[stationId]
+        camp = station and station.camp
+    end
+    -- Moving stock across the recorded baseline can hide delivery or look like a receipt.
+    if camp then return camp == campId end
+    return stationId ~= nil
+end
+
 function M.observe(record, snapshot, now)
     if record.manual then return "manual" end
     local camp = snapshot.campById[record.second]
@@ -103,7 +115,7 @@ function M.observe(record, snapshot, now)
             and station.queueCount or 0
         local buffered = station.outputItem == record.item and station.outputCount or 0
         outstanding = queued + buffered
-        progressed = queued > 0 and not record.seen
+        progressed = (queued > 0 or buffered > 0) and not record.seen
     end
     local received = math.max(0, (camp.stock[record.item] or 0) - record.baseline)
     if station and station.camp == record.second and station.idle and record.seen and received >= record.count then

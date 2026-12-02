@@ -196,16 +196,14 @@ function M.scanLiveWorkers(context, snapshot)
         for _, work in ipairs(works) do
             pcall(function()
                 if not isValid(work) then return end
-                local workKey = nil
-                pcall(function()
-                    if work.GetId then workKey = guidHex(work:GetId()) end
-                    if not workKey and work.GetWorkId then workKey = guidHex(work:GetWorkId()) end
-                    if not workKey then workKey = guidHex(work.ID) end
-                end)
+                local okBc, workCampHex = pcall(function() return guidHex(work.BaseCampIdBelongTo) end)
+                if okBc and workCampHex and not campById[workCampHex] then return end
                 local repArr = work.AssignRepInfoArray
                 local items = repArr and repArr.Items
                 if not items then return end
                 local count = math.min(#items, 16)
+                local workKey = nil
+                local workKeyResolved = false
                 for i = 1, count do
                     pcall(function()
                         local elem = unwrapParam(items[i])
@@ -217,6 +215,14 @@ function M.scanLiveWorkers(context, snapshot)
                             local idObj = (wa.GetAssignedIndividualId and wa:GetAssignedIndividualId()) or wa.AssignedIndividualId
                             local instKey = idObj and guidHex(idObj.InstanceId)
                             if instKey then
+                                if not workKeyResolved then
+                                    workKeyResolved = true
+                                    pcall(function()
+                                        if work.GetId then workKey = guidHex(work:GetId()) end
+                                        if not workKey and work.GetWorkId then workKey = guidHex(work:GetWorkId()) end
+                                        if not workKey then workKey = guidHex(work.ID) end
+                                    end)
+                                end
                                 fixedByPal[instKey] = workKey or ""
                             end
                         end
@@ -420,6 +426,7 @@ function M.scanLiveWorkers(context, snapshot)
                     camp = campKey,
                     characterId = characterId,
                     name = name,
+                    hasCustomNick = (nick ~= nil),
                     suitabilities = suitabilities,
                     craftSpeeds = craftSpeeds,
                     passives = passives,

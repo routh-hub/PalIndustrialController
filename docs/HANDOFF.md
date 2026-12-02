@@ -1,5 +1,57 @@
 # PalIndustrialController 开发交接（v0.7.0-rc.1 → Codex 接手）
 
+## 2026-12-02 交给 Antigravity · 工业总控开窗卡顿修复候选
+
+本地 `main` 基线 `95f4604`。用户要求交回 Antigravity 继续处理。以下候选已在同一工作树落盘，保留原有未提交改动。当前游戏已退出，游戏安装仍为之前的 `v0.7.0-rc.2`，候选未部署、未提交、未实机验证。
+
+| 文件 | 本轮候选 |
+| --- | --- |
+| `PalIndustrialController/Scripts/main.lua` | `F10` 先显示轻量占位窗或现有快照，再由 `ExecuteWithDelay` 转入 `ExecuteInGameThread`，每轮以约 5 ms 的软预算推进库存与冷物品名称读取。关窗、切图、档案变化和权威刷新取消旧任务。跨帧结果标记 `displayOnly`，绘制使用复制的目标状态。暂停且无在途订单或已接管帕鲁时，周期刷新走分批预览。 |
+| `PalIndustrialController/Scripts/industrial_game.lua` | `snapshot(context, checkpoint)` 支持可选暂停点，位置覆盖仓库、设备、配方、采集及远征读取。每个仓库本身保持一次读取，暂停前复制临时配方数组，恢复时检查保留的对象。原同步签名继续可用。 |
+| `PalIndustrialController/Scripts/industrial_panel.lua` | 新增 `showLoading(context, language)`，中英文占位窗沿用原有输入捕获，可用鼠标关闭或按 F10／Esc。结果回来后在同一窗口切换到完整控制台。 |
+
+接手先做下面几项，然后部署到隔离存档验收。
+
+1. **核对权威数据边界。** 候选当前在 `snapshot.displayOnly` 时提交增量目标先做同步读取。曾打开过面板并持有旧权威快照时，快速重开后立刻提交仍可能取得旧基线。提交前应统一验证最新库存和据点归属。预览过程中物品可能跨箱移动，其结果仅供显示。当轮同线程读取仍负责完成目标、核销订单、下单和调拨，沿用原子账本。补货运行中或订单在途的周期读取目前仍有整帧开销。
+2. **补主入口回归和独立审查。** 定向模拟须覆盖首次开窗先出现占位窗、关闭和切图取消已排队的读操作、跨帧统计提前达到目标不写完成状态、提交时以权威库存计算增量基线。现有 88 项回归通过，未覆盖这组主入口行为。独立审查应核对计时队列失败后的恢复和重新进入时不会发布上个世界的快照。
+3. **用同一隔离存档对比改动前后。** 使用 `-UserDir=…/PalIndustrialP0Acceptance`，核验部署哈希，分别量首次开窗、完整窗口出现、反复开关及后台刷新。候选日志提供 `Panel opened elapsed` 和 `Inventory preview elapsed/slices/slowest`。改动前 F10 测得 329 ms 的 HUD 帧间隔，扫描占 211 ms。实机须确认 UE4SS 中的 Lua 协程和原生对象生命周期、Esc 和鼠标恢复、零 Lua 报错，并验证活跃补货仍可下单与交付。
+4. **原版背包另做纯原版对照。** 单停工业总控和临时去掉四项背包容量定义时，切页长帧仍复现。本轮尚未测完全无 UE4SS 和其他 MOD 的基线。继续使用隔离存档，对照原版切页。之前测试还原了工业总控启用文件与容量定义，临时计时 MOD 已移出。
+
+验证分级。代码已落盘。上次检查 Lua 语法 12/12 和回归 88/88。快照代理另外强制暂停与恢复 258 次，88 项回归通过；UI 代理模拟中英文占位、窗口复用与关闭恢复输入通过。这一候选暂无实际游戏结果。旧版实测记录见下节及 `%TEMP%/PalIndustrial-InputAB-20261202-024039/`。
+
+## 2026-12-02 原版界面与工业面板点击卡顿排查
+
+- 当前部署为 `v0.7.0-rc.2`，11 个 Lua 脚本与工作树逐文件 SHA-256 一致。本轮仅记录诊断，未改动或部署运行代码。
+- F10 开窗经 `main.lua` 的 `schedule → handle → refresh → game.snapshot` 在游戏线程同步扫描。归档位于 `%TEMP%/PalIndustrial-LiveQA-20261201-2258/`。其中 `03-before-stutter-fix-UE4SS.log` 记录 309、246、238 ms，`04-after-stutter-fix-UE4SS.log` 记录 230、175 ms，涵盖 3 据点、24 仓库和 14 设备。计时仅覆盖快照。面板已打开时，左键还会触发控件命中检测，部分操作会重建候选数据并排序，此处尚无实机分段计时。
+- 原版界面另行追踪。以实际部署的 Lua 入口模拟刚载入、面板关闭、自动化未启动时的输入，100 次左键回调合计投递 0 个游戏线程任务，W/I/M 无工业 MOD 绑定，F10 投递 1 个任务。12 月 2 日 02:30 的 UE4SS 日志记录了进世界与原版跳跃事件，没有手动库存扫描记录或逐帧耗时。尚不能归因原版点击掉帧。交接中较早提及的 300 ms 搜索轮询在这份部署中已移除。
+- 静态检查为 12/12，Lua 回归为 88/88。随后在 `-UserDir=…/PalIndustrialP0Acceptance` 下完成三次独立启动，用相同的据点、站位和 1707×944 窗口操作同一组原版界面。诊断脚本记录相邻 `ReceiveDrawHUD` 回调的墙钟间隔。三轮均无 Lua 错误。该测量可以确认游戏 HUD 的长帧，未采集 GPU Present 耗时或原生调用栈。
+
+| 实机对照条件 | 按 I 打开背包 | 两次切回物品栏 | 两次切到队伍帕鲁 |
+| --- | ---: | ---: | ---: |
+| 工业总控启用，原版界面测试期间从未打开工业面板 | 149 ms | 162、165 ms | 70、62 ms |
+| 仅停用工业总控 | 161 ms | 140、145 ms | 51、50 ms |
+| 工业总控停用，另暂停 `4xStorageInvBags` 的四项背包容量定义 | 135 ms | 151、139 ms | 56、60 ms |
+
+- 第三轮键盘 `Q` 切回物品栏为 163 ms，点击已经显示的物品栏标签为 20 ms。已复现的原版长帧集中于打开背包、切换原版标签，工业总控和四项扩容定义停用时均存在。其余 MOD 与游戏内部的具体耗时还待隔离。
+- 第一轮完成原版测试后按 F10 开窗，测得 329 ms HUD 间隔，UE4SS 同期明确记录 211 ms 同步库存扫描。两次工业面板候选翻页为 23、32 ms，点击关闭为 20 ms。开窗 8 秒和 16 秒后另有 202、186 ms 两次长间隔，与存在待核验订单时的后台扫描周期一致，尚缺每次扫描分段计时证实。
+- 证据位于 `%TEMP%/PalIndustrial-InputAB-20261202-024039/`，包含三轮 UE4SS 日志、原始 HUD 采样、输入时间窗和 `summary.txt`。已关闭测试游戏，移出临时测量 MOD，按 SHA-256 核验还原工业总控启用文件及背包容量定义。第三轮前后的隔离存档逐文件哈希无差异。
+
+## 生产目标候选版（2026-12-01/02）
+
+- 本地 `v0.7.0-rc.2`（基于 `95f4604` 未提交工作树，经第一性原理单屏精简后收敛为 **11 个纯核心 Lua 模块** + `tests/run.lua`）将可选配方与当前库存及设施解耦。目标保存后复用原版下单、双端调拨核验和帕鲁调度，规划按可用库存、跨据点调拨、采集和前置生产推进，保留目标、进度和阻塞原因。
+- 配方规划纳入库存下限、已排队和待搬运数量；订单收货确认前隔离同物品在对应据点的库存基线（并在 `buffered > 0` 时锁存 `record.seen`），避免调拨或消耗干扰任务账本。对明确的原生请求拒绝保留退避并自动重试，结果不明的订单和调拨留待人工核验。
+- 与发布版相同，远程原版请求默认关闭。可以从其他据点向当前据点调拨，跨据点的生产步骤需到达相应据点，实验远程请求仍需满足原版权限。重启会还原目标和任务账本，自动化从暂停开始。
+- **Codex 实机推进与 Gemini 接手演进**：
+  1. **重构前 `01`–`08` 实机（`17:10–18:02`）**：在固定隔离存档（`-UserDir="$env:LOCALAPPDATA\Temp\PalIndustrialP0Acceptance"`）完成开窗、钉子搜索、原版直单、重复提交去重、单层前置链、跨据点调拨与暂停恢复、缺设施目标保留、多层备选配方链（`Wood -> Charcoal -> CarbonFiber2`）及冷重启 6 条目标暂停还原（0 Lua 报错、0 新增崩溃；日志 `01`–`08` 归档于 `%LOCALAPPDATA%\Temp\PalIndustrial-GoalLive-20261201-171054\`）。
+  2. **审查修复与 8 项 UX/批次/中文化/防卡顿优化**：`17:57:40` Codex 达到用量上限后由 Gemini 团队接手修复独立代码审查 2 P1 + 2 P2 + 2 P3 问题，并完成搜索第 2 行去重与同名消歧、`本次生产：` / `Produce:` 标签（默认 `10`）、增量批次目标（`baseStock + batchCount`、8 列 `completed`、一次性 `已完成`/`Done`、完工释放下游预留）、`60 ms` 合批延迟调度、自适应 `LoopAsync(4000)` 心跳 + 派工 16s 节流/`PalWorkBase` 异地跳过 + `300 s` 配方缓存、帕鲁/BOSS/设施名中文化、移除 `↻ 刷新` 与顶栏 `中 / EN` 切换。
+  3. **第一性原理单屏精简重构（累计移除 `3,050+` 行死代码）**：永久删除专供旧 7 页高级面板的 6 个废弃模块（`industrial_advisor.lua`、`industrial_history.lua`、`industrial_forecast.lua`、`industrial_simulator.lua`、`industrial_blueprint.lua`、`industrial_api.lua`，`-1,443` 行），精简 11 个核心模块；彻底移除 7 页高级管理与死快捷键（`Ctrl+F9`、`Ctrl+Shift+F9`、`Ctrl+E`、`Ctrl+D` 等），以 `panel.isOpen()` 守护面板内快捷键；保持旧 `config-*.tsv` 100% 向后兼容读取；UI 收敛为**纯单屏目标控制台 + 2 个轻量就地池化弹窗**（`drawReviewModal` 与 `drawExceptionDetail`）。单屏构建在 `01-streamlined-live-UE4SS.log`（`23:01–23:06`）与 `02-card1-and-exp-live-UE4SS.log`（`23:32–23:42`）已实机验证 0 Lua 报错、0 崩溃、中文帕鲁名（`熔焰娘` / `花丽娜`）及 `MachineParts ×10` 批次交付。
+  4. **热键改版（`Ctrl+F10` → 裸 `F10`）与 7 项最新实机 UX 补丁（`2026-12-01/02`）**：① 卡片 1 实时远征帕鲁状态与 `FDateTime` 倒计时/进度（`AssignedInfo.RepInfoArray.Items`、`GetCharacterIDFromTribeID`、`GetTeamMissionName`、`Subtract_DateTimeDateTime` + `GetTotalSeconds` + UTC/本地 `Now()` / `.Ticks` mock 回退）；② 裸 `F10` 开关面板，消除 `Ctrl` 翻滚冲突；③ 据点地图坐标 `(X, Y)`（`UPalBaseCampModel` 变换换算，避免重复 `据点：据点` 前缀）；④ `goalMod.evaluate` 保持健康推进态为 `running` 并严格分离卡片 2 红（`error`）/ 琥珀（`warn`）告警及 `(code, itemId)` 去重；⑤ 点击 `canReview` 行直达升级版 3 行就地核对弹窗，支持一键 `✓ 已核对 · 解锁并继续运行`（`acknowledgeAndResume`，原子 fail-closed 回滚）+ `仅解锁（保持暂停）`（`acknowledge`）；⑥ 纯 Lua `panel.isSearchBoxActive()` 驱动 `Space`（`50 ms`）内存即时搜索（初版曾带 `LoopAsync(300)`，随后已移除并恢复 `LoopAsync(8000)` 与单帧画布缓存，不覆写输入法文本、不触发 `game.snapshot()`）；⑦ `goalMod.normalizeSearchQuery` / `scoreSearchMatch` 6 级 UTF-8 容错模糊搜索。
+- **验证与环境收尾状态**：此前已将 7 项 UX 补丁版的 `11/11` 核心脚本同步至游戏 MOD 目录并移除 6 个已删废弃脚本（原 `v0.7.0-rc.1` 17 脚本留存于 `scripts-before`，用户原有 8 个 `.tsv` 配置完好保留于 MOD 根目录及 `profiles-before`，Codex 测试目标保留于 `test-profiles-before-restart`；注：顶部 `2026-12-02` 分片预览候选尚未部署至游戏目录）；当前工作树 L2 `luac54 -p` **12/12**（0 错误、0 悬空引用、0 禁用原生崩溃 API，全部新符号已在 `Pal.hpp` / `CoreUObject.hpp` / `Engine.hpp` / `Pal_enums.hpp` 核验）；L3 `lua54 tests/run.lua` **88/88 通过**（0 失败）。**仍待 L4 实机验证**：① 最新 7 项 UX 补丁全部项目（裸 `F10` 无翻滚冲突、据点坐标 `(X, Y)`、卡片 1 远征倒计时与派遣帕鲁、红/琥珀分离、一键核对解锁弹窗、输入法空格即时搜索及 6 级容错模糊搜索）；② `2026-12-02` 分片预览与占位窗开窗候选；③ 旧 `config-*.tsv` 兼容、`中 / EN` 切换、下游预留释放与重启持久化；④ 连续采集帕鲁派工与 `recipeRank` 排序；⑤ 纯外部缺料自动远征精确 `TargetMissionId` 匹配与失败回滚；⑥ 含活体采集帕鲁调度的矿石全链路（`Ore -> Ingot -> MachineParts`）。详见 [测试报告](TEST_REPORT.md)。
+
+## 发布验收跟进（2026-11-30）
+
+GitHub 候选版 `v0.7.0-rc.1` 指向 `95f4604`。安装包和源码包已核验。固定隔离存档通过开窗、连点刷新、据点目标跨进程重载、钉子补货交付与缺料追溯。草原远征自然完成，开启自动派遣时仍保留待领奖状态，重启后继续待领奖。维护者随后在原版远征所成功领取，日志确认远征所恢复空闲。帕鲁终端逐项置灰检查仍待补验。验收后的临时辅助脚本已移出，原有 MOD 配置与账本已恢复。详见 [测试报告](TEST_REPORT.md)。
+
 ## Codex 接手记录（2026-11-29）
 
 - `main` 基线 `08cf655`。保留工作区已有改动。崩溃修复改动在 `PalIndustrialController/Scripts/main.lua`、`industrial_panel.lua` 和 `industrial_i18n.lua`。
