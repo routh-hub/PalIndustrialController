@@ -1,5 +1,12 @@
 # PalIndustrialController 开发交接（v0.7.0-rc.1 → Codex 接手）
 
+## 2026-12-04 v0.7.0 正式开源发布收尾
+
+- **工业总控开窗卡顿与连按崩溃修复已通过隔离验收**：
+  - **100% 单线程 GameThread 运行时**：实机环境已用单一 `RegisterHook("/Script/Pal.PalHUDInGame:TickWorldHUDs", ...)` GameThread 心跳 + `RegisterLoadMapPreHook` 替代跨线程 `RegisterKeyBind` / `LoopAsync` / `ExecuteWithDelay` / `ExecuteInGameThread`（保留传统回退），根治 UE4SS `2281fa31` 连按 `F10` 的多线程 `lua_State` 崩溃。
+  - **零协程主线程分片预览与热路径/UMG 优化**：已移除所有 Lua 协程，落地 11 阶段 `6 ms`/帧预算的 `game.createPreviewStepper` + `showLoading` 占位窗、`F10` `150 ms` 防抖、`SetInputMode_GameAndUIEx`、使用缓存控件的 `UButton:IsPressed()` 边缘检测、`200 ms` GameThread 实时搜索轮询、`frameTimers`（`120 ms` / `200 ms` `Esc` 防误暂停吞键）、`hasInFlightDelivery()` 排除 `kind == "T"` 修复、零闭包 `pcall`、O(1) 产出索引与候选缓存、稳态 UMG 布局跳过及 `wrapText` 记忆化、`upsertGoalAndStart` 权威刷新校验与 `hookDisabled` fail-closed 输入释放。
+  - **全级验证结果**：L1 11 个部署脚本与源码一致（`DEPLOY_SHA256_DIFF=0`，0 协程）；L2 `luac54 -p` **12/12** + `team-reviewer` 全部审计 **`APPROVE`**；L3 `lua54 tests/run.lua` **99/99 通过**；L4 发布候选隔离实机 PID `3040`（`-UserDir="%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"`）验证冷开窗 `1.0 ms`、20+ 次连按 `F10`（`11–24 ms`）**0 崩溃 / 0 Lua 报错**、`AIcore ×76` 受理与 `融焰娘`（手工作业 Lv.10）自动派工、活跃刷新 `50–59 ms`（`snap=12–34 ms`），维护者确认实机流畅并批准官方 `v0.7.0` GitHub 开源发布。（实验性远程派单与自动远征保持默认关闭。）
+
 ## 2026-12-02 交给 Antigravity · 工业总控开窗卡顿修复候选
 
 本地 `main` 基线 `95f4604`。用户要求交回 Antigravity 继续处理。以下候选已在同一工作树落盘，保留原有未提交改动。当前游戏已退出，游戏安装仍为之前的 `v0.7.0-rc.2`，候选未部署、未提交、未实机验证。

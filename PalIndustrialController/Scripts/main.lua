@@ -22,6 +22,7 @@ local activeExceptions, selectedException = {}, nil
 local reviewModalOpen = false
 local orderProgressTrack = {}
 local lastManualRefreshClock = nil
+local lastToggleClock = nil
 local lastWorkforceScanAt = 0
 local lastAutoScanAt = 0
 local pendingImmediateRefresh = false
@@ -47,13 +48,21 @@ local displayedPlan
 local cachedPlan, cachedWhy
 local planDirty, planCamp, planRejectedExpiry = true, nil, nil
 local automation = false
-local schedule
+local schedule, runAction
 local rejected, deliveries = {}, {}
 local journalPath, configPath, goalsPath, journalError, goalError
 local blocked
 local lastTickMessage
 local refreshing = false
 local previewScan
+local sessionGen = 0
+local frameTimers = {}
+local hookMode = false
+local inTick = false
+local hookDisabled = false
+local hookErrorCount = 0
+local goalListVersion = 0
+local candidateCache = nil
 local directory = assert(debug.getinfo(1, "S").source:match("^@(.+[\\/])[^\\/]+$"))
 
 local suitabilityNamesEn = {
@@ -74,6 +83,47 @@ local suitabilityNamesEn = {
 
 local function log(message)
     print("[PalIndustrialController] " .. message .. "\n")
+end
+
+local function scheduleFrameTimer(delaySec, fn, ignoreSessionGen)
+    if type(fn) ~= "function" then return false end
+    frameTimers[#frameTimers + 1] = {
+        dueAt = os.clock() + math.max(0, tonumber(delaySec) or 0),
+        gen = ignoreSessionGen and false or sessionGen,
+        fn = fn,
+    }
+    return true
+end
+
+local function drainFrameTimers(nowClk)
+    local n = #frameTimers
+    if n == 0 then return end
+    local due = nil
+    local writeIdx = 1
+    for i = 1, n do
+        local entry = frameTimers[i]
+        frameTimers[i] = nil
+        if entry.gen ~= false and entry.gen ~= sessionGen then
+            -- drop stale-generation entry
+        elseif nowClk >= entry.dueAt then
+            if not due then due = {} end
+            due[#due + 1] = entry
+        else
+            frameTimers[writeIdx] = entry
+            writeIdx = writeIdx + 1
+        end
+    end
+    if due then
+        for i = 1, #due do
+            local entry = due[i]
+            if entry.gen == false or entry.gen == sessionGen then
+                local ok, err = pcall(entry.fn)
+                if not ok then
+                    log("Frame timer error: " .. tostring(err))
+                end
+            end
+        end
+    end
 end
 
 local function t(key)
@@ -155,6 +205,7 @@ local function persistGoalList(profile)
     end
     syncLegacyGoalsFromList()
     saveGoals(profile)
+    goalListVersion = goalListVersion + 1
     planDirty = true
 end
 
@@ -179,6 +230,7 @@ local function setLegacyTarget(profile, item, target)
         goals[item] = previous
         error(message)
     end
+    goalListVersion = goalListVersion + 1
     planDirty = true
 end
 
@@ -324,6 +376,41 @@ local function palDisplayName(context, pal, fallbackId)
     return tostring(fallbackId or "")
 end
 
+local function ensureSnapshotOutputIndex(snap)
+    if not snap then return nil, nil end
+    if snap.stationsByOutput and snap.gatherersByOutput then
+        return snap.stationsByOutput, snap.gatherersByOutput
+    end
+    local byStation = {}
+    for _, station in ipairs(snap.stations or {}) do
+        for id in pairs(station.recipes or {}) do
+            local recipe = snap.recipes and snap.recipes[id]
+            if recipe and recipe.output then
+                local list = byStation[recipe.output]
+                if not list then
+                    list = {}
+                    byStation[recipe.output] = list
+                end
+                list[#list + 1] = { station = station, recipe = recipe }
+            end
+        end
+    end
+    local byGatherer = {}
+    for _, gatherer in ipairs(snap.gatherers or {}) do
+        if gatherer.productItem then
+            local list = byGatherer[gatherer.productItem]
+            if not list then
+                list = {}
+                byGatherer[gatherer.productItem] = list
+            end
+            list[#list + 1] = gatherer
+        end
+    end
+    snap.stationsByOutput = byStation
+    snap.gatherersByOutput = byGatherer
+    return byStation, byGatherer
+end
+
 local function candidateStatus(item, availableMaterial, required, campId, currentCamp)
     if not snapshot or snapshot.incomplete then return "blocked", t("goal_state_syncing") end
     local en = cfg.language == "en-US"
@@ -338,35 +425,36 @@ local function candidateStatus(item, availableMaterial, required, campId, curren
     if availability and not availability.unlocked then
         return "blocked", en and "Recipe technology is locked" or "配方科技未解锁"
     end
+    local stationsByOutput, gatherersByOutput = ensureSnapshotOutputIndex(snapshot)
     local found = false
     local disabledStationFound = false
     local unavailableStationReason
-    for _, station in ipairs(snapshot.stations or {}) do
-        local disabled = cfg.disabledStations and cfg.disabledStations[station.id]
-        for id in pairs(station.recipes or {}) do
-            local recipe = snapshot.recipes and snapshot.recipes[id]
-            if recipe and recipe.output == item then
-                if disabled then
-                    disabledStationFound = true
-                elseif cfg.experimentalRemoteDispatch ~= true and station.camp ~= currentCamp then
-                    unavailableStationReason = unavailableStationReason or
-                        (en and "Enter a base with a compatible facility" or "请进入有兼容设施的据点")
-                elseif station.energyRequired and station.energyWaiting then
-                    unavailableStationReason = en and "Compatible facility lacks power" or "兼容生产设施缺电"
-                elseif station.cannotApproach then
-                    unavailableStationReason = en and "Pals cannot reach the facility" or "帕鲁无法接近生产设施"
-                else
-                    found = true
-                    local batches = math.max(1, math.ceil((required or recipe.count) / recipe.count))
-                    local enough = true
-                    for material, units in pairs(recipe.materials or {}) do
-                        if availableMaterial(station.camp, material) < units * batches then
-                            enough = false
-                            break
-                        end
+    local stationEntries = stationsByOutput and stationsByOutput[item]
+    if stationEntries then
+        for _, entry in ipairs(stationEntries) do
+            local station = entry.station
+            local recipe = entry.recipe
+            local disabled = cfg.disabledStations and cfg.disabledStations[station.id]
+            if disabled then
+                disabledStationFound = true
+            elseif cfg.experimentalRemoteDispatch ~= true and station.camp ~= currentCamp then
+                unavailableStationReason = unavailableStationReason or
+                    (en and "Enter a base with a compatible facility" or "请进入有兼容设施的据点")
+            elseif station.energyRequired and station.energyWaiting then
+                unavailableStationReason = en and "Compatible facility lacks power" or "兼容生产设施缺电"
+            elseif station.cannotApproach then
+                unavailableStationReason = en and "Pals cannot reach the facility" or "帕鲁无法接近生产设施"
+            else
+                found = true
+                local batches = math.max(1, math.ceil((required or recipe.count) / recipe.count))
+                local enough = true
+                for material, units in pairs(recipe.materials or {}) do
+                    if availableMaterial(station.camp, material) < units * batches then
+                        enough = false
+                        break
                     end
-                    if enough then return "ready" end
                 end
+                if enough then return "ready" end
             end
         end
     end
@@ -376,8 +464,9 @@ local function candidateStatus(item, availableMaterial, required, campId, curren
         return "blocked", en and "Compatible station is disabled" or "兼容生产设施已被手动禁用"
     end
     local gathererReason, gathererRank = nil, 99
-    for _, gatherer in ipairs(snapshot.gatherers or {}) do
-        if gatherer.productItem == item then
+    local gathererEntries = gatherersByOutput and gatherersByOutput[item]
+    if gathererEntries then
+        for _, gatherer in ipairs(gathererEntries) do
             local disabled = cfg.disabledStations and cfg.disabledStations[gatherer.id]
             local noEnergy = gatherer.energyRequired and gatherer.energyWaiting
             local noPath = gatherer.cannotApproach
@@ -410,68 +499,87 @@ local function candidateStatus(item, availableMaterial, required, campId, curren
 end
 
 local function findGoalCandidates(context, needle, page, rowByItem, availableMaterial)
-    local items = {}
-    for _, g in ipairs(goalList) do items[g.itemId] = true end
-    for item in pairs((snapshot and snapshot.stock) or {}) do items[item] = true end
-    for item in pairs((snapshot and snapshot.recipeCatalogByOutput) or {}) do items[item] = true end
-    for _, recipe in pairs((snapshot and snapshot.recipes) or {}) do
-        if recipe.output then items[recipe.output] = true end
-    end
-    for _, gatherer in ipairs((snapshot and snapshot.gatherers) or {}) do
-        if gatherer.productItem then items[gatherer.productItem] = true end
-    end
     local rawQuery = tostring(needle or "")
-    local trimmedQuery = rawQuery:match("^%s*(.-)%s*$")
-    local normQuery = (trimmedQuery ~= "" and goalLoaded and goalMod.normalizeSearchQuery)
-        and goalMod.normalizeSearchQuery(rawQuery) or nil
-    local hasQuery = trimmedQuery ~= "" and (not normQuery or normQuery.compact ~= "")
-    local useFuzzy = hasQuery and goalLoaded and goalMod.scoreSearchMatch ~= nil
-    local lowerQ = trimmedQuery:lower()
-    local matches = {}
-    for item in pairs(items) do
-        local name = itemLabel(context, item)
-        local score = 1
-        if hasQuery then
-            if useFuzzy then
-                score = goalMod.scoreSearchMatch(normQuery or rawQuery, name, item) or 0
-            else
-                local nl, il = name:lower(), item:lower()
-                if nl == lowerQ or il == lowerQ then
-                    score = 100
-                elseif nl:find(lowerQ, 1, true) or il:find(lowerQ, 1, true) then
-                    score = 60
+    local lang = cfg.language or "zh-CN"
+    local matches
+    if candidateCache
+        and candidateCache.snapshot == snapshot
+        and candidateCache.campId == goalCampId
+        and candidateCache.query == rawQuery
+        and candidateCache.goalListVersion == goalListVersion
+        and candidateCache.language == lang then
+        matches = candidateCache.matches
+    else
+        local items = {}
+        for _, g in ipairs(goalList) do items[g.itemId] = true end
+        for item in pairs((snapshot and snapshot.stock) or {}) do items[item] = true end
+        for item in pairs((snapshot and snapshot.recipeCatalogByOutput) or {}) do items[item] = true end
+        for _, recipe in pairs((snapshot and snapshot.recipes) or {}) do
+            if recipe.output then items[recipe.output] = true end
+        end
+        for _, gatherer in ipairs((snapshot and snapshot.gatherers) or {}) do
+            if gatherer.productItem then items[gatherer.productItem] = true end
+        end
+        local trimmedQuery = rawQuery:match("^%s*(.-)%s*$")
+        local normQuery = (trimmedQuery ~= "" and goalLoaded and goalMod.normalizeSearchQuery)
+            and goalMod.normalizeSearchQuery(rawQuery) or nil
+        local hasQuery = trimmedQuery ~= "" and (not normQuery or normQuery.compact ~= "")
+        local useFuzzy = hasQuery and goalLoaded and goalMod.scoreSearchMatch ~= nil
+        local lowerQ = trimmedQuery:lower()
+        matches = {}
+        for item in pairs(items) do
+            local name = itemLabel(context, item)
+            local score = 1
+            if hasQuery then
+                if useFuzzy then
+                    score = goalMod.scoreSearchMatch(normQuery or rawQuery, name, item) or 0
                 else
-                    score = 0
+                    local nl, il = name:lower(), item:lower()
+                    if nl == lowerQ or il == lowerQ then
+                        score = 100
+                    elseif nl:find(lowerQ, 1, true) or il:find(lowerQ, 1, true) then
+                        score = 60
+                    else
+                        score = 0
+                    end
                 end
             end
+            if score > 0 then
+                local stock = goalLoaded and goalMod.campStock(snapshot, goalCampId, item)
+                    or ((snapshot and snapshot.stock and snapshot.stock[item]) or 0)
+                local hasRecipe = snapshot and snapshot.recipeAvailability and snapshot.recipeAvailability[item] ~= nil
+                    or snapshot and snapshot.recipesByOutput and snapshot.recipesByOutput[item] ~= nil or false
+                local exact = hasQuery and (score >= 100)
+                matches[#matches + 1] = {
+                    id = item, label = name, stock = stock,
+                    hasRecipe = hasRecipe, exact = exact, score = score,
+                }
+            end
         end
-        if score > 0 then
-            local stock = goalLoaded and goalMod.campStock(snapshot, goalCampId, item)
-                or ((snapshot and snapshot.stock and snapshot.stock[item]) or 0)
-            local hasRecipe = snapshot and snapshot.recipeAvailability and snapshot.recipeAvailability[item] ~= nil
-                or snapshot and snapshot.recipesByOutput and snapshot.recipesByOutput[item] ~= nil or false
-            local exact = hasQuery and (score >= 100)
-            matches[#matches + 1] = {
-                id = item, label = name, stock = stock,
-                hasRecipe = hasRecipe, exact = exact, score = score,
-            }
+        table.sort(matches, function(a, b)
+            if a.score ~= b.score then return a.score > b.score end
+            if a.exact ~= b.exact then return a.exact end
+            if a.hasRecipe ~= b.hasRecipe then return a.hasRecipe end
+            if (a.stock > 0) ~= (b.stock > 0) then return a.stock > 0 end
+            return a.label < b.label or (a.label == b.label and a.id < b.id)
+        end)
+        local baseCounts = {}
+        for _, m in ipairs(matches) do
+            baseCounts[m.label] = (baseCounts[m.label] or 0) + 1
         end
-    end
-    table.sort(matches, function(a, b)
-        if a.score ~= b.score then return a.score > b.score end
-        if a.exact ~= b.exact then return a.exact end
-        if a.hasRecipe ~= b.hasRecipe then return a.hasRecipe end
-        if (a.stock > 0) ~= (b.stock > 0) then return a.stock > 0 end
-        return a.label < b.label or (a.label == b.label and a.id < b.id)
-    end)
-    local baseCounts = {}
-    for _, m in ipairs(matches) do
-        baseCounts[m.label] = (baseCounts[m.label] or 0) + 1
-    end
-    for _, m in ipairs(matches) do
-        if (baseCounts[m.label] or 0) > 1 then
-            m.label = m.label .. " · " .. m.id
+        for _, m in ipairs(matches) do
+            if (baseCounts[m.label] or 0) > 1 then
+                m.label = m.label .. " · " .. m.id
+            end
         end
+        candidateCache = {
+            snapshot = snapshot,
+            campId = goalCampId,
+            query = rawQuery,
+            goalListVersion = goalListVersion,
+            language = lang,
+            matches = matches,
+        }
     end
     local perPage = 4
     local total = #matches
@@ -1345,8 +1453,26 @@ local function countReviewItems(deliv)
     return count
 end
 
+local function cancelPreview(target)
+    local job = target or previewScan
+    if target and previewScan == target then
+        previewScan = nil
+    elseif not target then
+        previewScan = nil
+    end
+    if type(job) == "table" then
+        local st = job.stepper
+        job.stepper = nil
+        job.result = nil
+        job.coldItems = nil
+        if type(st) == "table" and type(st.cancel) == "function" then
+            pcall(st.cancel, st)
+        end
+    end
+end
+
 local function closePanel(context, opts)
-    previewScan = nil
+    cancelPreview()
     selectedException = nil
     reviewModalOpen = false
     lastLiveSearchText = nil
@@ -1354,6 +1480,7 @@ local function closePanel(context, opts)
 end
 
 local function draw(context, plan, drawOpts)
+    local drawStart = os.clock()
     local function labelItem(id) return itemLabel(context, id) end
     local lang = cfg.language or "zh-CN"
     local en = lang == "en-US"
@@ -1413,8 +1540,10 @@ local function draw(context, plan, drawOpts)
             rowByItem[row.itemId] = row
         end
     end
+    local candStart = os.clock()
     local candidates, candPage, candPages, totalCandidates = findGoalCandidates(
         context, goalQuery, goalCandPage, rowByItem, availableMaterial)
+    local candidatesMs = (os.clock() - candStart) * 1000
     goalCandPage = candPage
     local exceptions, needsReview = buildGoalExceptions(context, evalRes.rows, en)
     activeExceptions = exceptions
@@ -1520,6 +1649,7 @@ local function draw(context, plan, drawOpts)
     content.exceptionDetail = selectedException
     content.reviewModal = reviewModal
     local modeLabel = blocked and t("status_manual") or (automation and t("status_running") or t("status_paused"))
+    local showStart = os.clock()
     local shown, clamped = pcall(panel.show, context, {
         title = t("goal_console_title"),
         modeLabel = modeLabel,
@@ -1532,11 +1662,17 @@ local function draw(context, plan, drawOpts)
         exceptionDetail = selectedException,
         selectedException = selectedException,
     })
+    local panelShowMs = (os.clock() - showStart) * 1000
     if shown then
         if type(clamped) == "number" then viewPage = math.max(1, clamped) end
     else
         pcall(closePanel, context)
         log("Panel unavailable: " .. tostring(clamped))
+    end
+    local drawMs = (os.clock() - drawStart) * 1000
+    if drawMs >= 25 then
+        log(("Draw timings total=%.1f ms candidates=%.1f panelShow=%.1f"):format(
+            drawMs, candidatesMs, panelShowMs))
     end
 end
 
@@ -1838,7 +1974,7 @@ end
 
 local function hasInFlightDelivery()
     for _, rec in pairs(deliveries) do
-        if not rec.manual then return true end
+        if rec.kind ~= "T" and not rec.manual then return true end
     end
     return false
 end
@@ -2077,16 +2213,27 @@ local function discardNativeSnapshotRefs(nextSnapshot)
     for _, camp in ipairs(nextSnapshot.camps) do camp.containers = nil end
 end
 
+local function formatSnapshotTimings(t)
+    if type(t) ~= "table" then return "" end
+    return ("camps=%.1f stgFind=%.1f stgScan=%.1f(raw=%d camp=%d slots=%d/%d) stnFind=%.1f stnScan=%.1f cat=%.1f avail=%.1f gath=%.1f exp=%.1f"):format(
+        t.campsMs or 0, t.storageFindMs or 0, t.storageScanMs or 0,
+        t.rawChests or 0, t.campChests or 0, t.nonEmptySlots or 0, t.totalSlots or 0,
+        t.stationsFindMs or 0, t.stationsScanMs or 0,
+        t.catalogMs or 0, t.availMs or 0, t.gatherersMs or 0, t.expeditionsMs or 0)
+end
+
 local function refreshImpl(context, scheduled, inspect, manual, forceExpedition, forceRecipeReload)
-    local started = manual and os.clock()
+    local totalStart = os.clock()
     if (forceRecipeReload or not snapshot) and game.invalidateRecipeEligibility then
         game.invalidateRecipeEligibility()
     end
+    local snapStart = os.clock()
     local nextSnapshot = game.snapshot(context)
+    local snapMs = (os.clock() - snapStart) * 1000
     lastAutoScanAt = os.clock()
-    if started then
+    if manual then
         log(("Manual inventory scan elapsed=%.1f ms camps=%d chests=%d stations=%d incomplete=%s"):format(
-            (os.clock() - started) * 1000, #nextSnapshot.camps, nextSnapshot.chests,
+            snapMs, #nextSnapshot.camps, nextSnapshot.chests,
             #nextSnapshot.stations, tostring(nextSnapshot.incomplete == true)))
     end
     nextSnapshot.at = os.time()
@@ -2105,6 +2252,7 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
         end
     end
     local wasAutomation = automation
+    local recStart = os.clock()
     local awaitingSubmission = reconcileDeliveries(nextSnapshot)
     updateOrderStalls(nextSnapshot)
     if goalLoaded then
@@ -2128,8 +2276,11 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
             end
         end
     end
+    local reconcileMs = (os.clock() - recStart) * 1000
+    local planMs = 0
     local plannedInRefresh, refreshPlan, refreshWhy, refreshNextExpiry = false, nil, nil, nil
     if automation and scheduled then
+        local planStart = os.clock()
         local onlyCamp
         if not cfg.experimentalRemoteDispatch then onlyCamp = context.currentCamp end
         if awaitingSubmission then
@@ -2155,7 +2306,9 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
                 refreshPlan, refreshWhy, refreshNextExpiry = nil, why, nextExpiry
             end
         end
+        planMs = (os.clock() - planStart) * 1000
     end
+    local wfStart = os.clock()
     if wasAutomation and not automation and next(modManagedPals) ~= nil then
         pcall(releaseAllModManagedPals, context, "auto_paused")
     end
@@ -2178,7 +2331,10 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
             end
         end
     end
+    local workforceMs = (os.clock() - wfStart) * 1000
+    local expeditionMs = 0
     if (forceExpedition or (automation and scheduled and cfg.experimentalAutoExpedition == true)) and not nextSnapshot.incomplete then
+        local expStart = os.clock()
         local missingMaterials = nil
         if goalLoaded and #goalList > 0 and planner.collectMissingMaterials then
             local _, planOpts = planningInputs()
@@ -2188,6 +2344,7 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
             if okMiss and type(miss) == "table" then missingMaterials = miss end
         end
         pcall(runExpeditionCycle, context, nextSnapshot, missingMaterials, forceExpedition == true)
+        expeditionMs = (os.clock() - expStart) * 1000
     end
     discardNativeSnapshotRefs(nextSnapshot)
     snapshot = nextSnapshot
@@ -2201,10 +2358,17 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
     else
         planDirty = true
     end
+    local totalMs = (os.clock() - totalStart) * 1000
+    if manual or totalMs >= 40 then
+        local timingStr = formatSnapshotTimings(nextSnapshot.timings)
+        log(("Refresh timings total=%.1f ms snap=%.1f rec=%.1f plan=%.1f wf=%.1f exp=%.1f%s"):format(
+            totalMs, snapMs, reconcileMs, planMs, workforceMs, expeditionMs,
+            timingStr ~= "" and (" | " .. timingStr) or ""))
+    end
 end
 
 local function refresh(context, scheduled, inspect, manual, forceExpedition, forceRecipeReload)
-    previewScan = nil
+    cancelPreview()
     local ownLock = not refreshing
     if ownLock then refreshing = true end
     local ok, err = pcall(refreshImpl, context, scheduled, inspect, manual, forceExpedition, forceRecipeReload)
@@ -2212,69 +2376,174 @@ local function refresh(context, scheduled, inspect, manual, forceExpedition, for
     if not ok then error(err) end
 end
 
+local function isPreviewActive()
+    if not previewScan then return false end
+    if previewScan.lastQueuedAt and (os.clock() - previewScan.lastQueuedAt) > 10 then
+        log("Abandoning stale preview scan (>10s without progress)")
+        cancelPreview()
+        return false
+    end
+    return true
+end
+
 local function queuePreviewSlice(job)
-    ExecuteWithDelay(12, function()
-        if previewScan == job then schedule("previewSlice", job) end
+    if type(ExecuteWithDelay) ~= "function" then
+        log("Preview slice unavailable: ExecuteWithDelay missing")
+        return false
+    end
+    local gen = job.sessionGen
+    job.lastQueuedAt = os.clock()
+    local okQueue, errQueue = pcall(ExecuteWithDelay, 12, function()
+        if sessionGen == gen and previewScan == job then
+            local okSched, errSched = pcall(schedule, "previewSlice", job)
+            if not okSched then
+                cancelPreview(job)
+                log("Preview slice schedule failed: " .. tostring(errSched))
+            end
+        end
     end)
+    if not okQueue then
+        log("Preview slice ExecuteWithDelay failed: " .. tostring(errQueue))
+        return false
+    end
+    return true
 end
 
 local function beginPreview(context, profile)
-    if previewScan then return end
-    local job = { context = context, profile = profile, started = os.clock(), slices = 0, maxSliceMs = 0 }
-    job.reader = coroutine.create(function()
-        local function checkpoint()
-            if os.clock() - job.sliceStarted >= 0.005 then
-                coroutine.yield()
-                return true
-            end
-        end
-        local result = game.snapshot(context, checkpoint)
-        discardNativeSnapshotRefs(result)
-        -- Localize cold candidates incrementally before drawing the full console.
-        for _, items in ipairs({ result.stock, result.recipeCatalogByOutput or {} }) do
-            for item in pairs(items) do
-                itemLabel(job.liveContext, item)
-                checkpoint()
-            end
-        end
-        for _, recipe in pairs(result.recipes) do
-            if recipe.output then itemLabel(job.liveContext, recipe.output) end
-            checkpoint()
-        end
-        return result
-    end)
+    if isPreviewActive() then return end
+    local job = {
+        playerId = context.playerId,
+        profile = profile,
+        sessionGen = sessionGen,
+        started = os.clock(),
+        slices = 0,
+        maxSliceMs = 0,
+        activeCpuMs = 0,
+        stage = "scan",
+        stepper = game.createPreviewStepper(context),
+        result = nil,
+        coldItems = nil,
+        coldIdx = 1,
+    }
+    if hookMode then
+        job.lastQueuedAt = os.clock()
+        previewScan = job
+        return
+    end
     previewScan = job
-    queuePreviewSlice(job)
+    if not queuePreviewSlice(job) then
+        cancelPreview(job)
+        log("Failed to queue initial preview slice")
+        if not snapshot then closePanel(context) end
+    end
 end
 
 local function advancePreview(job)
-    if previewScan ~= job or not panel.isOpen() then return end
+    if previewScan ~= job then return end
+    if job.sessionGen ~= sessionGen or not panel.isOpen() then
+        cancelPreview(job)
+        return
+    end
     local context = game.player()
     if not context or context.world .. "-" .. context.guild ~= job.profile
-        or context.playerId ~= job.context.playerId or snapshotProfile ~= job.profile
-        or not game.valid(job.context.pc) or not game.valid(job.context.playerState)
-        or not game.valid(job.context.baseManager) or not game.valid(job.context.mapManager) then
+        or context.playerId ~= job.playerId or snapshotProfile ~= job.profile then
         closePanel(context)
         return
     end
-    job.liveContext = context
-    job.sliceStarted = os.clock()
-    local ok, result = coroutine.resume(job.reader)
-    local sliceMs = (os.clock() - job.sliceStarted) * 1000
+    local sliceStart = os.clock()
+    job.lastQueuedAt = sliceStart
+    local budgetSec = 0.006
+    local didWork = false
+    local finished = false
+
+    if job.stage == "scan" then
+        didWork = true
+        local okStep, done, res = pcall(job.stepper.step, job.stepper, context, budgetSec)
+        if not okStep then
+            local sliceMs = (os.clock() - sliceStart) * 1000
+            job.slices = job.slices + 1
+            job.maxSliceMs = math.max(job.maxSliceMs, sliceMs)
+            job.activeCpuMs = (job.activeCpuMs or 0) + sliceMs
+            cancelPreview(job)
+            log("Preview scan aborted: " .. tostring(done))
+            if not snapshot then closePanel(context) end
+            return
+        end
+        if done then
+            if not res then
+                cancelPreview(job)
+                if not snapshot then closePanel(context) end
+                return
+            end
+            discardNativeSnapshotRefs(res)
+            job.result = res
+            job.stepper = nil
+            local coldItems = {}
+            local seenCold = {}
+            for _, items in ipairs({ res.stock, res.recipeCatalogByOutput or {} }) do
+                for item in pairs(items) do
+                    if not changedLabels[item] and not seenCold[item] then
+                        seenCold[item] = true
+                        coldItems[#coldItems + 1] = item
+                    end
+                end
+            end
+            for _, rec in pairs(res.recipes or {}) do
+                local out = rec.output
+                if out and not changedLabels[out] and not seenCold[out] then
+                    seenCold[out] = true
+                    coldItems[#coldItems + 1] = out
+                end
+            end
+            job.coldItems = coldItems
+            job.coldIdx = 1
+            job.stage = "labels"
+            if #coldItems == 0 then
+                finished = true
+            end
+        end
+    end
+
+    if not finished and job.stage == "labels" then
+        local coldItems = job.coldItems or {}
+        local totalCold = #coldItems
+        while job.coldIdx <= totalCold do
+            if didWork and (os.clock() - sliceStart) >= budgetSec then
+                break
+            end
+            local item = coldItems[job.coldIdx]
+            job.coldIdx = job.coldIdx + 1
+            didWork = true
+            itemLabel(context, item)
+        end
+        if job.coldIdx > totalCold then
+            finished = true
+        end
+    end
+
+    local sliceMs = (os.clock() - sliceStart) * 1000
     job.slices = job.slices + 1
     job.maxSliceMs = math.max(job.maxSliceMs, sliceMs)
-    if not ok then
-        previewScan = nil
-        if not snapshot then closePanel(context) end
-        error(debug.traceback(job.reader, tostring(result)), 0)
-    end
-    if coroutine.status(job.reader) ~= "dead" then
-        queuePreviewSlice(job)
+    job.activeCpuMs = (job.activeCpuMs or 0) + sliceMs
+
+    if not finished then
+        if hookMode then
+            return
+        end
+        if not queuePreviewSlice(job) then
+            cancelPreview(job)
+            log("Failed to queue next preview slice")
+            if not snapshot then closePanel(context) end
+        end
         return
     end
-    previewScan = nil
+
+    local result = job.result
+    cancelPreview(job)
     result.displayOnly = true
     result.at = os.time()
+    result.manualReview = result.manualReview or {}
+    result.awaiting = result.awaiting or {}
     result.awaitingCampByItem = {}
     for _, record in pairs(deliveries) do
         if record.kind == "T" or record.manual then
@@ -2287,12 +2556,17 @@ local function advancePreview(job)
     countPending(result)
     snapshot = result
     planDirty = true
-    lastAutoScanAt = os.clock()
+    if not automation and not hasInFlightDelivery() and next(modManagedPals) == nil then
+        lastAutoScanAt = os.clock()
+    end
     if not panel.isTextFocused(context) then
         draw(context, cachedPlan, { readOnly = true })
     end
-    log(("Inventory preview elapsed=%.1f ms slices=%d slowest=%.1f ms incomplete=%s"):format(
-        (os.clock() - job.started) * 1000, job.slices, job.maxSliceMs, tostring(result.incomplete == true)))
+    local timingStr = formatSnapshotTimings(result.timings)
+    log(("Inventory preview elapsed=%.1f ms cpu=%.1f ms slices=%d slowest=%.1f ms incomplete=%s%s"):format(
+        (os.clock() - job.started) * 1000, job.activeCpuMs or 0, job.slices, job.maxSliceMs,
+        tostring(result.incomplete == true),
+        timingStr ~= "" and (" | " .. timingStr) or ""))
 end
 
 local function handle(action, step)
@@ -2300,7 +2574,7 @@ local function handle(action, step)
         advancePreview(step)
         return
     end
-    local fromMouse = (action == "click" or action == "deferredClick")
+    local fromMouse = (action == "click" or action == "deferredClick" or action == "directClick")
     local cachedCtx, cachedReason, playerChecked = nil, nil, false
     local function getPlayer()
         if not playerChecked then
@@ -2310,7 +2584,7 @@ local function handle(action, step)
         return cachedCtx, cachedReason
     end
 
-    if action == "deferredClick" then
+    if action == "deferredClick" or action == "directClick" then
         if not panel.isOpen() or type(step) ~= "table" then return end
         action, step = step.action, step
         if not action then return end
@@ -2328,7 +2602,16 @@ local function handle(action, step)
         action = "manualRefresh"
     end
 
+    if action == "toggle" then
+        local nowClk = os.clock()
+        if lastToggleClock and (nowClk - lastToggleClock) < 0.15 then
+            return
+        end
+        lastToggleClock = nowClk
+    end
+
     if (action == "toggle" or action == "close") and panel.isOpen() then
+        if action == "close" then lastToggleClock = nil end
         closePanel(getPlayer())
         return
     end
@@ -2344,6 +2627,7 @@ local function handle(action, step)
             if panel.clearTextFocus then panel.clearTextFocus(cancelCtx) end
             return
         else
+            lastToggleClock = nil
             closePanel(cancelCtx, { fromEscape = true })
             return
         end
@@ -2359,7 +2643,13 @@ local function handle(action, step)
     end
     local profile = context.world .. "-" .. context.guild
     if profile ~= snapshotProfile then
-        previewScan = nil
+        if panel.isOpen() then
+            closePanel(context)
+        end
+        sessionGen = sessionGen + 1
+        cancelPreview()
+        candidateCache = nil
+        goalListVersion = goalListVersion + 1
         snapshot, snapshotProfile, workforceSnapshot = nil, profile, nil
         goalsPath = directory .. "../goals-" .. profile .. ".tsv"
         goals, goalList, goalError = loadAllGoals(profile)
@@ -2371,7 +2661,7 @@ local function handle(action, step)
         lastLiveSearchText = ""
         activeExceptions, selectedException, reviewModalOpen = {}, nil, false
         lastExpeditionError = nil
-        lastManualRefreshClock, lastWorkforceScanAt, lastAutoScanAt = nil, 0, 0
+        lastManualRefreshClock, lastToggleClock, lastWorkforceScanAt, lastAutoScanAt = nil, nil, 0, 0
         pendingImmediateRefresh, justSubmittedOrder = false, false
         orderProgressTrack = {}
         changedLabels = {}
@@ -2401,21 +2691,32 @@ local function handle(action, step)
 
     if action == "toggle" then
         local started = os.clock()
+        lastToggleClock = started
         if snapshot then
             draw(context, cachedPlan, { readOnly = true })
         else
-            panel.showLoading(context, cfg.language)
+            local okLoad, errLoad = pcall(panel.showLoading, context, cfg.language)
+            if not okLoad then
+                log("Loading panel unavailable: " .. tostring(errLoad))
+                pcall(closePanel, context)
+                return
+            end
         end
         if panel.isOpen() then
-            beginPreview(context, profile)
-            log(("Panel opened elapsed=%.1f ms cached=%s"):format(
-                (os.clock() - started) * 1000, tostring(snapshot ~= nil)))
+            local freshAuth = snapshot ~= nil and not snapshot.displayOnly
+                and lastAutoScanAt > 0 and (os.clock() - lastAutoScanAt) < 2.0
+            if not freshAuth then
+                beginPreview(context, profile)
+            end
+            log(("Panel opened elapsed=%.1f ms cached=%s freshAuth=%s"):format(
+                (os.clock() - started) * 1000, tostring(snapshot ~= nil), tostring(freshAuth)))
         end
+        lastToggleClock = os.clock()
         return
     end
     if action == "refresh" and panel.isOpen() then
-        if previewScan then return end
         if not automation and not hasInFlightDelivery() and next(modManagedPals) == nil then
+            if isPreviewActive() then return end
             if not panel.isTextFocused(context) then beginPreview(context, profile) end
             return
         end
@@ -2478,13 +2779,17 @@ local function handle(action, step)
                 and "Enter a craft quantity between 1 and 1000000."
                 or "请输入 1 到 1000000 之间的制造数量。"
         end
-        if snapshot and snapshot.displayOnly then
-            refresh(context, false, false, false)
-        end
+        refresh(context, false, false, false)
         if not snapshot or snapshot.incomplete then
             return false, cfg.language == "en-US"
                 and "Inventory is still syncing; try again shortly."
                 or "库存正在同步中，请稍后再设定制造数量。"
+        end
+        if campId ~= "*" and not (snapshot.campById and snapshot.campById[campId]) then
+            goalCampId = normalizeGoalCampId()
+            return false, cfg.language == "en-US"
+                and "Selected base no longer exists; please re-select a base."
+                or "所选据点已不存在，请重新选择据点。"
         end
         local curStock = goalLoaded and goalMod.campStock(snapshot, campId, item)
             or ((snapshot and snapshot.stock and snapshot.stock[item]) or 0)
@@ -2551,16 +2856,28 @@ local function handle(action, step)
                 end
                 if not isHardBlocked and not pendingImmediateRefresh then
                     pendingImmediateRefresh = true
-                    if type(ExecuteWithDelay) == "function" then
-                        local okDelay = pcall(ExecuteWithDelay, 60, function()
+                    if hookMode then
+                        local okDelay = scheduleFrameTimer(0.060, function()
                             pendingImmediateRefresh = false
                             if automation and not blocked then
-                                schedule("refresh")
+                                runAction("refresh")
                             end
                         end)
                         if not okDelay then pendingImmediateRefresh = false end
                     else
-                        pendingImmediateRefresh = false
+                        local gen = sessionGen
+                        if type(ExecuteWithDelay) == "function" then
+                            local okDelay = pcall(ExecuteWithDelay, 60, function()
+                                if sessionGen ~= gen then return end
+                                pendingImmediateRefresh = false
+                                if automation and not blocked then
+                                    schedule("refresh")
+                                end
+                            end)
+                            if not okDelay then pendingImmediateRefresh = false end
+                        else
+                            pendingImmediateRefresh = false
+                        end
                     end
                 end
             end
@@ -2844,6 +3161,9 @@ local function handle(action, step)
     end
 
     if snapshot.displayOnly then
+        if action == "automation" then
+            displayedPlan = lastTickMessage
+        end
         draw(context, cachedPlan, { forceSearchText = forceSearchText, forceTargetText = forceTargetText, readOnly = true })
         return
     end
@@ -2901,79 +3221,416 @@ local function handle(action, step)
     })
 end
 
+runAction = function(action, step, lockHeld)
+    local isScan = (action == "refresh" or action == "manualRefresh")
+    if isScan and not lockHeld then
+        if refreshing then return end
+        refreshing = true
+    end
+    if panel.beginHandleFrame then panel.beginHandleFrame() end
+    local ok, reason = xpcall(handle, debug.traceback, action, step)
+    if panel.endHandleFrame then panel.endHandleFrame() end
+    if isScan then refreshing = false end
+    if not ok then
+        if action == "previewSlice" then cancelPreview(step) end
+        if automation and action ~= "previewSlice" then
+            automation = false
+            lastTickMessage = "出现接口错误，补货已暂停"
+            if next(modManagedPals) ~= nil then
+                pcall(function()
+                    local c = game.player()
+                    if c then releaseAllModManagedPals(c, "error_paused") end
+                end)
+            end
+        end
+        log(reason)
+    end
+end
+
 schedule = function(action, step)
+    if hookMode then
+        runAction(action, step)
+        return
+    end
     local isScan = (action == "refresh" or action == "manualRefresh")
     if isScan then
         if refreshing then return end
         refreshing = true
     end
-    ExecuteInGameThread(function()
-        if panel.beginHandleFrame then panel.beginHandleFrame() end
-        local ok, reason = xpcall(function() handle(action, step) end, debug.traceback)
-        if panel.endHandleFrame then panel.endHandleFrame() end
+    local okDispatch, dispatchErr = pcall(ExecuteInGameThread, function()
+        runAction(action, step, isScan)
+    end)
+    if not okDispatch then
         if isScan then refreshing = false end
-        if not ok then
-            if action == "previewSlice" and previewScan == step then previewScan = nil end
-            if automation then
-                automation = false
-                lastTickMessage = "出现接口错误，补货已暂停"
-                if next(modManagedPals) ~= nil then
-                    pcall(function()
-                        local c = game.player()
-                        if c then releaseAllModManagedPals(c, "error_paused") end
-                    end)
+        if action == "previewSlice" then cancelPreview(step) end
+        log("ExecuteInGameThread failed (" .. tostring(action) .. "): " .. tostring(dispatchErr))
+    end
+end
+
+-- Allocation-free GameThread input polling helpers (used only when TickWorldHUDs hook is active)
+local function readIndex(o, k)
+    return o[k]
+end
+
+local function callGet(p)
+    return p:get()
+end
+
+local function callFName(name)
+    return FName(name)
+end
+
+local function callIsInputKeyDown(pc, fkey)
+    return pc:IsInputKeyDown(fkey)
+end
+
+local function callIsControlDown(palUi)
+    return palUi:IsControlDown_ForUI()
+end
+
+local function callIsShiftDown(palUi)
+    return palUi:IsShiftDown_ForUI()
+end
+
+local function unwrapParam(p)
+    if p == nil then return nil end
+    local tp = type(p)
+    if tp == "userdata" or tp == "table" then
+        local okGetter, getter = pcall(readIndex, p, "get")
+        if okGetter and type(getter) == "function" then
+            local okVal, val = pcall(callGet, p)
+            if okVal then return val end
+            return nil
+        end
+    end
+    return p
+end
+
+local pollKeyNames = {
+    "F10", "Escape", "F4", "F", "G", "R",
+    "LeftControl", "RightControl", "LeftShift", "RightShift",
+}
+local fkeyCache = nil
+local fkeyMaker = nil
+local cachedPalUi = nil
+local cachedPalUiFinder = nil
+
+local function ensureFKeys()
+    if FName == nil then return nil end
+    if fkeyCache and fkeyMaker == FName then return fkeyCache end
+    local built = {}
+    for i = 1, #pollKeyNames do
+        local name = pollKeyNames[i]
+        local ok, fname = pcall(callFName, name)
+        if not ok or not fname then return nil end
+        built[name] = { KeyName = fname }
+    end
+    fkeyCache = built
+    fkeyMaker = FName
+    return fkeyCache
+end
+
+local function getPalUiUtility()
+    if StaticFindObject == nil then return nil end
+    if cachedPalUiFinder ~= StaticFindObject then
+        cachedPalUi = nil
+        cachedPalUiFinder = StaticFindObject
+    end
+    if cachedPalUi and game.valid(cachedPalUi) then return cachedPalUi end
+    local ok, found = pcall(StaticFindObject, "/Script/Pal.Default__PalUIUtility")
+    if ok and game.valid(found) then
+        cachedPalUi = found
+        return found
+    end
+    cachedPalUi = nil
+    return nil
+end
+
+local keyStates = {
+    F10 = { prev = nil },
+    Escape = { prev = nil },
+    F4 = { prev = nil },
+    F = { prev = nil },
+    G = { prev = nil },
+    R = { prev = nil },
+}
+local keyFailStreak = 0
+local keyPollRetryAt = 0
+local keyPollWarned = false
+local keyFailThisTick = false
+local wasPanelOpen = false
+local lastBgCheckAt = 0
+local lastLiveSearchPollAt = 0
+local hudTickSeen = false
+local tickContext = { pc = nil }
+
+local function resetOpenKeyStates()
+    keyStates.Escape.prev = nil
+    keyStates.F4.prev = nil
+    keyStates.F.prev = nil
+    keyStates.G.prev = nil
+    keyStates.R.prev = nil
+end
+
+local function resetAllKeyStates()
+    keyStates.F10.prev = nil
+    resetOpenKeyStates()
+    wasPanelOpen = false
+    lastBgCheckAt = 0
+    lastLiveSearchPollAt = 0
+    keyFailStreak = 0
+    keyPollRetryAt = 0
+    keyPollWarned = false
+    keyFailThisTick = false
+    hudTickSeen = false
+    cachedPalUi = nil
+end
+
+local function pollKeyEdge(pc, keyName, nowClk)
+    if keyPollRetryAt > 0 and nowClk < keyPollRetryAt then return false end
+    local keys = ensureFKeys()
+    if not keys then return false end
+    local fkey = keys[keyName]
+    if not fkey then return false end
+    local ok, down = pcall(callIsInputKeyDown, pc, fkey)
+    if not ok then
+        if not keyFailThisTick then
+            keyFailThisTick = true
+            keyFailStreak = keyFailStreak + 1
+            if keyFailStreak >= 30 then
+                keyPollRetryAt = nowClk + 5.0
+                keyFailStreak = 0
+                if not keyPollWarned then
+                    keyPollWarned = true
+                    log("Key polling backing off 5s after 30 consecutive IsInputKeyDown failures: " .. tostring(down))
                 end
             end
-            log(reason)
         end
-    end)
+        return false
+    end
+    keyFailStreak = 0
+    keyPollRetryAt = 0
+    keyPollWarned = false
+    local isDown = (down == true)
+    local st = keyStates[keyName]
+    local prev = st.prev
+    st.prev = isDown
+    return isDown and prev == false
 end
 
--- Real mouse click binding (active only when panel is open; Enter is left to IME/Slate).
--- All keybind callbacks check only pure Lua state and never touch UObject/UMG on the keybind thread.
-if Key.LEFT_MOUSE_BUTTON then
-    RegisterKeyBind(Key.LEFT_MOUSE_BUTTON, function()
-        if panel.isOpen() then schedule("click") end
-    end)
+local function isCtrlDown(pc)
+    local keys = ensureFKeys()
+    if keys then
+        local okL, downL = pcall(callIsInputKeyDown, pc, keys.LeftControl)
+        if okL and downL == true then return true end
+        local okR, downR = pcall(callIsInputKeyDown, pc, keys.RightControl)
+        if okR and downR == true then return true end
+    end
+    local palUi = getPalUiUtility()
+    if palUi then
+        local okU, downU = pcall(callIsControlDown, palUi)
+        if okU and downU == true then return true end
+    end
+    return false
 end
 
--- Safe shortcuts (bare F10 avoids Ctrl dodge-roll; bare arrow/Home/PgUp/PgDn never bound so Chinese IME never conflicts)
-RegisterKeyBind(Key.F10, function() schedule("toggle") end)
-RegisterKeyBind(Key.F, { ModifierKey.CONTROL }, function() if panel.isOpen() then schedule("search") end end)
-RegisterKeyBind(Key.G, { ModifierKey.CONTROL }, function() if panel.isOpen() then schedule("target") end end)
-RegisterKeyBind(Key.F4, function() if panel.isOpen() then schedule("confirm") end end)
-RegisterKeyBind(Key.R, { ModifierKey.CONTROL, ModifierKey.SHIFT }, function() if panel.isOpen() then schedule("acknowledge") end end)
-RegisterKeyBind(Key.ESCAPE, function() if panel.isOpen() then schedule("escape") end end)
-if Key.SPACE_BAR then
-    RegisterKeyBind(Key.SPACE_BAR, function()
-        if panel.isOpen() and panel.isSearchBoxActive and panel.isSearchBoxActive() then
-            if type(ExecuteWithDelay) == "function" then
-                local ok = pcall(ExecuteWithDelay, 50, function()
-                    if panel.isOpen() and panel.isSearchBoxActive and panel.isSearchBoxActive() then
-                        schedule("spaceSearch")
-                    end
-                end)
-                if not ok then schedule("spaceSearch") end
-            else
-                schedule("spaceSearch")
+local function isShiftDown(pc)
+    local keys = ensureFKeys()
+    if keys then
+        local okL, downL = pcall(callIsInputKeyDown, pc, keys.LeftShift)
+        if okL and downL == true then return true end
+        local okR, downR = pcall(callIsInputKeyDown, pc, keys.RightShift)
+        if okR and downR == true then return true end
+    end
+    local palUi = getPalUiUtility()
+    if palUi then
+        local okU, downU = pcall(callIsShiftDown, palUi)
+        if okU and downU == true then return true end
+    end
+    return false
+end
+
+local function onHudTickImpl(hudParam)
+    local nowClk = os.clock()
+    drainFrameTimers(nowClk)
+
+    local hud = unwrapParam(hudParam)
+    if not game.valid(hud) then return end
+    local okPc, rawPc = pcall(readIndex, hud, "PlayerOwner")
+    if not okPc or rawPc == nil then return end
+    local pc = unwrapParam(rawPc)
+    if not game.valid(pc) then return end
+
+    if not hudTickSeen then
+        hudTickSeen = true
+        log("TickWorldHUDs active (keysArmed=" .. tostring(ensureFKeys() ~= nil) .. ")")
+    end
+
+    local isOpen = panel.isOpen()
+    if isOpen ~= wasPanelOpen then
+        wasPanelOpen = isOpen
+        resetOpenKeyStates()
+    end
+
+    keyFailThisTick = false
+    local keyPollActive = (keyPollRetryAt == 0 or nowClk >= keyPollRetryAt)
+    if keyPollActive and pollKeyEdge(pc, "F10", nowClk) then
+        runAction("toggle")
+        return
+    end
+
+    if isOpen then
+        if panel.pollButtonPress then
+            tickContext.pc = pc
+            local okBtn, act = pcall(panel.pollButtonPress, tickContext)
+            tickContext.pc = nil
+            if okBtn and act then
+                runAction("directClick", act)
+                return
             end
         end
+
+        if keyPollRetryAt == 0 or nowClk >= keyPollRetryAt then
+            if pollKeyEdge(pc, "Escape", nowClk) then runAction("escape"); return end
+            if pollKeyEdge(pc, "F4", nowClk) then runAction("confirm"); return end
+            if pollKeyEdge(pc, "F", nowClk) and isCtrlDown(pc) then runAction("search"); return end
+            if pollKeyEdge(pc, "G", nowClk) and isCtrlDown(pc) then runAction("target"); return end
+            if pollKeyEdge(pc, "R", nowClk) and isCtrlDown(pc) and isShiftDown(pc) then runAction("acknowledge"); return end
+        end
+
+        if previewScan ~= nil then
+            runAction("previewSlice", previewScan)
+            return
+        end
+
+        if snapshot ~= nil and not selectedException and not reviewModalOpen
+            and panel.pollSearchTextIfFocused
+            and (nowClk - lastLiveSearchPollAt) >= 0.20 then
+            lastLiveSearchPollAt = nowClk
+            tickContext.pc = pc
+            local okSearch, raw = pcall(panel.pollSearchTextIfFocused, tickContext)
+            tickContext.pc = nil
+            if okSearch and raw ~= nil and (raw ~= lastLiveSearchText or raw ~= goalQuery) then
+                runAction("liveSearch")
+                return
+            end
+        end
+    end
+
+    if (nowClk - lastBgCheckAt) >= 1.0 then
+        lastBgCheckAt = nowClk
+        local interval = backgroundScanInterval()
+        if interval and (lastAutoScanAt == 0 or (nowClk - lastAutoScanAt) >= (interval - 0.5)) then
+            runAction("refresh")
+        end
+    end
+end
+
+local function onHudTick(hudParam)
+    if hookDisabled or inTick then return end
+    inTick = true
+    local ok, err = xpcall(onHudTickImpl, debug.traceback, hudParam)
+    tickContext.pc = nil
+    inTick = false
+    if ok then
+        hookErrorCount = 0
+    else
+        hookErrorCount = hookErrorCount + 1
+        log("TickWorldHUDs hook error: " .. tostring(err))
+        if hookErrorCount >= 10 then
+            hookDisabled = true
+            frameTimers = {}
+            pcall(closePanel, nil, { skipDeferred = true })
+            log("TickWorldHUDs hook self-disabled after 10 consecutive errors (input released)")
+        end
+    end
+end
+
+local function installLegacyBindings()
+    -- Real mouse click binding (active only when panel is open; Enter is left to IME/Slate).
+    -- All keybind callbacks check only pure Lua state and never touch UObject/UMG on the keybind thread.
+    if Key.LEFT_MOUSE_BUTTON then
+        RegisterKeyBind(Key.LEFT_MOUSE_BUTTON, function()
+            if panel.isOpen() then schedule("click") end
+        end)
+    end
+
+    -- Safe shortcuts (bare F10 avoids Ctrl dodge-roll; bare arrow/Home/PgUp/PgDn never bound so Chinese IME never conflicts)
+    RegisterKeyBind(Key.F10, function() schedule("toggle") end)
+    RegisterKeyBind(Key.F, { ModifierKey.CONTROL }, function() if panel.isOpen() then schedule("search") end end)
+    RegisterKeyBind(Key.G, { ModifierKey.CONTROL }, function() if panel.isOpen() then schedule("target") end end)
+    RegisterKeyBind(Key.F4, function() if panel.isOpen() then schedule("confirm") end end)
+    RegisterKeyBind(Key.R, { ModifierKey.CONTROL, ModifierKey.SHIFT }, function() if panel.isOpen() then schedule("acknowledge") end end)
+    RegisterKeyBind(Key.ESCAPE, function() if panel.isOpen() then schedule("escape") end end)
+    if Key.SPACE_BAR then
+        RegisterKeyBind(Key.SPACE_BAR, function()
+            if panel.isOpen() and panel.isSearchBoxActive and panel.isSearchBoxActive() then
+                local gen = sessionGen
+                if type(ExecuteWithDelay) == "function" then
+                    local ok = pcall(ExecuteWithDelay, 50, function()
+                        if sessionGen == gen and panel.isOpen() and panel.isSearchBoxActive and panel.isSearchBoxActive() then
+                            schedule("spaceSearch")
+                        end
+                    end)
+                    if not ok then schedule("spaceSearch") end
+                else
+                    schedule("spaceSearch")
+                end
+            end
+        end)
+    end
+
+    -- Adaptive background heartbeat (8s active / 15s idle+panel open / 25s idle+panel closed / 0 paused+closed)
+    -- Zero high-frequency polling loops so UE4SS Lua thread never contends with vanilla UI clicks.
+    LoopAsync(8000, function()
+        local interval = backgroundScanInterval()
+        if interval then
+            local nowClk = os.clock()
+            if lastAutoScanAt == 0 or (nowClk - lastAutoScanAt) >= (interval - 0.5) then
+                schedule("refresh")
+            end
+        end
+        return false
     end)
+end
+
+local function tryInstallGameThreadHook()
+    if type(RegisterHook) ~= "function" then
+        return false
+    end
+    local ok, err = pcall(RegisterHook, "/Script/Pal.PalHUDInGame:TickWorldHUDs", onHudTick)
+    if ok then
+        hookMode = true
+        return true
+    end
+    log("TickWorldHUDs RegisterHook failed: " .. tostring(err))
+    hookMode = false
+    return false
 end
 
 RegisterLoadMapPreHook(function()
-    previewScan = nil
+    sessionGen = sessionGen + 1
+    frameTimers = {}
+    hookDisabled = false
+    hookErrorCount = 0
+    resetAllKeyStates()
+    cancelPreview()
+    refreshing = false
+    candidateCache = nil
+    goalListVersion = goalListVersion + 1
     local ok, reason = pcall(panel.close, nil, { skipDeferred = true })
     if not ok then log(reason) end
     if panel.resetCaches then pcall(panel.resetCaches) end
     if game.resetCaches then pcall(game.resetCaches) end
     snapshot, snapshotProfile, workforceSnapshot = nil, nil, nil
+    changedLabels = {}
+    displayedPlan = nil
     goalList, goalItemId, goalQuery, goalCandPage = {}, nil, "", 1
     goalSearchDraft, goalTargetDraft, goalTargetError = nil, "10", nil
     lastLiveSearchText = ""
     activeExceptions, selectedException, reviewModalOpen = {}, nil, false
     lastExpeditionError = nil
-    lastManualRefreshClock, lastWorkforceScanAt, lastAutoScanAt = nil, 0, 0
+    lastManualRefreshClock, lastToggleClock, lastWorkforceScanAt, lastAutoScanAt = nil, nil, 0, 0
     pendingImmediateRefresh, justSubmittedOrder = false, false
     orderProgressTrack = {}
     goalRuntime = goalLoaded and goalMod.newRuntimeState()
@@ -2984,17 +3641,19 @@ RegisterLoadMapPreHook(function()
     planDirty, cachedPlan, cachedWhy, planCamp, planRejectedExpiry = true, nil, nil, nil, nil
 end)
 
--- Adaptive background heartbeat (8s active / 15s idle+panel open / 25s idle+panel closed / 0 paused+closed)
--- Zero high-frequency polling loops so UE4SS Lua thread never contends with vanilla UI clicks.
-LoopAsync(8000, function()
-    local interval = backgroundScanInterval()
-    if interval then
-        local nowClk = os.clock()
-        if lastAutoScanAt == 0 or (nowClk - lastAutoScanAt) >= (interval - 0.5) then
-            schedule("refresh")
-        end
+if tryInstallGameThreadHook() then
+    if panel.setTimerScheduler then
+        panel.setTimerScheduler(function(delayMs, fn)
+            return scheduleFrameTimer((delayMs or 0) / 1000, fn, true)
+        end)
     end
-    return false
-end)
+    log("Input/timer driver: GameThread TickWorldHUDs hook (single-threaded)")
+else
+    if panel.setTimerScheduler then
+        panel.setTimerScheduler(nil)
+    end
+    installLegacyBindings()
+    log("Input/timer driver: legacy keybind/async fallback")
+end
 
-log("Loaded v0.7.0-rc.2")
+log("Loaded v0.7.0")

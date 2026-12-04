@@ -1,5 +1,28 @@
 # PalIndustrialController 审查与测试报告
 
+## v0.7.0 正式版验证报告（2026-12-04，UTC+8）
+
+| 级别 | 状态 | 精确证据 |
+| --- | --- | --- |
+| **L1 代码与部署** | ✅ 已完成 | 11 个纯核心 Lua 模块（`PalIndustrialController/Scripts/`，永久精简移除 6 个旧 7 页模块共 `-3,050+` 行）已持久化并部署至游戏 MOD 目录（`DEPLOY_SHA256_DIFF=0`，0 处 `coroutine` 用法）。 |
+| **L2 静态与独立审查** | ✅ 已通过 | `luac54 -p` 校验 **12/12**（0 错误）；0 禁用原生崩溃接口（`ForEachRow`、`TargetContainer.SlotArray`、`WorkerDirector.CharacterContainer`）；独立只读审查员（`team-reviewer`）全部审计均给出 **`APPROVE`** 闭环。 |
+| **L3 自动化测试** | ✅ 99/99 通过 | `lua54 tests/run.lua` **99/99 通过**（0 失败），包含完整 GameThread hook 模式集成测试套件，实证在 GameThread 模式下对 `RegisterKeyBind` / `LoopAsync` / `ExecuteWithDelay` / `ExecuteInGameThread` **0 次调用**。 |
+| **L4 隔离实机（PID `3040`）** | ✅ 已通过 | 使用固定隔离参数 `-UserDir="%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"` 实测：`UE4SS.log` 确认 `Input/timer driver: GameThread TickWorldHUDs hook (single-threaded)` 与 `TickWorldHUDs active (keysArmed=true)`；首次冷 `F10` 开窗 `Panel opened elapsed=1.0 ms`、`Inventory preview elapsed=229.0 ms cpu=85.0 ms slices=14 slowest=8.0 ms`、冷绘制 `Draw timings=25.0 ms`；`22:10:05–22:10:19` 连续 20+ 次快速连按 `F10` 开关（`Panel opened elapsed=11–24 ms`，周期 `22 ms`；`Inventory preview cpu=10–12 ms slices=2 slowest=6.0 ms`）**0 崩溃、0 Lua 报错**；`22:11:44–22:12:56` 实机完成一键核对解锁、受理 `AIcore ×76` 并自动派遣 `融焰娘`（手工作业 Lv.10），活跃期 `Refresh timings total=50–59 ms`（`snap=12–34 ms`，较此前 `211–329 ms` 大幅收敛）。维护者已确认实机流畅度并批准 `v0.7.0` 官方 GitHub 开源发布。（注：未完整实机闭环的 `experimentalRemoteDispatch` 与 `experimentalAutoExpedition` 保持默认关闭。） |
+
+存档验收日志中的启动标识为 `v0.7.0-rc.2`。正式包启动标识为 `v0.7.0`。原版背包切页的无 MOD 对照仍待验证。
+
+### v0.7.0 关键实机验证指标汇总（2026-12-04，PID `3040`）
+
+| 实机场景 / 指标 | 实测观测结果 |
+| --- | --- |
+| 运行时驱动确认 | `Input/timer driver: GameThread TickWorldHUDs hook (single-threaded)`，`TickWorldHUDs active (keysArmed=true)` |
+| 首次冷 `F10` 开窗 | `Panel opened elapsed=1.0 ms`；`Inventory preview elapsed=229.0 ms cpu=85.0 ms slices=14 slowest=8.0 ms`；冷 `Draw timings=25.0 ms` |
+| 连续 20+ 次快速连按 `F10`（`22:10:05–22:10:19`） | `Panel opened elapsed=11–24 ms`（周期 `22 ms`）；`Inventory preview cpu=10–12 ms slices=2 slowest=6.0 ms`；**0 崩溃、0 Lua 错误** |
+| 活跃自动化与一键核对（`22:11:44–22:12:56`） | 成功确认挂起核对、受理 `AIcore ×76` 并自动派遣 `融焰娘`（手工作业 Lv.10）；活跃刷新 `Refresh timings total=50–59 ms`（`snap=12–34 ms`） |
+| 保持默认关闭的实验特性 | 实验性远程派单（`experimentalRemoteDispatch`）与自动远征（`experimentalAutoExpedition`）默认 `false` |
+
+---
+
 ## 生产目标候选版（2026-12-01/02，UTC+8）
 
 | 级别 | 结果 |

@@ -85,15 +85,45 @@ function M.detectConflicts(modsParentDir, extraMods)
     return found
 end
 
+local function callIsValid(obj)
+    return obj:IsValid()
+end
+
+local function readGuidFields(value)
+    return value.A, value.B, value.C, value.D
+end
+
+local function getElemGetter(elem)
+    return elem.get
+end
+
+local function callToString(value)
+    return value:ToString()
+end
+
+local function callGetSuitRank(indiv, s)
+    if indiv.GetWorkSuitabilityRankWithCharacterRank then
+        return indiv:GetWorkSuitabilityRankWithCharacterRank(s)
+    end
+    return 0
+end
+
+local function callGetCraftSpeed(indiv, s)
+    if indiv.GetCraftSpeed_withBuff_WorkSuitability then
+        return indiv:GetCraftSpeed_withBuff_WorkSuitability(s)
+    end
+    return 0
+end
+
 local function isValid(obj)
     if not obj then return false end
-    local ok, valid = pcall(function() return obj:IsValid() end)
+    local ok, valid = pcall(callIsValid, obj)
     return ok and valid == true
 end
 
 local function guidHex(value)
     if not value then return nil end
-    local ok, a, b, c, d = pcall(function() return value.A, value.B, value.C, value.D end)
+    local ok, a, b, c, d = pcall(readGuidFields, value)
     if not ok or not (a and b and c and d) or (a == 0 and b == 0 and c == 0 and d == 0) then
         return nil
     end
@@ -102,7 +132,7 @@ end
 
 local function copyGuidRaw(value)
     if not value then return { A = 0, B = 0, C = 0, D = 0 } end
-    local ok, a, b, c, d = pcall(function() return value.A, value.B, value.C, value.D end)
+    local ok, a, b, c, d = pcall(readGuidFields, value)
     if not ok then return { A = 0, B = 0, C = 0, D = 0 } end
     return { A = a or 0, B = b or 0, C = c or 0, D = d or 0 }
 end
@@ -110,7 +140,7 @@ end
 local function unwrapParam(elem)
     if elem == nil then return nil end
     if type(elem) == "userdata" or type(elem) == "table" then
-        local ok, getter = pcall(function() return elem.get end)
+        local ok, getter = pcall(getElemGetter, elem)
         if ok and type(getter) == "function" then
             local okGet, val = pcall(getter, elem)
             if okGet then return val end
@@ -125,7 +155,7 @@ local function toNameStr(value)
     if type(value) == "string" then
         return value ~= "" and value ~= "None" and value or nil
     end
-    local ok, s = pcall(function() return value:ToString() end)
+    local ok, s = pcall(callToString, value)
     if ok and type(s) == "string" and s ~= "" and s ~= "None" then
         return s
     end
@@ -138,7 +168,7 @@ local function toNickStr(value)
     if type(value) == "string" then
         return value ~= "" and value or nil
     end
-    local ok, s = pcall(function() return value:ToString() end)
+    local ok, s = pcall(callToString, value)
     if ok and type(s) == "string" and s ~= "" then
         return s
     end
@@ -319,20 +349,10 @@ function M.scanLiveWorkers(context, snapshot)
                 local suitabilities = {}
                 local craftSpeeds = {}
                 for s = 1, 13 do
-                    local okRank, rank = pcall(function()
-                        if indiv.GetWorkSuitabilityRankWithCharacterRank then
-                            return indiv:GetWorkSuitabilityRankWithCharacterRank(s)
-                        end
-                        return 0
-                    end)
+                    local okRank, rank = pcall(callGetSuitRank, indiv, s)
                     if okRank and type(rank) == "number" and rank > 0 then
                         suitabilities[s] = rank
-                        local okSpd, spd = pcall(function()
-                            if indiv.GetCraftSpeed_withBuff_WorkSuitability then
-                                return indiv:GetCraftSpeed_withBuff_WorkSuitability(s)
-                            end
-                            return 0
-                        end)
+                        local okSpd, spd = pcall(callGetCraftSpeed, indiv, s)
                         if okSpd and type(spd) == "number" then
                             craftSpeeds[s] = spd
                         end

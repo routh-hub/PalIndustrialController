@@ -1,5 +1,26 @@
 # 变更日志
 
+## v0.7.0（2026-12-04）
+
+- **100% 单线程 GameThread 运行时（根治 UE4SS 连按崩溃）**：
+  - 在实机《幻兽帕鲁》中彻底移除跨线程 `RegisterKeyBind` / `LoopAsync` / `ExecuteWithDelay` / `ExecuteInGameThread` 调度，统一替换为单一 `RegisterHook("/Script/Pal.PalHUDInGame:TickWorldHUDs", ...)` GameThread 心跳 + `RegisterLoadMapPreHook`（保留 `TickWorldHUDs` 不可用时的自动传统回退）。彻底消除 UE4SS `2281fa31` 在快速连按 `F10` 时发生的多线程 `lua_State` 损坏崩溃。
+- **零协程主线程分片预览（`game.createPreviewStepper`）与输入保护**：
+  - 全面删除与 UE4SS UObject 元方法不兼容的 Lua 协程；改为 11 阶段主线程步进器（每帧 `6 ms` 预算）配合轻量 `showLoading` 占位窗后台推进预览；
+  - 新增 `F10` `150 ms` 防抖（`Esc` 或关闭面板时立即清除）、`SetInputMode_GameAndUIEx`、使用缓存控件的 `UButton:IsPressed()` 边缘检测、`200 ms` GameThread 实时搜索轮询（免去 `Space` 键劫持）以及 `frameTimers` 队列（含 `120 ms` / `200 ms` `Esc` 防 CommonUI 误暂停吞键保护）。
+- **热路径与 UMG 控件池优化**：
+  - 修复 `hasInFlightDelivery()` 排除 `kind == "T"` 人工核验调拨，消除暂停或关窗期间多余的 8s 同步扫描；
+  - 在 [industrial_game.lua](PalIndustrialController/Scripts/industrial_game.lua)、[industrial_workforce.lua](PalIndustrialController/Scripts/industrial_workforce.lua) 与 [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua) 全面引入零闭包 `pcall` 辅助函数；
+  - 缓存 `findGoalCandidates` 并建立 O(1) `stationsByOutput` / `gatherersByOutput` 索引；稳态 UMG 控件池跳过未变化布局与折叠控件并记忆化 `wrapText`；
+  - `upsertGoalAndStart` 前置无条件权威 `refresh()` 与 `campId` 校验；`hookDisabled` 时 fail-closed 自动释放输入锁并执行 `5 s` `IsInputKeyDown` 重试退避。
+- **11 模块单屏目标控制台与实机 UX 全量落地**：
+  - 永久删除 6 个旧 7 页管理模块（净减 3,050+ 行），收敛为 11 个纯核心 Lua 脚本 + 纯单屏控制台 + 2 个就地池化弹窗，并保持旧 `config-*.tsv` 向后兼容读取；
+  - 落地「再生产 N 个」增量批次目标（8 列 `completed` 持久化与完工自动释放预留）、中文化帕鲁/设施/远征名、据点地图坐标 `(X, Y)`、实时远征帕鲁状态与 `FDateTime` 倒计时、红（`error`）/ 琥珀（`warn`）分级告警、一键核验接管弹窗、裸 `F10`、6 级 UTF-8 容错模糊搜索及 `中 / EN` 语言切换（实验性远程派单与自动远征保持默认关闭）。
+- **L1–L4 全量验证闭环**：
+  - **L1**：11 个纯核心 Lua 脚本 落盘并同步部署（`DEPLOY_SHA256_DIFF=0`，0 `coroutine`）。
+  - **L2**：`luac54 -p` **12/12**（0 错误、0 禁用原生崩溃接口 `ForEachRow` / `TargetContainer.SlotArray` / `WorkerDirector.CharacterContainer`）；独立 `team-reviewer` 多轮审查全部以 **`APPROVE`** 闭环。
+  - **L3**：`lua54 tests/run.lua` **99/99 通过**（0 失败），含完整 GameThread hook 模式集成测试套件，实证 `RegisterKeyBind` / `LoopAsync` / `ExecuteWithDelay` / `ExecuteInGameThread` 均 **0 次调用**。
+  - **L4（2026-12-04 发布候选隔离实机 PID `3040`，`-UserDir="%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"`）**：`UE4SS.log` 确认 `Input/timer driver: GameThread TickWorldHUDs hook (single-threaded)` 与 `TickWorldHUDs active (keysArmed=true)`；首次冷开窗 `Panel opened elapsed=1.0 ms`（`Inventory preview elapsed=229.0 ms cpu=85.0 ms slices=14 slowest=8.0 ms`，冷绘制 `Draw timings=25.0 ms`）；`22:10:05–22:10:19` 连续 20+ 次快速连按 `F10` 开关（`Panel opened elapsed=11–24 ms`，周期 `22 ms`；`Inventory preview cpu=10–12 ms slices=2 slowest=6.0 ms`）全程 **0 崩溃、0 Lua 报错**；`22:11:44–22:12:56` 实机完成一键核对解锁、受理 `AIcore ×76` 生产并自动指派 `融焰娘`（手工作业 Lv.10），活跃期 `Refresh timings total=50–59 ms`（`snap=12–34 ms`，较旧版 `211–329 ms` 大幅下降）。维护者已确认游戏内流畅度并批准 `v0.7.0` 正式开源发布。
+
 ## v0.7.0-rc.1（2026-11-29）
 
 - **目标控制台**：两张状态卡片、候选翻页、库存与可造数量、一键设定并执行，以及异常追溯和重试。

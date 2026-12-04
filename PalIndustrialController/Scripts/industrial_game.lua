@@ -17,9 +17,57 @@ local recipeEligibilityTtlSec = 300
 local expeditionMissionsTtlSec = 180
 local playerCache = nil
 
+local function callIsValid(object)
+    return object:IsValid()
+end
+
+local function callGetFullName(object)
+    return object.GetFullName and object:GetFullName()
+end
+
+local function callGetPlayerUId(pc)
+    return pc:GetPlayerUId()
+end
+
+local function readGuidFields(value)
+    return value.A, value.B, value.C, value.D
+end
+
+local function callToString(val)
+    return val:ToString()
+end
+
+local function getElemGetter(elem)
+    return elem.get
+end
+
+local function callGetRowNames(access)
+    return access:GetRowNames()
+end
+
+local function readLength(list)
+    return #list
+end
+
+local function callGetWorkSuitability(obj)
+    if obj.GetWorkSuitability then return obj:GetWorkSuitability() end
+end
+
+local function callGetProgressRate(progress)
+    return progress:GetProgressRate()
+end
+
+local function callGetBaseCampName(model)
+    return model:GetBaseCampName():ToString()
+end
+
+local function readInstanceIdGuid(id)
+    return id.InstanceId and M.guid(id.InstanceId) or nil
+end
+
 function M.valid(object)
     if not object then return false end
-    local ok, valid = pcall(function() return object:IsValid() end)
+    local ok, valid = pcall(callIsValid, object)
     return ok and valid == true
 end
 
@@ -51,7 +99,7 @@ end
 
 local function fullNameOf(object)
     if not object then return nil end
-    local ok, name = pcall(function() return object.GetFullName and object:GetFullName() end)
+    local ok, name = pcall(callGetFullName, object)
     return ok and type(name) == "string" and name ~= "" and name or nil
 end
 
@@ -75,14 +123,14 @@ function M.localPlayerController()
             if playerCache and pcPath and playerCache.pcPath == pcPath then
                 return pc
             end
-            local okPal = pcall(function() return pc:GetPlayerUId() end)
+            local okPal = pcall(callGetPlayerUId, pc)
             if okPal then return pc end
         end
     end
     if ueHelpersOk and UEHelpers and UEHelpers.GetPlayerController then
         local ok, pc = pcall(UEHelpers.GetPlayerController)
         if ok and M.valid(pc) then
-            local okPal = pcall(function() return pc:GetPlayerUId() end)
+            local okPal = pcall(callGetPlayerUId, pc)
             if okPal then return pc end
         end
     end
@@ -95,14 +143,14 @@ end
 
 function M.guid(value)
     if not value then return nil end
-    local ok, a, b, c, d = pcall(function() return value.A, value.B, value.C, value.D end)
+    local ok, a, b, c, d = pcall(readGuidFields, value)
     if not ok or not (a and b and c and d) or (a == 0 and b == 0 and c == 0 and d == 0) then return nil end
     return ("%08x%08x%08x%08x"):format(a & 0xffffffff, b & 0xffffffff, c & 0xffffffff, d & 0xffffffff)
 end
 
 local function copyGuid(value)
     if not value then return nil end
-    local ok, a, b, c, d = pcall(function() return value.A, value.B, value.C, value.D end)
+    local ok, a, b, c, d = pcall(readGuidFields, value)
     if not ok or not (a and b and c and d) or (a == 0 and b == 0 and c == 0 and d == 0) then return nil end
     return { A = a, B = b, C = c, D = d }
 end
@@ -119,7 +167,7 @@ local function toText(val)
     if type(val) == "string" then
         return val ~= "" and val or nil
     end
-    local ok, s = pcall(function() return val:ToString() end)
+    local ok, s = pcall(callToString, val)
     if ok and type(s) == "string" and s ~= "" then
         return s
     end
@@ -197,7 +245,7 @@ end
 local function unwrapWorkItem(elem)
     if elem == nil then return nil end
     if type(elem) == "userdata" or type(elem) == "table" then
-        local ok, getter = pcall(function() return elem.get end)
+        local ok, getter = pcall(getElemGetter, elem)
         if ok and type(getter) == "function" then
             local okGet, val = pcall(getter, elem)
             if okGet then return val end
@@ -212,15 +260,20 @@ local function recipeRowId(raw)
     if id and id ~= "" and id ~= "None" then return id end
 end
 
-local function readRecipeCatalog(access, readRecipe, checkpoint)
+local function readRecipeRowAt(names, i)
+    return recipeRowId(names[i])
+end
+
+local function readRecipeCatalog(access, readRecipe)
     local now = os.time()
-    if recipeCatalogRetryAt and now < recipeCatalogRetryAt or recipeCatalogByOutput and not recipeCatalogRetryAt then
+    if (recipeCatalogRetryAt and now < recipeCatalogRetryAt)
+        or (recipeCatalogByOutput and not recipeCatalogRetryAt) then
         return recipeCatalogByOutput
     end
     if not access.GetRowNames then return recipeCatalogByOutput end
-    local ok, names = pcall(function() return access:GetRowNames() end)
+    local ok, names = pcall(callGetRowNames, access)
     local okLen, count
-    if ok and names then okLen, count = pcall(function() return #names end) end
+    if ok and names then okLen, count = pcall(readLength, names) end
     local retryAt = now + recipeCatalogRetryTtlSec
     if not okLen or type(count) ~= "number" or count <= 0 then
         recipeCatalogRetryAt = retryAt
@@ -228,24 +281,8 @@ local function readRecipeCatalog(access, readRecipe, checkpoint)
     end
     local catalog = {}
     local retry = false
-    if checkpoint then
-        -- Copy the native array into Lua before allowing a frame boundary.
-        local copied = {}
-        for i = 1, count do
-            local okId, id = pcall(function() return recipeRowId(names[i]) end)
-            if not okId then retry = true end
-            copied[i] = id or false
-        end
-        names = copied
-    end
     for i = 1, count do
-        if checkpoint then checkpoint() end
-        local okId, id
-        if checkpoint then
-            okId, id = true, names[i]
-        else
-            okId, id = pcall(function() return recipeRowId(names[i]) end)
-        end
+        local okId, id = pcall(readRecipeRowAt, names, i)
         if not okId then
             retry = true
         elseif id then
@@ -295,11 +332,33 @@ local function registeredCamp(context, model, camps)
     return camp, key, parent
 end
 
-local function readStorage(context, camps, snapshot, checkpoint)
-    for _, chest in ipairs(FindAllOf("PalMapObjectItemChestModel") or {}) do
-        if checkpoint then checkpoint() end
+local function readContainerPreview(container)
+    local slots = container.ItemSlotArray
+    local size = #slots
+    if size > 4096 then error("仓库格数异常") end
+    local chestStock = {}
+    local nonEmpty = 0
+    for i = 1, size do
+        local item, amount = readSlot(slots[i])
+        if item then
+            nonEmpty = nonEmpty + 1
+            chestStock[item] = (chestStock[item] or 0) + amount
+        end
+    end
+    return chestStock, size, nonEmpty
+end
+
+local function readStorage(context, camps, snapshot, timings)
+    local tFind = os.clock()
+    local chests = FindAllOf("PalMapObjectItemChestModel") or {}
+    timings.storageFindMs = math.max(0, (os.clock() - tFind) * 1000)
+    local tScan = os.clock()
+    local rawChests, campChests, totalSlots, nonEmptySlots = 0, 0, 0, 0
+    for _, chest in ipairs(chests) do
+        rawChests = rawChests + 1
         local camp = registeredCamp(context, chest, camps)
         if camp then
+            campChests = campChests + 1
             local privateOwner = M.guid(chest.PrivateLockPlayerUId)
             if not privateOwner or privateOwner == context.playerId then
                 local module = chest:GetItemContainerModule()
@@ -316,11 +375,15 @@ local function readStorage(context, camps, snapshot, checkpoint)
                         local slots = container.ItemSlotArray
                         local size = #slots
                         if size > 4096 then error("仓库格数异常") end
+                        totalSlots = totalSlots + size
                         for i = 1, size do
                             local item, amount = readSlot(slots[i])
-                            addStock(storage.stock, item, amount)
-                            addStock(camp.stock, item, amount)
-                            addStock(snapshot.stock, item, amount)
+                            if item then
+                                nonEmptySlots = nonEmptySlots + 1
+                                addStock(storage.stock, item, amount)
+                                addStock(camp.stock, item, amount)
+                                addStock(snapshot.stock, item, amount)
+                            end
                         end
                         camp.containers[#camp.containers + 1] = container
                         snapshot.chests = snapshot.chests + 1
@@ -333,6 +396,11 @@ local function readStorage(context, camps, snapshot, checkpoint)
             end
         end
     end
+    timings.storageScanMs = math.max(0, (os.clock() - tScan) * 1000)
+    timings.rawChests = rawChests
+    timings.campChests = campChests
+    timings.totalSlots = totalSlots
+    timings.nonEmptySlots = nonEmptySlots
 end
 
 local function inferSuitabilityFromMaster(masterId)
@@ -461,7 +529,7 @@ local function readStationRuntime(model, parent, station)
                                 if M.valid(wa) then
                                     hadWorkAssign = true
                                     if not station.workSuitability and wa.GetWorkSuitability then
-                                        local okS, s = pcall(function() return wa:GetWorkSuitability() end)
+                                        local okS, s = pcall(callGetWorkSuitability, wa)
                                         if okS and type(s) == "number" and s >= 1 and s <= 13 then
                                             station.workSuitability = s
                                         end
@@ -487,8 +555,15 @@ local function readStationRuntime(model, parent, station)
                     pcall(function()
                         local repArr = work.AssignRepInfoArray
                         local items = repArr and repArr.Items
-                        if items and scanAssignItems(items) then
-                            scannedAssignList = true
+                        if items then
+                            if scanAssignItems(items) then
+                                scannedAssignList = true
+                            elseif station.idle == true then
+                                local okLen, len = pcall(readLength, items)
+                                if okLen and len == 0 then
+                                    scannedAssignList = true
+                                end
+                            end
                         end
                     end)
 
@@ -503,7 +578,7 @@ local function readStationRuntime(model, parent, station)
                             local list = info.OutWorkAssignInfo or info
                             if type(list) == "table" or type(list) == "userdata" then
                                 if not scanAssignItems(list) then
-                                    local okLen, len = pcall(function() return #list end)
+                                    local okLen, len = pcall(readLength, list)
                                     if okLen and type(len) == "number" and len > 0 then
                                         assignedCount = len
                                     end
@@ -518,9 +593,7 @@ local function readStationRuntime(model, parent, station)
                     station.fixedPalIds = fixedPalIds
 
                     if not station.workSuitability then
-                        local okSuit, suit = pcall(function()
-                            if work.GetWorkSuitability then return work:GetWorkSuitability() end
-                        end)
+                        local okSuit, suit = pcall(callGetWorkSuitability, work)
                         if okSuit and type(suit) == "number" and suit >= 1 and suit <= 13 then
                             station.workSuitability = suit
                         end
@@ -528,7 +601,7 @@ local function readStationRuntime(model, parent, station)
                 end
                 local progress = workee:GetWorkProgress()
                 if M.valid(progress) then
-                    local okRate, rate = pcall(function() return progress:GetProgressRate() end)
+                    local okRate, rate = pcall(callGetProgressRate, progress)
                     if okRate and type(rate) == "number" then station.workProgress = rate end
                 end
             end
@@ -539,20 +612,21 @@ local function readStationRuntime(model, parent, station)
     end
 end
 
-local function readStations(context, camps, snapshot, checkpoint)
+local function getRecipeAccess(context)
     local utility = findScript("/Script/Pal.Default__PalMasterDataTablesUtility")
     local access = utility:GetItemRecipeDataTableAccess(context.pc)
     if not M.valid(access) then error("配方表还未就绪") end
+    return access
+end
+
+local function getRecipeAccessAndTech(context)
+    local access = getRecipeAccess(context)
     local technology = context.playerState:GetTechnologyData()
     if not M.valid(technology) then error("科技列表还未就绪") end
-    local resumeCount = 0
-    local function advance()
-        if checkpoint() then
-            resumeCount = resumeCount + 1
-            if not M.valid(access) or not M.valid(technology) then error("配方或科技列表已失效") end
-        end
-    end
-    local eligMap, stationRecMap = nil, nil
+    return access, technology
+end
+
+local function ensureRecipeEligibilityCache(context)
     if context and context.playerId ~= nil then
         local now = os.time()
         local eligKey = tostring(context.world or "") .. ":" .. tostring(context.playerId)
@@ -561,136 +635,159 @@ local function readStations(context, camps, snapshot, checkpoint)
             recipeEligibilityCache = { at = now, byPlayer = eligKey, map = {}, availSig = nil, availCatalog = nil, availMap = nil }
             stationRecipesCache = { at = now, byPlayer = eligKey, byStation = {} }
         end
-        eligMap = recipeEligibilityCache.map
-        stationRecMap = stationRecipesCache.byStation
+        return recipeEligibilityCache.map, stationRecipesCache.byStation
     end
+    return nil, nil
+end
+
+local function readRecipeWith(access, missingRecipes, id)
+    if not id or missingRecipes[id] then return nil end
+    local cached = recipeCache[id]
+    if cached == nil then
+        cached = unpackRecipe(access, id)
+        if not cached then
+            missingRecipes[id] = true
+            return nil
+        end
+        recipeCache[id] = cached
+    end
+    return cached
+end
+
+local function isRecipeUnlockedWith(technology, eligMap, id)
+    if eligMap and eligMap[id] ~= nil then return eligMap[id] end
+    local name = FName(id)
+    local allowed = technology:IsUnlockCraftRecipe(name) and not technology:IsDeniedRecipe(name)
+    if eligMap then eligMap[id] = allowed end
+    return allowed
+end
+
+local function buildFacilitiesSignature(facilities)
+    local facKeys = {}
+    for id in pairs(facilities) do facKeys[#facKeys + 1] = id end
+    table.sort(facKeys)
+    return table.concat(facKeys, ",")
+end
+
+local function finalizeStation(model, parent, station, camp, snapshot, facilities, stationRecMap, unlockedList, storeRecipe, previewMode)
+    for recipeId in pairs(station.recipes) do
+        facilities[recipeId] = true
+    end
+    if unlockedList and stationRecMap then
+        stationRecMap[station.id] = unlockedList
+    end
+    local current = storeRecipe(M.name(model:GetCurrentRecipeId()))
+    local remaining = model:GetRemainCreateNum()
+    local outputSlot = model:GetProductSlot()
+    local item, amount = nil, 0
+    if M.valid(outputSlot) then
+        if previewMode then
+            local okSlot, sItem, sAmount = pcall(readSlot, outputSlot)
+            if okSlot then
+                item, amount = sItem, sAmount
+                addStock(snapshot.buffered, item, amount)
+            else
+                snapshot.incomplete = true
+            end
+        else
+            item, amount = readSlot(outputSlot)
+            addStock(snapshot.buffered, item, amount)
+        end
+    end
+    if current and remaining > 0 then
+        station.queueItem, station.queueCount = current.output, remaining * current.count
+        addStock(snapshot.queued, station.queueItem, station.queueCount)
+    elseif current and remaining < 0 then
+        snapshot.unknownPending[current.output] = true
+        station.queueItem, station.queueUnknown = current.output, true
+    elseif remaining ~= 0 then
+        snapshot.incomplete = true
+    end
+    station.outputItem, station.outputCount = item, amount
+    station.activeRecipe = current and current.id
+    station.idle = remaining == 0 and amount == 0 and current == nil
+    readStationRuntime(model, parent, station)
+    snapshot.stations[#snapshot.stations + 1] = station
+    snapshot.stationIds[station.id] = station
+    camp.stationCount = (camp.stationCount or 0) + 1
+end
+
+local function readStations(context, camps, snapshot, timings)
+    local access, technology = getRecipeAccessAndTech(context)
+    local eligMap, stationRecMap = ensureRecipeEligibilityCache(context)
     local craftable = {}
     local missingRecipes = {}
     local function readRecipe(id)
-        if not id or missingRecipes[id] then return nil end
-        local cached = recipeCache[id]
-        if cached == nil then
-            cached = unpackRecipe(access, id)
-            if not cached then
-                missingRecipes[id] = true
-                return nil
-            end
-            recipeCache[id] = cached
-        end
-        return cached
+        return readRecipeWith(access, missingRecipes, id)
     end
-    local function recipe(id)
+    local function storeRecipe(id)
         local cached = readRecipe(id)
         if cached then snapshot.recipes[id] = cached end
         return cached
     end
-    local function unlocked(id)
-        if eligMap and eligMap[id] ~= nil then return eligMap[id] end
-        local name = FName(id)
-        local allowed = technology:IsUnlockCraftRecipe(name) and not technology:IsDeniedRecipe(name)
-        if eligMap then eligMap[id] = allowed end
-        return allowed
-    end
     local facilities = {}
-    for _, model in ipairs(FindAllOf("PalMapObjectConvertItemModel") or {}) do
-        if checkpoint then advance() end
+    local tFind = os.clock()
+    local models = FindAllOf("PalMapObjectConvertItemModel") or {}
+    timings.stationsFindMs = math.max(0, (os.clock() - tFind) * 1000)
+    local tScan = os.clock()
+    for _, model in ipairs(models) do
         local camp, id, parent = registeredCamp(context, model, camps)
         if camp and not snapshot.stationIds[id] then
-            local stationResume = resumeCount
             local station = { id = id, camp = camp.id, recipes = {}, model = model }
             local cachedIds = stationRecMap and stationRecMap[id] or nil
             local unlockedList
             if cachedIds then
                 for i = 1, #cachedIds do
-                    if checkpoint then advance() end
                     local recipeId = cachedIds[i]
-                    if recipe(recipeId) ~= nil then
+                    if storeRecipe(recipeId) ~= nil then
                         station.recipes[recipeId] = true
-                        facilities[recipeId] = true
                     end
                 end
             else
                 local ids = model.RecipeIds
-                if checkpoint then
-                    local copied = {}
-                    for i = 1, #ids do copied[i] = M.name(ids[i]) or false end
-                    ids = copied
-                end
-                unlockedList = stationRecMap and {} or nil
-                for i = 1, #ids do
-                    local recipeId
-                    if checkpoint then
-                        advance()
-                        recipeId = ids[i]
-                    else
-                        recipeId = M.name(ids[i])
-                    end
-                    if recipeId then
-                        if craftable[recipeId] == nil then
-                            craftable[recipeId] = unlocked(recipeId) and recipe(recipeId) ~= nil
-                        end
-                        if craftable[recipeId] then
-                            station.recipes[recipeId] = true
-                            facilities[recipeId] = true
-                            if unlockedList then unlockedList[#unlockedList + 1] = recipeId end
+                if ids then
+                    unlockedList = stationRecMap and {} or nil
+                    for i = 1, #ids do
+                        local recipeId = M.name(ids[i])
+                        if recipeId then
+                            if craftable[recipeId] == nil then
+                                craftable[recipeId] = isRecipeUnlockedWith(technology, eligMap, recipeId)
+                                    and storeRecipe(recipeId) ~= nil
+                            end
+                            if craftable[recipeId] then
+                                station.recipes[recipeId] = true
+                                if unlockedList then unlockedList[#unlockedList + 1] = recipeId end
+                            end
                         end
                     end
                 end
             end
-            if stationResume ~= resumeCount then
-                local liveCamp, liveId, liveParent = registeredCamp(context, model, camps)
-                if liveCamp ~= camp or liveId ~= id then error("扫描期间设备已变化") end
-                parent = liveParent
-            end
-            if unlockedList then stationRecMap[id] = unlockedList end
-            local current = recipe(M.name(model:GetCurrentRecipeId()))
-            local remaining = model:GetRemainCreateNum()
-            local outputSlot = model:GetProductSlot()
-            local item, amount = nil, 0
-            if M.valid(outputSlot) then
-                item, amount = readSlot(outputSlot)
-                addStock(snapshot.buffered, item, amount)
-            end
-            if current and remaining > 0 then
-                station.queueItem, station.queueCount = current.output, remaining * current.count
-                addStock(snapshot.queued, station.queueItem, station.queueCount)
-            elseif current and remaining < 0 then
-                snapshot.unknownPending[current.output] = true
-                station.queueItem, station.queueUnknown = current.output, true
-            elseif remaining ~= 0 then
-                snapshot.incomplete = true
-            end
-            station.outputItem, station.outputCount = item, amount
-            station.activeRecipe = current and current.id
-            station.idle = remaining == 0 and amount == 0 and current == nil
-            readStationRuntime(model, parent, station)
-            snapshot.stations[#snapshot.stations + 1] = station
-            snapshot.stationIds[id] = station
-            camp.stationCount = (camp.stationCount or 0) + 1
+            finalizeStation(model, parent, station, camp, snapshot, facilities, stationRecMap, unlockedList, storeRecipe, false)
         end
     end
     table.sort(snapshot.stations, function(a, b) return a.id < b.id end)
-    snapshot.recipeCatalogByOutput = readRecipeCatalog(access, readRecipe, checkpoint and advance)
+    timings.stationsScanMs = math.max(0, (os.clock() - tScan) * 1000)
+    local tCat = os.clock()
+    snapshot.recipeCatalogByOutput = readRecipeCatalog(access, readRecipe)
+    timings.catalogMs = math.max(0, (os.clock() - tCat) * 1000)
+    local tAvail = os.clock()
     local facilitiesSig = nil
     if eligMap then
-        local facKeys = {}
-        for id in pairs(facilities) do facKeys[#facKeys + 1] = id end
-        table.sort(facKeys)
-        facilitiesSig = table.concat(facKeys, ",")
+        facilitiesSig = buildFacilitiesSignature(facilities)
         if recipeEligibilityCache.availMap ~= nil
             and recipeEligibilityCache.availSig == facilitiesSig
             and recipeEligibilityCache.availCatalog == snapshot.recipeCatalogByOutput then
             snapshot.recipeAvailability = recipeEligibilityCache.availMap
+            timings.availMs = math.max(0, (os.clock() - tAvail) * 1000)
             return
         end
     end
     local availMap = {}
     for output, recipes in pairs(snapshot.recipeCatalogByOutput or {}) do
-        if checkpoint then advance() end
         local info = { hasRecipe = true, unlocked = false, hasFacility = false }
         for _, candidate in ipairs(recipes) do
             if facilities[candidate.id] then info.hasFacility = true end
-            if unlocked(candidate.id) then info.unlocked = true end
+            if isRecipeUnlockedWith(technology, eligMap, candidate.id) then info.unlocked = true end
             if info.hasFacility and info.unlocked then break end
         end
         availMap[output] = info
@@ -709,18 +806,18 @@ local function readStations(context, camps, snapshot, checkpoint)
         recipeEligibilityCache.availCatalog = snapshot.recipeCatalogByOutput
         recipeEligibilityCache.availMap = availMap
     end
+    timings.availMs = math.max(0, (os.clock() - tAvail) * 1000)
 end
 
 -- Reads registered resource gathering pits (PalMapObjectProductItemModel).
 -- Verified in CXXHeaderDump/Pal.hpp: bIsWorkable, ProductItemId, GetProductItemId().
-local function readGatherers(context, camps, snapshot, checkpoint)
+local function readGatherers(context, camps, snapshot)
     local okList, models = pcall(function()
         return FindAllOf and FindAllOf("PalMapObjectProductItemModel") or {}
     end)
     if not okList or type(models) ~= "table" then return end
     local seen = {}
     for _, model in ipairs(models) do
-        if checkpoint then checkpoint() end
         local okReg, camp, id, parent = pcall(registeredCamp, context, model, camps)
         if okReg and camp and id and not seen[id] then
             seen[id] = true
@@ -758,7 +855,7 @@ end
 -- Lightweight expedition station scan (PalMapObjectCharacterTeamMissionModel).
 -- Avoids calling GetSelectableMissionInfos(out) on every refresh to prevent UE4SS TArray<UStruct> GC churn & lag.
 -- Detailed UIModel + missions list are resolved lazily only when actually dispatching an expedition.
-local function readExpeditions(context, camps, snapshot, checkpoint)
+local function readExpeditions(context, camps, snapshot, omitModel)
     local okList, models = pcall(function()
         return FindAllOf and FindAllOf("PalMapObjectCharacterTeamMissionModel") or {}
     end)
@@ -766,7 +863,6 @@ local function readExpeditions(context, camps, snapshot, checkpoint)
 
     local seen = {}
     for _, model in ipairs(models) do
-        if checkpoint then checkpoint() end
         local okReg, camp, id = pcall(registeredCamp, context, model, camps)
         if okReg and camp and id and not seen[id] then
             seen[id] = true
@@ -917,7 +1013,7 @@ local function readExpeditions(context, camps, snapshot, checkpoint)
                 remainSeconds = remainSeconds,
                 totalSeconds = totalSeconds,
                 progress = progress,
-                model = model,
+                model = (not omitModel) and model or nil,
             }
         end
     end
@@ -1017,14 +1113,23 @@ function M.resolveExpeditionDetails(context, expedition)
     end
 end
 
--- A checkpoint may suspend only on the game thread and returns true after
--- resuming. A suspended pass is a display sample, not an atomic stock count.
-function M.snapshot(context, checkpoint)
+local function newEmptySnapshot()
+    local timings = {
+        campsMs = 0, storageFindMs = 0, storageScanMs = 0,
+        rawChests = 0, campChests = 0, totalSlots = 0, nonEmptySlots = 0,
+        stationsFindMs = 0, stationsScanMs = 0,
+        catalogMs = 0, availMs = 0, gatherersMs = 0, expeditionsMs = 0,
+    }
     local snapshot = {
         camps = {}, campById = {}, stock = {}, storage = {}, stations = {}, stationIds = {},
         gatherers = {}, expeditions = {}, recipes = {}, chests = 0,
         queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {}, manualReview = {},
+        timings = timings,
     }
+    return snapshot, timings
+end
+
+local function readCamps(context, snapshot)
     local camps = snapshot.campById
     local baseIds = context.playerState.GuildBelongTo.BaseCampIds
     for i = 1, #baseIds do
@@ -1037,7 +1142,7 @@ function M.snapshot(context, checkpoint)
             or M.guid(model:GetGroupIdBelongTo()) ~= context.guild then
             snapshot.incomplete = true
         elseif not camps[id] then
-            local named, name = pcall(function() return model:GetBaseCampName():ToString() end)
+            local named, name = pcall(callGetBaseCampName, model)
             local camp = { id = id, guid = copyGuid(guid), name = named and name ~= "" and name or id, stationCount = 0, chestCount = 0,
                 stock = {}, containers = {}, storageIds = {} }
             pcall(function()
@@ -1053,21 +1158,483 @@ function M.snapshot(context, checkpoint)
         end
     end
     table.sort(snapshot.camps, function(a, b) return a.id < b.id end)
-    if checkpoint then checkpoint() end
-    readStorage(context, camps, snapshot, checkpoint)
+end
+
+local function finalizeCampStorage(snapshot)
     for _, camp in ipairs(snapshot.camps) do
         table.sort(camp.storageIds)
         camp.chestCount = #camp.storageIds
         camp.storageKey = table.concat(camp.storageIds, ",")
         camp.storageIds = nil
     end
-    if checkpoint then checkpoint() end
-    readStations(context, camps, snapshot, checkpoint)
-    if checkpoint then checkpoint() end
-    readGatherers(context, camps, snapshot, checkpoint)
-    if checkpoint then checkpoint() end
-    readExpeditions(context, camps, snapshot, checkpoint)
+end
+
+function M.snapshot(context)
+    local snapshot, timings = newEmptySnapshot()
+    local camps = snapshot.campById
+    local tCamps = os.clock()
+    readCamps(context, snapshot)
+    timings.campsMs = math.max(0, (os.clock() - tCamps) * 1000)
+    readStorage(context, camps, snapshot, timings)
+    finalizeCampStorage(snapshot)
+    readStations(context, camps, snapshot, timings)
+    local tGath = os.clock()
+    readGatherers(context, camps, snapshot)
+    timings.gatherersMs = math.max(0, (os.clock() - tGath) * 1000)
+    local tExp = os.clock()
+    readExpeditions(context, camps, snapshot, false)
+    timings.expeditionsMs = math.max(0, (os.clock() - tExp) * 1000)
     return snapshot
+end
+
+-- Stateful display-only preview stepper that runs 100% on the main lua_State*
+-- without child Lua states (required by UE4SS Experimental UObject metamethods).
+function M.createPreviewStepper(context)
+    local initContext = context
+    local snapshot, timings = newEmptySnapshot()
+    local camps = snapshot.campById
+    local phase = "camps"
+    local chestList, chestIdx = nil, 1
+    local rawChests, campChests, totalSlots, nonEmptySlots = 0, 0, 0, 0
+    local access, technology = nil, nil
+    local eligMap, stationRecMap = nil, nil
+    local stationList, stationIdx = nil, 1
+    local facilities, craftable, missingRecipes = nil, nil, nil
+    local stWork = nil
+    local catNames, catIdx, catMap, catRetry, catRetryAt = nil, 1, nil, false, nil
+    local facilitiesSig, availKeys, availIdx, availMap = nil, nil, 1, nil
+
+    local function storeRecipe(id)
+        local cached = readRecipeWith(access, missingRecipes, id)
+        if cached then snapshot.recipes[id] = cached end
+        return cached
+    end
+
+    local function clearState()
+        initContext = nil
+        access = nil
+        technology = nil
+        chestList = nil
+        stationList = nil
+        stWork = nil
+        catNames = nil
+        catMap = nil
+        availKeys = nil
+        availMap = nil
+    end
+
+    local stepper = {}
+
+    function stepper:cancel()
+        clearState()
+        phase = "cancelled"
+    end
+
+    local function stepImpl(liveContext, budgetSec)
+        if phase == "done" then
+            return true, snapshot
+        end
+        if phase == "cancelled" then
+            return true, nil
+        end
+        liveContext = liveContext or initContext
+        if budgetSec == nil then budgetSec = 0.006 end
+        local stepEach = budgetSec <= 0
+        local sliceStart = os.clock()
+
+        while phase ~= "done" do
+            if phase == "camps" then
+                local t0 = os.clock()
+                readCamps(liveContext, snapshot)
+                timings.campsMs = math.max(0, (os.clock() - t0) * 1000)
+                phase = "storage_find"
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "storage_find" then
+                local t0 = os.clock()
+                chestList = FindAllOf("PalMapObjectItemChestModel") or {}
+                chestIdx = 1
+                timings.storageFindMs = math.max(0, (os.clock() - t0) * 1000)
+                phase = "storage_scan"
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "storage_scan" then
+                local t0 = os.clock()
+                local count = #chestList
+                while chestIdx <= count do
+                    local chest = chestList[chestIdx]
+                    chestIdx = chestIdx + 1
+                    rawChests = rawChests + 1
+                    local camp = registeredCamp(liveContext, chest, camps)
+                    if camp then
+                        campChests = campChests + 1
+                        local privateOwner = M.guid(chest.PrivateLockPlayerUId)
+                        if not privateOwner or privateOwner == liveContext.playerId then
+                            local module = chest:GetItemContainerModule()
+                            local container = M.valid(module) and module:GetContainer()
+                            if M.valid(container) then
+                                local key = M.guid(container:GetId().ID)
+                                local storage = key and snapshot.storage[key]
+                                if not key then
+                                    snapshot.incomplete = true
+                                elseif not storage then
+                                    local okChest, chestStock, size, nonEmpty = pcall(readContainerPreview, container)
+                                    if okChest then
+                                        totalSlots = totalSlots + size
+                                        nonEmptySlots = nonEmptySlots + nonEmpty
+                                        storage = { camp = camp.id, stock = chestStock }
+                                        snapshot.storage[key] = storage
+                                        camp.storageIds[#camp.storageIds + 1] = key
+                                        for item, amount in pairs(chestStock) do
+                                            addStock(camp.stock, item, amount)
+                                            addStock(snapshot.stock, item, amount)
+                                        end
+                                        snapshot.chests = snapshot.chests + 1
+                                    else
+                                        snapshot.incomplete = true
+                                    end
+                                elseif storage.camp ~= camp.id then
+                                    snapshot.incomplete = true
+                                end
+                            else
+                                snapshot.incomplete = true
+                            end
+                        end
+                    end
+                    if chestIdx <= count and (os.clock() - sliceStart) >= budgetSec then
+                        timings.storageScanMs = timings.storageScanMs + math.max(0, (os.clock() - t0) * 1000)
+                        return false, nil
+                    end
+                end
+                timings.storageScanMs = timings.storageScanMs + math.max(0, (os.clock() - t0) * 1000)
+                timings.rawChests = rawChests
+                timings.campChests = campChests
+                timings.totalSlots = totalSlots
+                timings.nonEmptySlots = nonEmptySlots
+                finalizeCampStorage(snapshot)
+                chestList = nil
+                phase = "stations_find"
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "stations_find" then
+                access, technology = getRecipeAccessAndTech(liveContext)
+                eligMap, stationRecMap = ensureRecipeEligibilityCache(liveContext)
+                local t0 = os.clock()
+                stationList = FindAllOf("PalMapObjectConvertItemModel") or {}
+                timings.stationsFindMs = math.max(0, (os.clock() - t0) * 1000)
+                stationIdx = 1
+                facilities = {}
+                craftable = {}
+                missingRecipes = {}
+                stWork = nil
+                phase = "stations_scan"
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "stations_scan" then
+                local t0 = os.clock()
+                if not M.valid(access) then
+                    access = getRecipeAccess(liveContext)
+                end
+                if not M.valid(technology) then
+                    technology = liveContext.playerState:GetTechnologyData()
+                    if not M.valid(technology) then error("科技列表还未就绪") end
+                end
+                local stCount = #stationList
+                while stWork ~= nil or stationIdx <= stCount do
+                    if stWork == nil then
+                        local model = stationList[stationIdx]
+                        stationIdx = stationIdx + 1
+                        local camp, id, parent = registeredCamp(liveContext, model, camps)
+                        if camp and not snapshot.stationIds[id] then
+                            local station = { id = id, camp = camp.id, recipes = {} }
+                            local cachedIds = stationRecMap and stationRecMap[id] or nil
+                            if cachedIds then
+                                stWork = {
+                                    model = model, camp = camp, id = id, parent = parent,
+                                    station = station, cachedIds = cachedIds,
+                                    recipeIdx = 1, yielded = false,
+                                }
+                            else
+                                local rawIds = model.RecipeIds
+                                local copiedIds, unlockedList = nil, nil
+                                if rawIds then
+                                    copiedIds = {}
+                                    for i = 1, #rawIds do
+                                        copiedIds[i] = M.name(rawIds[i]) or false
+                                    end
+                                    unlockedList = stationRecMap and {} or nil
+                                end
+                                stWork = {
+                                    model = model, camp = camp, id = id, parent = parent,
+                                    station = station, cachedIds = nil, ids = copiedIds,
+                                    unlockedList = unlockedList, recipeIdx = 1, yielded = false,
+                                }
+                            end
+                        end
+                    end
+                    if stWork ~= nil then
+                        local processed = 0
+                        if stWork.cachedIds then
+                            local cids = stWork.cachedIds
+                            local clen = #cids
+                            while stWork.recipeIdx <= clen do
+                                local rid = cids[stWork.recipeIdx]
+                                stWork.recipeIdx = stWork.recipeIdx + 1
+                                processed = processed + 1
+                                if storeRecipe(rid) ~= nil then
+                                    stWork.station.recipes[rid] = true
+                                end
+                                if stWork.recipeIdx <= clen and (stepEach or (processed % 12) == 0)
+                                    and (os.clock() - sliceStart) >= budgetSec then
+                                    stWork.yielded = true
+                                    stWork.parent = nil
+                                    timings.stationsScanMs = timings.stationsScanMs + math.max(0, (os.clock() - t0) * 1000)
+                                    return false, nil
+                                end
+                            end
+                        elseif stWork.ids then
+                            local ids = stWork.ids
+                            local ilen = #ids
+                            while stWork.recipeIdx <= ilen do
+                                local rid = ids[stWork.recipeIdx]
+                                stWork.recipeIdx = stWork.recipeIdx + 1
+                                processed = processed + 1
+                                if rid then
+                                    if craftable[rid] == nil then
+                                        craftable[rid] = isRecipeUnlockedWith(technology, eligMap, rid)
+                                            and storeRecipe(rid) ~= nil
+                                    end
+                                    if craftable[rid] then
+                                        stWork.station.recipes[rid] = true
+                                        if stWork.unlockedList then
+                                            stWork.unlockedList[#stWork.unlockedList + 1] = rid
+                                        end
+                                    end
+                                end
+                                if stWork.recipeIdx <= ilen and (stepEach or (processed % 12) == 0)
+                                    and (os.clock() - sliceStart) >= budgetSec then
+                                    stWork.yielded = true
+                                    stWork.parent = nil
+                                    timings.stationsScanMs = timings.stationsScanMs + math.max(0, (os.clock() - t0) * 1000)
+                                    return false, nil
+                                end
+                            end
+                        end
+                        local liveParent = stWork.parent
+                        local stationValid = true
+                        if stWork.yielded then
+                            local liveCamp, liveId, reParent = registeredCamp(liveContext, stWork.model, camps)
+                            if liveCamp ~= stWork.camp or liveId ~= stWork.id then
+                                snapshot.incomplete = true
+                                stationValid = false
+                            else
+                                liveParent = reParent
+                            end
+                        end
+                        if stationValid then
+                            finalizeStation(stWork.model, liveParent, stWork.station, stWork.camp,
+                                snapshot, facilities, stationRecMap, stWork.unlockedList, storeRecipe, true)
+                        end
+                        stWork = nil
+                    end
+                    if (stWork ~= nil or stationIdx <= stCount) and (os.clock() - sliceStart) >= budgetSec then
+                        timings.stationsScanMs = timings.stationsScanMs + math.max(0, (os.clock() - t0) * 1000)
+                        return false, nil
+                    end
+                end
+                table.sort(snapshot.stations, function(a, b) return a.id < b.id end)
+                stationList = nil
+                timings.stationsScanMs = timings.stationsScanMs + math.max(0, (os.clock() - t0) * 1000)
+                phase = "catalog_init"
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "catalog_init" then
+                local t0 = os.clock()
+                if not M.valid(access) then
+                    access = getRecipeAccess(liveContext)
+                end
+                local now = os.time()
+                if (recipeCatalogRetryAt and now < recipeCatalogRetryAt)
+                    or (recipeCatalogByOutput and not recipeCatalogRetryAt) then
+                    snapshot.recipeCatalogByOutput = recipeCatalogByOutput
+                    timings.catalogMs = timings.catalogMs + math.max(0, (os.clock() - t0) * 1000)
+                    phase = "avail_init"
+                elseif not access.GetRowNames then
+                    snapshot.recipeCatalogByOutput = recipeCatalogByOutput
+                    timings.catalogMs = timings.catalogMs + math.max(0, (os.clock() - t0) * 1000)
+                    phase = "avail_init"
+                else
+                    local ok, names = pcall(callGetRowNames, access)
+                    local okLen, count
+                    if ok and names then okLen, count = pcall(readLength, names) end
+                    catRetryAt = now + recipeCatalogRetryTtlSec
+                    if not okLen or type(count) ~= "number" or count <= 0 then
+                        recipeCatalogRetryAt = catRetryAt
+                        snapshot.recipeCatalogByOutput = recipeCatalogByOutput
+                        timings.catalogMs = timings.catalogMs + math.max(0, (os.clock() - t0) * 1000)
+                        phase = "avail_init"
+                    else
+                        catNames = {}
+                        catRetry = false
+                        for i = 1, count do
+                            local okId, id = pcall(readRecipeRowAt, names, i)
+                            if not okId then catRetry = true end
+                            catNames[i] = id or false
+                        end
+                        catIdx = 1
+                        catMap = {}
+                        timings.catalogMs = timings.catalogMs + math.max(0, (os.clock() - t0) * 1000)
+                        phase = "catalog_scan"
+                    end
+                end
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "catalog_scan" then
+                local t0 = os.clock()
+                if not M.valid(access) then
+                    access = getRecipeAccess(liveContext)
+                end
+                local count = #catNames
+                local processed = 0
+                while catIdx <= count do
+                    local id = catNames[catIdx]
+                    catIdx = catIdx + 1
+                    processed = processed + 1
+                    if id then
+                        local okRow, rec = pcall(readRecipeWith, access, missingRecipes, id)
+                        if not okRow then
+                            catRetry = true
+                        elseif rec then
+                            local output = rec.output
+                            local bucket = catMap[output]
+                            if not bucket then
+                                bucket = {}
+                                catMap[output] = bucket
+                            end
+                            bucket[#bucket + 1] = rec
+                        end
+                    end
+                    if catIdx <= count and (stepEach or (processed % 16) == 0)
+                        and (os.clock() - sliceStart) >= budgetSec then
+                        timings.catalogMs = timings.catalogMs + math.max(0, (os.clock() - t0) * 1000)
+                        return false, nil
+                    end
+                end
+                recipeCatalogRetryAt = catRetryAt
+                if next(catMap) then
+                    recipeCatalogByOutput = catMap
+                    if not catRetry then recipeCatalogRetryAt = nil end
+                end
+                snapshot.recipeCatalogByOutput = recipeCatalogByOutput
+                catNames = nil
+                catMap = nil
+                timings.catalogMs = timings.catalogMs + math.max(0, (os.clock() - t0) * 1000)
+                phase = "avail_init"
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "avail_init" then
+                local t0 = os.clock()
+                facilitiesSig = nil
+                if eligMap then
+                    facilitiesSig = buildFacilitiesSignature(facilities)
+                    if recipeEligibilityCache.availMap ~= nil
+                        and recipeEligibilityCache.availSig == facilitiesSig
+                        and recipeEligibilityCache.availCatalog == snapshot.recipeCatalogByOutput then
+                        snapshot.recipeAvailability = recipeEligibilityCache.availMap
+                        timings.availMs = timings.availMs + math.max(0, (os.clock() - t0) * 1000)
+                        phase = "gatherers"
+                    end
+                end
+                if phase == "avail_init" then
+                    availKeys = {}
+                    for output in pairs(snapshot.recipeCatalogByOutput or {}) do
+                        availKeys[#availKeys + 1] = output
+                    end
+                    availIdx = 1
+                    availMap = {}
+                    timings.availMs = timings.availMs + math.max(0, (os.clock() - t0) * 1000)
+                    phase = "avail_scan"
+                end
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "avail_scan" then
+                local t0 = os.clock()
+                if not M.valid(technology) then
+                    technology = liveContext.playerState:GetTechnologyData()
+                    if not M.valid(technology) then error("科技列表还未就绪") end
+                end
+                local catalog = snapshot.recipeCatalogByOutput or {}
+                local count = #availKeys
+                local processed = 0
+                while availIdx <= count do
+                    local output = availKeys[availIdx]
+                    availIdx = availIdx + 1
+                    processed = processed + 1
+                    local recipes = catalog[output]
+                    if recipes then
+                        local info = { hasRecipe = true, unlocked = false, hasFacility = false }
+                        for _, candidate in ipairs(recipes) do
+                            if facilities[candidate.id] then info.hasFacility = true end
+                            if isRecipeUnlockedWith(technology, eligMap, candidate.id) then info.unlocked = true end
+                            if info.hasFacility and info.unlocked then break end
+                        end
+                        availMap[output] = info
+                    end
+                    if availIdx <= count and (stepEach or (processed % 32) == 0)
+                        and (os.clock() - sliceStart) >= budgetSec then
+                        timings.availMs = timings.availMs + math.max(0, (os.clock() - t0) * 1000)
+                        return false, nil
+                    end
+                end
+                for id in pairs(facilities) do
+                    local rec = snapshot.recipes[id]
+                    if rec and rec.output then
+                        availMap[rec.output] = { hasRecipe = true, unlocked = true, hasFacility = true }
+                    end
+                end
+                snapshot.recipeAvailability = availMap
+                if eligMap then
+                    recipeEligibilityCache.availSig = facilitiesSig
+                    recipeEligibilityCache.availCatalog = snapshot.recipeCatalogByOutput
+                    recipeEligibilityCache.availMap = availMap
+                end
+                availKeys = nil
+                availMap = nil
+                timings.availMs = timings.availMs + math.max(0, (os.clock() - t0) * 1000)
+                phase = "gatherers"
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "gatherers" then
+                local t0 = os.clock()
+                readGatherers(liveContext, camps, snapshot)
+                timings.gatherersMs = math.max(0, (os.clock() - t0) * 1000)
+                phase = "expeditions"
+                if (os.clock() - sliceStart) >= budgetSec then return false, nil end
+
+            elseif phase == "expeditions" then
+                local t0 = os.clock()
+                readExpeditions(liveContext, camps, snapshot, true)
+                timings.expeditionsMs = math.max(0, (os.clock() - t0) * 1000)
+                clearState()
+                phase = "done"
+                return true, snapshot
+            end
+        end
+
+        return true, snapshot
+    end
+
+    function stepper:step(liveContext, budgetSec)
+        local ok, done, res = pcall(stepImpl, liveContext, budgetSec)
+        if not ok then
+            clearState()
+            phase = "cancelled"
+            error(done, 0)
+        end
+        return done, res
+    end
+
+    return stepper
 end
 
 function M.itemLabel(context, id)
@@ -1247,7 +1814,9 @@ end
 function M.invalidateRecipeEligibility()
     recipeEligibilityCache = { at = 0, byPlayer = nil, map = {}, availSig = nil, availCatalog = nil, availMap = nil }
     stationRecipesCache = { at = 0, byPlayer = nil, byStation = {} }
-    recipeCatalogRetryAt = 0
+    if recipeCatalogByOutput == nil or recipeCatalogRetryAt ~= nil then
+        recipeCatalogRetryAt = 0
+    end
 end
 
 local function prepareOrder(context, station, recipe, batches)
@@ -1398,7 +1967,7 @@ local function validGuidArg(g)
     if not g then return false end
     if type(g) == "string" then return g ~= "" end
     if type(g) == "table" or type(g) == "userdata" then
-        local ok, hex = pcall(function() return M.guid(g) end)
+        local ok, hex = pcall(M.guid, g)
         return ok and hex ~= nil
     end
     return false
@@ -1408,9 +1977,7 @@ local function validIndividualIdArg(id)
     if not id then return false end
     if type(id) == "string" then return id ~= "" end
     if type(id) == "table" or type(id) == "userdata" then
-        local ok, hex = pcall(function()
-            return id.InstanceId and M.guid(id.InstanceId) or nil
-        end)
+        local ok, hex = pcall(readInstanceIdGuid, id)
         return ok and hex ~= nil
     end
     return false

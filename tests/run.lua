@@ -994,6 +994,10 @@ local function newPanelHarness(harnessOpts)
         clearChildren = 0,
         getAllWidgetsOfClass = 0,
         slotAsCanvasSlot = 0,
+        setPosition = 0,
+        setSize = 0,
+        setZOrder = 0,
+        setVisibility = 0,
     }
     local function resetCounts()
         for k in pairs(counts) do counts[k] = 0 end
@@ -1021,7 +1025,7 @@ local function newPanelHarness(harnessOpts)
             _children = {}, _slots = {},
             IsValid = function(self) return self._valid end,
             GetFullName = function(self) return self._full end,
-            SetVisibility = function(self, v) self._vis = v end,
+            SetVisibility = function(self, v) counts.setVisibility = counts.setVisibility + 1; self._vis = v end,
             SetBrushColor = function(self, c) self._brushColor = c end,
             SetBackgroundColor = function(self, c) self._bgColor = c end,
             SetFont = function(self, f) self._fontSize = f.Size end,
@@ -1071,9 +1075,9 @@ local function newPanelHarness(harnessOpts)
             AddChildToCanvas = function(self, child)
                 local slot = { _widget = child, _parent = self, x = 0, y = 0, w = 0, h = 0, z = 0 }
                 slot.SetAnchors = function(s, a) s.anchors = a end
-                slot.SetPosition = function(s, p) s.x = p.X + 860; s.y = p.Y + 470 end
-                slot.SetSize = function(s, sz) s.w = sz.X; s.h = sz.Y end
-                slot.SetZOrder = function(s, z) s.z = z end
+                slot.SetPosition = function(s, p) counts.setPosition = counts.setPosition + 1; s.x = p.X + 860; s.y = p.Y + 470 end
+                slot.SetSize = function(s, sz) counts.setSize = counts.setSize + 1; s.w = sz.X; s.h = sz.Y end
+                slot.SetZOrder = function(s, z) counts.setZOrder = counts.setZOrder + 1; s.z = z end
                 widgetSlots[child] = slot
                 child._parentCanvas = self
                 self._children[#self._children + 1] = child
@@ -1100,8 +1104,9 @@ local function newPanelHarness(harnessOpts)
             SetInputMode_GameOnly = function(_, _, flush)
                 log[#log + 1] = "GameOnly:" .. tostring(flush)
             end,
-            SetInputMode_GameAndUIEx = function()
-                log[#log + 1] = "GameAndUI"
+            SetInputMode_GameAndUIEx = function(_, _, focusWidget, _, _, flush)
+                log[#log + 1] = "GameAndUI:" .. tostring(flush == true)
+                if focusWidget and focusWidget.SetKeyboardFocus then focusWidget:SetKeyboardFocus() end
             end,
             SetFocusToGameViewport = function()
                 log[#log + 1] = "FocusViewport"
@@ -1281,7 +1286,7 @@ test("P2 UMG panel enforces clipping, explicit wrap, real UButton hit targets, a
     panel.close(ctx)
     equal(pc.bShowMouseCursor, false)
     local joined = table.concat(h.log, ",")
-    assert(joined:find("TestPCDisable", 1, true) and joined:find("TestPawnDisable", 1, true) and joined:find("UIOnly:true", 1, true))
+    assert(joined:find("TestPCDisable", 1, true) and joined:find("TestPawnDisable", 1, true) and joined:find("GameAndUI:true", 1, true))
     assert(joined:find("CommonUI:false", 1, true) and joined:find("TestPCDisableFlag:true", 1, true))
     assert(joined:find("TestPCEnable", 1, true) and joined:find("TestPawnEnable", 1, true) and joined:find("GameOnly:true", 1, true) and joined:find("FocusViewport", 1, true))
     assert(joined:find("CommonUI:true", 1, true) and joined:find("TestPCDisableFlag:false", 1, true))
@@ -7641,6 +7646,2119 @@ test("Review fixes: live FDateTime Subtract_DateTimeDateTime countdown, punctuat
     _G.FindAllOf, _G.StaticFindObject, _G.FName = savedFindAll, savedStaticFind, savedFName
     game.resetCaches()
     assert(okRun, errRun)
+end)
+
+-- Shared mocked UE4SS runtime harness for end-to-end PalIndustrialController/Scripts/main.lua tests
+local function newMainHarness(opts)
+    opts = opts or {}
+    local panel = require("industrial_panel")
+    local goalMod = require("industrial_goal")
+    game.resetCaches()
+    if panel.resetCaches then panel.resetCaches() end
+
+    local saved = {
+        Key = _G.Key,
+        ModifierKey = _G.ModifierKey,
+        RegisterHook = _G.RegisterHook,
+        RegisterKeyBind = _G.RegisterKeyBind,
+        RegisterLoadMapPreHook = _G.RegisterLoadMapPreHook,
+        LoopAsync = _G.LoopAsync,
+        ExecuteInGameThread = _G.ExecuteInGameThread,
+        ExecuteWithDelay = _G.ExecuteWithDelay,
+        FindAllOf = _G.FindAllOf,
+        FindFirstOf = _G.FindFirstOf,
+        StaticFindObject = _G.StaticFindObject,
+        StaticConstructObject = _G.StaticConstructObject,
+        FName = _G.FName,
+        FText = _G.FText,
+        print = _G.print,
+        clock = os.clock,
+        gameSnapshot = game.snapshot,
+        gameCreatePreviewStepper = game.createPreviewStepper,
+    }
+
+    local tempBase = temporaryPath()
+    os.remove(tempBase)
+    local scriptsDir = tempBase .. "\\Scripts"
+    assert(os.execute('mkdir "' .. scriptsDir .. '" >NUL 2>&1'), "failed to create temp dir: " .. scriptsDir)
+
+    local ph = newPanelHarness()
+    local panelStaticFind = _G.StaticFindObject
+    local panelStaticConstruct = _G.StaticConstructObject
+
+    local function valid() return true end
+    local function asName(v) return { ToString = function() return tostring(v) end } end
+    local function mkGuid(a, b, c, d) return { A = a, B = b or 0, C = c or 0, D = d or 0 } end
+
+    local fakeClock = 100.0
+    local logs = {}
+    local keyBinds = {}
+    local keyDown = {}
+    local hookMode = opts.hookMode == true
+    local hudTickHook = nil
+    local loadMapHook = nil
+    local loopCb = nil
+    local delayedQueue = {}
+    local offThreadCalls = {
+        registerKeyBind = 0,
+        loopAsync = 0,
+        executeWithDelay = 0,
+        executeInGameThread = 0,
+    }
+    local stats = {
+        syncSnapshots = 0,
+        slicedSnapshots = 0,
+        delayCalls = 0,
+        gameThreadCalls = 0,
+        registerHookCalls = 0,
+    }
+    local controls = {
+        failNextDelay = false,
+        failDelayAlways = false,
+        failNextGameThread = false,
+        autoYieldOnFind = opts.autoYieldOnFind ~= false,
+        yieldStep = 0.006,
+    }
+
+    local guildGuid = mkGuid(900)
+    local playerGuid = mkGuid(777)
+    local world = {
+        name = opts.worldName or "TESTWORLD_A",
+        guildGuid = guildGuid,
+        guildHex = game.guid(guildGuid),
+        playerGuid = playerGuid,
+        currentCampIndex = 1,
+        camps = {},
+        chests = {},
+        stations = {},
+        gatherers = {},
+        expeditions = {},
+        recipes = opts.recipes or {
+            refine_ingot = { Product_Id = "Ingot", Product_Count = 1, Material1_Id = "Ore", Material1_Count = 2 },
+            craft_nail = { Product_Id = "Nail", Product_Count = 2, Material1_Id = "Ingot", Material1_Count = 1 },
+        },
+        unlocked = opts.unlocked or { refine_ingot = true, craft_nail = true },
+        itemNames = opts.itemNames or { Ore = "金属矿石", Ingot = "金属锭", Nail = "钉子", Wood = "木材" },
+        stockByCamp = {},
+    }
+
+    local function makeWorldCamp(idx, name, stockMap)
+        local campGuid = mkGuid(idx)
+        local campHex = game.guid(campGuid)
+        local baseModel = {
+            _valid = true,
+            IsValid = function(self) return self._valid end,
+            IsAvailable = function(self) return self._valid end,
+            GetGroupIdBelongTo = function() return world.guildGuid end,
+            GetId = function() return campGuid end,
+            GetBaseCampName = function() return asName(name or ("Base" .. idx)) end,
+        }
+        world.stockByCamp[campHex] = stockMap or {}
+        local chestGuid = mkGuid(100 + idx)
+        local containerGuid = mkGuid(200 + idx)
+        local function buildSlots()
+            local slots = {}
+            local keys = {}
+            for item in pairs(world.stockByCamp[campHex]) do keys[#keys + 1] = item end
+            table.sort(keys)
+            for _, item in ipairs(keys) do
+                local count = world.stockByCamp[campHex][item] or 0
+                if count > 0 then
+                    slots[#slots + 1] = {
+                        IsValid = valid,
+                        StackCount = count,
+                        ItemId = { StaticId = asName(item) },
+                        IsMaxStack = function() return false end,
+                        GetSlotId = function() return "slot_" .. item end,
+                    }
+                end
+            end
+            if #slots == 0 then
+                slots[1] = {
+                    IsValid = valid, StackCount = 0, ItemId = { StaticId = asName("None") },
+                    IsMaxStack = function() return false end, GetSlotId = function() return "slot_empty" end,
+                }
+            end
+            return slots
+        end
+        local container = {
+            IsValid = valid,
+            GetId = function() return { ID = containerGuid } end,
+            GetItemStackCount64 = function(_, itemName)
+                local id = type(itemName) == "table" and itemName:ToString() or tostring(itemName)
+                return world.stockByCamp[campHex][id] or 0
+            end,
+        }
+        setmetatable(container, {
+            __index = function(_, k)
+                if k == "ItemSlotArray" then return buildSlots() end
+            end,
+        })
+        local chestModel = {
+            _valid = true,
+            _idA = 100 + idx,
+            _campGuid = campGuid,
+            IsValid = function(self) return self._valid end,
+            GetBaseCampIdBelongTo = function(self) return self._campGuid end,
+            GetInstanceId = function() return chestGuid end,
+            GetModelInstanceId = function() return chestGuid end,
+            GetItemContainerModule = function()
+                return { IsValid = valid, GetContainer = function() return container end }
+            end,
+        }
+        local entry = {
+            idx = idx,
+            guid = campGuid,
+            hex = campHex,
+            name = name or ("Base" .. idx),
+            base = baseModel,
+            chest = chestModel,
+            container = container,
+            active = true,
+        }
+        world.camps[#world.camps + 1] = entry
+        world.chests[#world.chests + 1] = chestModel
+        return entry
+    end
+
+    local function addWorldStation(campEntry, idNum, recipeNames)
+        local stGuid = mkGuid(idNum)
+        local recipeFNames = {}
+        for _, r in ipairs(recipeNames or {}) do recipeFNames[#recipeFNames + 1] = asName(r) end
+        local stModel = {
+            _valid = true,
+            _idA = idNum,
+            _campGuid = campEntry.guid,
+            _currentRecipe = "None",
+            _remain = 0,
+            IsValid = function(self) return self._valid end,
+            GetBaseCampIdBelongTo = function(self) return self._campGuid end,
+            GetInstanceId = function() return stGuid end,
+            GetModelInstanceId = function() return stGuid end,
+            RecipeIds = recipeFNames,
+            GetCurrentRecipeId = function(self) return asName(self._currentRecipe) end,
+            GetRemainCreateNum = function(self) return self._remain end,
+            GetProductSlot = function() return { IsValid = valid, StackCount = 0 } end,
+            IsTransportToStorage = function() return true end,
+        }
+        world.stations[#world.stations + 1] = stModel
+        return stModel
+    end
+
+    local initialCamps = opts.camps or { { name = "Alpha", stock = { Ore = 20, Ingot = 10 } } }
+    for idx, c in ipairs(initialCamps) do
+        makeWorldCamp(idx, c.name, c.stock)
+    end
+    if opts.stations ~= false then
+        addWorldStation(world.camps[1], 301, { "refine_ingot", "craft_nail" })
+    end
+
+    local pawn = ph.makePawn("MainTestPawn")
+    pawn.K2_GetActorLocation = function() return { X = 0, Y = 0, Z = 0 } end
+    local pc = ph.makePC("MainTestPC", pawn, false)
+    pc.IsLocalController = valid
+    pc.HasAuthority = valid
+    pc.GetPlayerUId = function() return world.playerGuid end
+    pc.IsInputKeyDown = function(_, fkey)
+        local keyName = fkey and fkey.KeyName and fkey.KeyName.ToString and fkey.KeyName:ToString() or nil
+        return keyName ~= nil and keyDown[keyName] == true
+    end
+    local hud = {
+        _valid = true,
+        IsValid = function(self) return self._valid end,
+        PlayerOwner = { get = function() return pc end },
+    }
+    local hudParam = { get = function() return hud end }
+
+    local gameState = {
+        IsValid = valid,
+        GetWorldSaveDirectoryName = function() return asName(world.name) end,
+    }
+    local technology = {
+        IsValid = valid,
+        IsUnlockCraftRecipe = function(_, fn) return world.unlocked[fn:ToString()] == true end,
+        IsDeniedRecipe = function() return false end,
+    }
+    local guildObj = {
+        IsValid = valid,
+        GetId = function() return world.guildGuid end,
+    }
+    setmetatable(guildObj, {
+        __index = function(_, k)
+            if k == "BaseCampIds" then
+                local ids = {}
+                for _, c in ipairs(world.camps) do
+                    if c.active then ids[#ids + 1] = c.guid end
+                end
+                return ids
+            end
+        end,
+    })
+    local playerState = {
+        IsValid = valid,
+        GuildBelongTo = guildObj,
+        GetTechnologyData = function() return technology end,
+    }
+    local baseManager = {
+        IsValid = valid,
+        TryGetModel = function(_, g, out)
+            for _, c in ipairs(world.camps) do
+                if c.active and c.guid.A == g.A then
+                    out.OutModel = c.base
+                    return true
+                end
+            end
+            out.OutModel = nil
+            return false
+        end,
+        GetInRangedBaseCamp = function()
+            local c = world.camps[world.currentCampIndex]
+            return (c and c.active) and c.base or nil
+        end,
+    }
+    local mapManager = {
+        IsValid = valid,
+        FindConcreteModel = function(_, id)
+            for _, c in ipairs(world.camps) do
+                if c.active and c.chest._idA == id.A and c.chest._valid then return c.chest end
+            end
+            for _, s in ipairs(world.stations) do
+                if s._idA == id.A and s._valid then return s end
+            end
+            return nil
+        end,
+        FindModel = function() return { IsValid = valid } end,
+    }
+    local palUtil = {
+        IsValid = valid,
+        GetLocalPlayerState = function() return playerState end,
+        GetBaseCampManager = function() return baseManager end,
+        GetMapObjectManager = function() return mapManager end,
+    }
+    local recipeAccess = {
+        IsValid = valid,
+        GetRowNames = function()
+            local names = {}
+            for k in pairs(world.recipes) do names[#names + 1] = asName(k) end
+            table.sort(names, function(a, b) return a:ToString() < b:ToString() end)
+            return names
+        end,
+        BP_FindRow = function(_, fn, res)
+            local row = world.recipes[fn:ToString()]
+            if not row then
+                if type(res) == "table" then res.bResult = false end
+                return nil
+            end
+            local outRow = { Product_Id = asName(row.Product_Id), Product_Count = row.Product_Count }
+            for i = 1, 5 do
+                if row["Material" .. i .. "_Id"] then
+                    outRow["Material" .. i .. "_Id"] = asName(row["Material" .. i .. "_Id"])
+                    outRow["Material" .. i .. "_Count"] = row["Material" .. i .. "_Count"]
+                end
+            end
+            return outRow
+        end,
+    }
+    local masterDataUtil = {
+        IsValid = valid,
+        GetItemRecipeDataTableAccess = function() return recipeAccess end,
+    }
+    local uiUtil = {
+        IsValid = valid,
+        SetEnableCommonUIInput = function(_, _, _, enabled)
+            ph.log[#ph.log + 1] = "CommonUI:" .. tostring(enabled)
+        end,
+        IsControlDown_ForUI = function()
+            return keyDown.LeftControl == true or keyDown.RightControl == true
+        end,
+        IsShiftDown_ForUI = function()
+            return keyDown.LeftShift == true or keyDown.RightShift == true
+        end,
+        GetItemName = function(_, _, fn, out)
+            local id = fn:ToString()
+            out.outName = asName(world.itemNames[id] or id)
+        end,
+        GetMapObjectName = function(_, _, fn, out) out.outName = asName(fn:ToString()) end,
+        GetDisplayNickName = function(_, _, fn, _, out) out.OutNickName = asName(fn:ToString()) end,
+        GetTeamMissionName = function(_, _, fn, out) out.OutMissionName = asName(fn:ToString()) end,
+    }
+    local convertClass = { _cls = "PalUIConvertItemModel", IsValid = valid }
+
+    local function makeConvertView()
+        local boundFactory
+        local settings = {
+            IsValid = valid,
+            SelectRecipe = function(self, id) self._id = type(id) == "table" and id:ToString() or tostring(id) end,
+            SetProductNumByInput = function(self, n) self._n = n end,
+            GetRecipeId = function(self) return asName(self._id or "None") end,
+            GetProductNum = function(self) return self._n or 0 end,
+        }
+        return {
+            IsValid = valid,
+            ProductSettingModel = settings,
+            Initialize = function(_, factory) boundFactory = factory end,
+            CanStartProduction = function() return 0 end,
+            UpdateProductSetting_TransportToStorage = function() end,
+            StartProduction = function()
+                if boundFactory then
+                    boundFactory._currentRecipe = settings._id
+                    boundFactory._remain = settings._n
+                end
+            end,
+        }
+    end
+
+    os.clock = function() return fakeClock end
+    _G.print = function(msg) logs[#logs + 1] = tostring(msg) end
+    _G.Key = {
+        LEFT_MOUSE_BUTTON = 1, F10 = 10, F = 20, G = 21,
+        F4 = 22, R = 23, ESCAPE = 24, SPACE_BAR = 25,
+    }
+    _G.ModifierKey = { CONTROL = 1, SHIFT = 2 }
+    local function defaultExecuteWithDelay(ms, fn)
+        stats.delayCalls = stats.delayCalls + 1
+        offThreadCalls.executeWithDelay = offThreadCalls.executeWithDelay + 1
+        if controls.failDelayAlways or controls.failNextDelay then
+            controls.failNextDelay = false
+            error("simulated ExecuteWithDelay failure")
+        end
+        delayedQueue[#delayedQueue + 1] = { ms = ms, fn = fn }
+    end
+    if hookMode then
+        _G.RegisterHook = function(sig, cb)
+            stats.registerHookCalls = stats.registerHookCalls + 1
+            if sig == "/Script/Pal.PalHUDInGame:TickWorldHUDs" then
+                hudTickHook = cb
+            end
+        end
+        _G.RegisterKeyBind = function()
+            offThreadCalls.registerKeyBind = offThreadCalls.registerKeyBind + 1
+            error("RegisterKeyBind must NOT be called in GameThread hookMode")
+        end
+        _G.LoopAsync = function()
+            offThreadCalls.loopAsync = offThreadCalls.loopAsync + 1
+            error("LoopAsync must NOT be called in GameThread hookMode")
+        end
+        _G.ExecuteWithDelay = function()
+            stats.delayCalls = stats.delayCalls + 1
+            offThreadCalls.executeWithDelay = offThreadCalls.executeWithDelay + 1
+            error("ExecuteWithDelay must NOT be called in GameThread hookMode")
+        end
+        _G.ExecuteInGameThread = function()
+            stats.gameThreadCalls = stats.gameThreadCalls + 1
+            offThreadCalls.executeInGameThread = offThreadCalls.executeInGameThread + 1
+            error("ExecuteInGameThread must NOT be called in GameThread hookMode")
+        end
+    else
+        _G.RegisterHook = nil
+        _G.RegisterKeyBind = function(key, modsOrCb, maybeCb)
+            offThreadCalls.registerKeyBind = offThreadCalls.registerKeyBind + 1
+            keyBinds[key] = type(modsOrCb) == "function" and modsOrCb or maybeCb
+        end
+        _G.LoopAsync = function(_, cb)
+            offThreadCalls.loopAsync = offThreadCalls.loopAsync + 1
+            loopCb = cb
+        end
+        _G.ExecuteInGameThread = function(fn)
+            stats.gameThreadCalls = stats.gameThreadCalls + 1
+            offThreadCalls.executeInGameThread = offThreadCalls.executeInGameThread + 1
+            if controls.failNextGameThread then
+                controls.failNextGameThread = false
+                error("simulated ExecuteInGameThread failure")
+            end
+            fn()
+        end
+        _G.ExecuteWithDelay = defaultExecuteWithDelay
+    end
+    _G.RegisterLoadMapPreHook = function(cb) loadMapHook = cb end
+    _G.FindFirstOf = function(cls)
+        if cls == "PalPlayerController" then return pc end
+        if cls == "PalGameStateInGame" then return gameState end
+        return nil
+    end
+    _G.FindAllOf = function(cls)
+        if controls.autoYieldOnFind then
+            fakeClock = fakeClock + controls.yieldStep
+        end
+        if cls == "PalMapObjectItemChestModel" then
+            local list = {}
+            for _, c in ipairs(world.camps) do
+                if c.active then list[#list + 1] = c.chest end
+            end
+            return list
+        elseif cls == "PalMapObjectConvertItemModel" then
+            return world.stations
+        elseif cls == "PalMapObjectProductItemModel" then
+            return world.gatherers
+        elseif cls == "PalMapObjectCharacterTeamMissionModel" then
+            return world.expeditions
+        end
+        return {}
+    end
+    _G.StaticFindObject = function(path)
+        if path == "/Script/Pal.Default__PalUtility" then return palUtil end
+        if path == "/Script/Pal.Default__PalMasterDataTablesUtility" then return masterDataUtil end
+        if path == "/Script/Pal.Default__PalUIUtility" then return uiUtil end
+        if path == "/Script/Engine.Default__KismetGuidLibrary" then
+            return { IsValid = valid, NewGuid = function() return mkGuid(888) end }
+        end
+        if path == "/Script/Pal.PalUIConvertItemModel" then return convertClass end
+        return panelStaticFind(path)
+    end
+    _G.StaticConstructObject = function(cls, outer)
+        if cls == convertClass then return makeConvertView() end
+        return panelStaticConstruct(cls, outer)
+    end
+    game.snapshot = function(ctx)
+        stats.syncSnapshots = stats.syncSnapshots + 1
+        return saved.gameSnapshot(ctx)
+    end
+    game.createPreviewStepper = function(ctx)
+        stats.slicedSnapshots = stats.slicedSnapshots + 1
+        return saved.gameCreatePreviewStepper(ctx)
+    end
+
+    local profile = world.name:upper() .. "-" .. world.guildHex
+    local goalsPath = tempBase .. "\\goals-" .. profile .. ".tsv"
+    local ordersPath = tempBase .. "\\orders-" .. profile .. ".tsv"
+    if opts.preSeed then
+        opts.preSeed({
+            profile = profile,
+            tempBase = tempBase,
+            goalsPath = goalsPath,
+            ordersPath = ordersPath,
+            world = world,
+            goalMod = goalMod,
+            journal = journal,
+        })
+    end
+
+    local f = assert(io.open("PalIndustrialController/Scripts/main.lua", "rb"))
+    local src = f:read("*a")
+    f:close()
+    local mainChunk = assert(load(src, "@" .. scriptsDir .. "\\main.lua", "t"))
+    mainChunk()
+
+    local function findActiveTexts()
+        local out = {}
+        for _, s in ipairs(ph.activeWidgets()) do
+            local w = s._widget
+            if w._cls:find("TextBlock", 1, true) then
+                out[#out + 1] = { text = tostring(w._text or ""), slot = s }
+            end
+        end
+        return out
+    end
+
+    local function hasActiveText(needle)
+        for _, entry in ipairs(findActiveTexts()) do
+            if entry.text:find(needle, 1, true) then return true, entry.text end
+        end
+        return false, nil
+    end
+
+    local function findButtonByText(needle)
+        local bestSlot = nil
+        for _, entry in ipairs(findActiveTexts()) do
+            if entry.text:find(needle, 1, true) then
+                local cx = entry.slot.x + entry.slot.w / 2
+                local cy = entry.slot.y + entry.slot.h / 2
+                for _, s in ipairs(ph.activeWidgets()) do
+                    if s._widget._cls:find("Button", 1, true)
+                        and cx >= s.x and cx <= s.x + s.w and cy >= s.y and cy <= s.y + s.h then
+                        if not bestSlot or (s.z or 0) > (bestSlot.z or 0) then
+                            bestSlot = s
+                        end
+                    end
+                end
+            end
+        end
+        return bestSlot and bestSlot._widget or nil
+    end
+
+    local function clickButtonByText(needle)
+        local targetSlot = nil
+        for _, entry in ipairs(findActiveTexts()) do
+            if entry.text:find(needle, 1, true) then
+                local cx = entry.slot.x + entry.slot.w / 2
+                local cy = entry.slot.y + entry.slot.h / 2
+                for _, s in ipairs(ph.activeWidgets()) do
+                    if s._widget._cls:find("Button", 1, true)
+                        and cx >= s.x and cx <= s.x + s.w and cy >= s.y and cy <= s.y + s.h then
+                        targetSlot = s
+                        break
+                    end
+                end
+                if targetSlot then break end
+            end
+        end
+        assert(targetSlot, "button not found containing text: " .. tostring(needle))
+        targetSlot._widget._pressed = true
+        keyBinds[_G.Key.LEFT_MOUSE_BUTTON]()
+        targetSlot._widget._pressed = false
+    end
+
+    local function findSearchBox()
+        for _, s in ipairs(ph.activeWidgets()) do
+            if s._widget._cls:find("EditableTextBox", 1, true) and s.x == 48 then
+                return s._widget
+            end
+        end
+        return nil
+    end
+
+    local function findTargetBox()
+        for _, s in ipairs(ph.activeWidgets()) do
+            if s._widget._cls:find("EditableTextBox", 1, true) and s.x == 678 then
+                return s._widget
+            end
+        end
+        return nil
+    end
+
+    local function setSearchInput(val)
+        local box = findSearchBox()
+        assert(box, "search EditableTextBox not found")
+        box:SetText(FText(tostring(val)))
+    end
+
+    local function setTargetInput(val)
+        local box = findTargetBox()
+        assert(box, "target EditableTextBox not found")
+        box:SetText(FText(tostring(val)))
+    end
+
+    local function pendingPreviewSlices()
+        local n = 0
+        for _, item in ipairs(delayedQueue) do
+            if item.ms == 12 then n = n + 1 end
+        end
+        return n
+    end
+
+    local function runNextPreviewSlice()
+        for i, item in ipairs(delayedQueue) do
+            if item.ms == 12 then
+                table.remove(delayedQueue, i)
+                item.fn()
+                return true
+            end
+        end
+        return false
+    end
+
+    local function runNextDelay()
+        local item = table.remove(delayedQueue, 1)
+        if not item then return false end
+        item.fn()
+        return true, item.ms
+    end
+
+    local function runAllDelays(limit)
+        local ran = 0
+        local maxSteps = limit or 64
+        while #delayedQueue > 0 and ran < maxSteps do
+            runNextDelay()
+            ran = ran + 1
+        end
+        return ran
+    end
+
+    local function cleanup()
+        pcall(panel.close, nil, { skipDeferred = true })
+        if panel.setTimerScheduler then pcall(panel.setTimerScheduler, nil) end
+        if panel.resetCaches then pcall(panel.resetCaches) end
+        game.snapshot = saved.gameSnapshot
+        game.createPreviewStepper = saved.gameCreatePreviewStepper
+        game.resetCaches()
+        _G.Key = saved.Key
+        _G.ModifierKey = saved.ModifierKey
+        _G.RegisterHook = saved.RegisterHook
+        _G.RegisterKeyBind = saved.RegisterKeyBind
+        _G.RegisterLoadMapPreHook = saved.RegisterLoadMapPreHook
+        _G.LoopAsync = saved.LoopAsync
+        _G.ExecuteInGameThread = saved.ExecuteInGameThread
+        _G.ExecuteWithDelay = saved.ExecuteWithDelay
+        _G.FindAllOf = saved.FindAllOf
+        _G.FindFirstOf = saved.FindFirstOf
+        _G.StaticFindObject = saved.StaticFindObject
+        _G.StaticConstructObject = saved.StaticConstructObject
+        _G.FName = saved.FName
+        _G.FText = saved.FText
+        _G.print = saved.print
+        os.clock = saved.clock
+        os.execute('rmdir /S /Q "' .. tempBase .. '" >NUL 2>&1')
+    end
+
+    return {
+        panel = panel,
+        ph = ph,
+        pc = pc,
+        hud = hud,
+        world = world,
+        profile = profile,
+        goalsPath = goalsPath,
+        ordersPath = ordersPath,
+        tempBase = tempBase,
+        stats = stats,
+        offThreadCalls = offThreadCalls,
+        controls = controls,
+        logs = logs,
+        delayedQueue = delayedQueue,
+        defaultExecuteWithDelay = defaultExecuteWithDelay,
+        advanceClock = function(sec) fakeClock = fakeClock + sec end,
+        setClock = function(v) fakeClock = v end,
+        clock = function() return fakeClock end,
+        setKey = function(name, isDown) keyDown[name] = (isDown == true) end,
+        tickHud = function(dt)
+            assert(hudTickHook, "TickWorldHUDs hook not registered")
+            if dt then fakeClock = fakeClock + dt end
+            hudTickHook(hudParam)
+        end,
+        tickHudRaw = function(customHudParam)
+            assert(hudTickHook, "TickWorldHUDs hook not registered")
+            hudTickHook(customHudParam or hudParam)
+        end,
+        pressKey = function(name)
+            local code = _G.Key[name]
+            assert(code and keyBinds[code], "missing keybind: " .. tostring(name))
+            keyBinds[code]()
+        end,
+        fireLoadMapPre = function()
+            assert(loadMapHook, "LoadMapPreHook not registered")
+            loadMapHook()
+        end,
+        fireLoop = function()
+            assert(loopCb, "LoopAsync callback not registered")
+            return loopCb()
+        end,
+        hasActiveText = hasActiveText,
+        findButtonByText = findButtonByText,
+        clickButtonByText = clickButtonByText,
+        findSearchBox = findSearchBox,
+        findTargetBox = findTargetBox,
+        setSearchInput = setSearchInput,
+        setTargetInput = setTargetInput,
+        runNextDelay = runNextDelay,
+        runAllDelays = runAllDelays,
+        pendingPreviewSlices = pendingPreviewSlices,
+        runNextPreviewSlice = runNextPreviewSlice,
+        resetStats = function()
+            stats.syncSnapshots = 0
+            stats.slicedSnapshots = 0
+            stats.delayCalls = 0
+            stats.gameThreadCalls = 0
+        end,
+        cleanup = cleanup,
+    }
+end
+
+test("Main first open shows loading placeholder, completes sliced preview without closing, and displayOnly does not persist completed=1 or pollute goalRuntime.met", function()
+    local goalMod = require("industrial_goal")
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ingot = 10, Ore = 10 } } },
+        preSeed = function(env)
+            local seeded = {
+                {
+                    id = "*:Ingot", campId = "*", itemId = "Ingot",
+                    target = 10, enabled = true, hysteresisPct = 10,
+                    baseStock = 0, batchCount = 10, completed = false,
+                },
+                {
+                    id = "*:Ore", campId = "*", itemId = "Ore",
+                    target = 10, enabled = true, hysteresisPct = 20, -- hold band 9..10, resume at 8
+                },
+            }
+            assert(env.goalMod.write(env.goalsPath, seeded, env.journal.replace))
+        end,
+    })
+    local ok, err = xpcall(function()
+        -- 1. First open displays loading placeholder + Close button and queues sliced preview
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), true)
+        equal(h.hasActiveText("关闭"), true)
+        assert(#h.delayedQueue >= 1, "expected initial preview slice queued")
+
+        -- 2. Step through sliced preview across multiple slices; panel stays open throughout
+        local slices = 0
+        while #h.delayedQueue > 0 do
+            h.runNextDelay()
+            slices = slices + 1
+            equal(h.panel.isOpen(), true)
+        end
+        assert(slices >= 2, "expected sliced preview to yield across multiple slices, got " .. tostring(slices))
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.stats.syncSnapshots, 0)
+        equal(h.hasActiveText("正在读取据点库存"), false)
+        equal(h.hasActiveText("金属锭"), true)
+
+        -- 3. displayOnly preview hitting target stock (10/10) MUST NOT persist completed=1 on disk
+        local persisted = assert(goalMod.read(h.goalsPath))
+        local ingotGoal = nil
+        for _, g in ipairs(persisted) do
+            if g.itemId == "Ingot" then ingotGoal = g end
+        end
+        assert(ingotGoal ~= nil, "expected persisted Ingot goal")
+        equal(ingotGoal.completed, false)
+
+        -- 4. Verify goalRuntime.met was NOT polluted: drop Ore into hysteresis band (9/10, resumeAt=8) and Ingot to 5/10,
+        --    enable automation, close panel, and verify 8s LoopAsync triggers (hasActiveUnmetGoal() == true) and Ore stays active (NOT met)
+        local campHex = h.world.camps[1].hex
+        h.world.stockByCamp[campHex].Ingot = 5
+        h.world.stockByCamp[campHex].Ore = 9
+        h.pressKey("F4") -- toggle automation ON (no text box focused)
+        h.advanceClock(0.2)
+        h.pressKey("F10") -- close panel
+        equal(h.panel.isOpen(), false)
+
+        h.resetStats()
+        h.advanceClock(8.5)
+        h.fireLoop()
+        -- If goalRuntime.met had been overwritten to true for both goals during displayOnly preview,
+        -- backgroundScanInterval() would be 25s (idle+closed), NOT 8s!
+        equal(h.stats.syncSnapshots, 1)
+
+        -- Reopen panel: Ingot still completed=false on disk; Ore at 9/10 is NOT stuck in "已达标" hysteresis hold
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("已达标 0"), true)
+        equal(h.hasActiveText("已完成"), false)
+        local afterDrop = assert(goalMod.read(h.goalsPath))
+        local ingotAfterDrop = nil
+        for _, g in ipairs(afterDrop) do
+            if g.itemId == "Ingot" then ingotAfterDrop = g end
+        end
+        assert(ingotAfterDrop ~= nil)
+        equal(ingotAfterDrop.completed, false)
+
+        -- 5. Positive check: authoritative refresh when stock genuinely reaches 10/10 DOES persist completed=1
+        h.world.stockByCamp[campHex].Ingot = 10
+        h.world.stockByCamp[campHex].Ore = 10
+        h.advanceClock(8.5)
+        h.fireLoop()
+        local afterDone = assert(goalMod.read(h.goalsPath))
+        local ingotAfterDone = nil
+        for _, g in ipairs(afterDone) do
+            if g.itemId == "Ingot" then ingotAfterDone = g end
+        end
+        assert(ingotAfterDone ~= nil)
+        equal(ingotAfterDone.completed, true)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("Main quick reopen + goalAddAndStart forces authoritative refresh for live baseStock and fails closed if selected camp was dismantled", function()
+    local goalMod = require("industrial_goal")
+    local h = newMainHarness({
+        camps = {
+            { name = "Alpha", stock = { Ingot = 10, Ore = 20 } },
+            { name = "Beta", stock = { Ingot = 3, Ore = 5 } },
+        },
+    })
+    local ok, err = xpcall(function()
+        local alphaHex = h.world.camps[1].hex
+        local betaHex = h.world.camps[2].hex
+
+        -- First open & finish preview
+        h.pressKey("F10")
+        h.runAllDelays()
+        equal(h.panel.isOpen(), true)
+
+        -- Submit initial goal to obtain an authoritative (non-displayOnly) snapshot with Ingot=10
+        h.clickButtonByText("金属锭")
+        h.setTargetInput("4")
+        h.clickButtonByText("设定并执行")
+        h.runAllDelays()
+        local list1 = assert(goalMod.read(h.goalsPath))
+        equal(#list1, 1)
+        equal(list1[1].baseStock, 10) -- currentCamp is Alpha (stock 10)
+        equal(list1[1].target, 14)
+
+        -- Pause automation, close panel, advance >2s so reopen uses cached non-displayOnly snapshot + starts previewScan
+        h.clickButtonByText("暂停运行")
+        h.advanceClock(0.2)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), false)
+        h.advanceClock(3.0)
+        -- Live stock in Alpha jumps from 20 -> 42 while closed!
+        h.world.stockByCamp[alphaHex].Ore = 42
+
+        h.resetStats()
+        h.pressKey("F10") -- reopen: draws cached snapshot + queues previewScan
+        equal(h.panel.isOpen(), true)
+        equal(h.pendingPreviewSlices(), 1)
+        -- Immediately submit goalAddAndStart BEFORE previewScan completes
+        h.clickButtonByText("金属矿石")
+        h.setTargetInput("5")
+        h.clickButtonByText("设定并执行")
+        equal(h.stats.syncSnapshots, 1) -- unconditionally ran authoritative refresh()!
+        local list2 = assert(goalMod.read(h.goalsPath))
+        local oreGoal = nil
+        for _, g in ipairs(list2) do
+            if g.itemId == "Ore" then oreGoal = g end
+        end
+        assert(oreGoal ~= nil, "expected Ore goal persisted")
+        equal(oreGoal.baseStock, 42)
+        equal(oreGoal.batchCount, 5)
+        equal(oreGoal.target, 47)
+        -- Flushing cancelled preview slices must not run any extra preview snapshot
+        local prevSliced = h.stats.slicedSnapshots
+        h.runAllDelays()
+        equal(h.stats.slicedSnapshots, prevSliced)
+
+        -- Quick reopen (<2s freshAuth=true, non-displayOnly, NO previewScan): live stock changes 42 -> 70
+        h.clickButtonByText("暂停运行")
+        h.advanceClock(0.2)
+        h.pressKey("F10")
+        h.advanceClock(0.5)
+        h.world.stockByCamp[alphaHex].Ore = 70
+        h.resetStats()
+        h.pressKey("F10") -- freshAuth == true -> no previewScan queued
+        equal(h.pendingPreviewSlices(), 0)
+        h.clickButtonByText("金属矿石")
+        h.setTargetInput("3")
+        h.clickButtonByText("设定并执行")
+        equal(h.stats.syncSnapshots, 1)
+        local list3 = assert(goalMod.read(h.goalsPath))
+        local oreGoal2 = nil
+        for _, g in ipairs(list3) do
+            if g.itemId == "Ore" then oreGoal2 = g end
+        end
+        equal(oreGoal2.baseStock, 70)
+        equal(oreGoal2.target, 73)
+
+        -- Now cycle camp to Beta, then dismantle Beta BEFORE submitting goalAddAndStart -> MUST fail closed!
+        h.clickButtonByText("暂停运行")
+        h.clickButtonByText("Alpha") -- cycles Alpha -> Beta
+        equal(h.hasActiveText("Beta"), true)
+        h.world.camps[2].active = false -- dismantle Beta in live world!
+        h.clickButtonByText("钉子")
+        h.setTargetInput("6")
+        h.clickButtonByText("设定并执行")
+
+        -- Expect error shown, goalCampId reset to "*" ("全局"), and NO Beta goal persisted
+        equal(h.hasActiveText("所选据点已不存在"), true)
+        equal(h.hasActiveText("据点：全局"), true)
+        local list4 = assert(goalMod.read(h.goalsPath))
+        for _, g in ipairs(list4) do
+            assert(g.campId ~= betaHex, "dangling dismantled camp goal must NEVER be persisted")
+            assert(g.itemId ~= "Nail", "failed-closed Nail goal must not be persisted")
+        end
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("Main hasInFlightDelivery ignores kind=='T' manual-review transfers for 8s sync background scans and allows open+idle sliced preview", function()
+    local h = newMainHarness({
+        camps = {
+            { name = "Alpha", stock = { Ingot = 10 } },
+            { name = "Beta", stock = { Ingot = 0 } },
+        },
+        preSeed = function(env)
+            local alphaHex = env.world.camps[1].hex
+            local betaHex = env.world.camps[2].hex
+            assert(env.journal.write(env.ordersPath, {
+                [false] = {
+                    kind = "T", item = "Ingot",
+                    first = alphaHex, second = betaHex,
+                    count = 4, baseline = 0,
+                },
+            }))
+        end,
+    })
+    local ok, err = xpcall(function()
+        -- Load profile via first open + complete preview, then close panel (paused + closed with persisted kind=="T")
+        h.pressKey("F10")
+        h.runAllDelays()
+        equal(h.panel.isOpen(), true)
+        h.advanceClock(0.2)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), false)
+
+        -- Paused & closed with kind=="T": 8s/20s/60s LoopAsync ticks MUST trigger 0 sync refreshes
+        h.resetStats()
+        for _, dt in ipairs({ 10, 20, 60 }) do
+            h.advanceClock(dt)
+            h.fireLoop()
+        end
+        equal(h.stats.syncSnapshots, 0)
+        equal(h.stats.slicedSnapshots, 0)
+
+        -- Open & idle with kind=="T": LoopAsync after 15s uses sliced preview (checkpoint ~= nil), 0 sync refresh()
+        h.pressKey("F10")
+        h.runAllDelays()
+        h.resetStats()
+        h.advanceClock(15.5)
+        h.fireLoop()
+        equal(h.stats.syncSnapshots, 0)
+        assert(#h.delayedQueue >= 1, "expected open+idle refresh with kind=='T' to queue sliced preview")
+        h.runAllDelays()
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.stats.syncSnapshots, 0)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+
+    -- Contrast check: non-manual kind=="P" in-flight delivery DOES trigger 8s sync background refresh while paused & closed
+    local h2 = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ingot = 5 } } },
+        preSeed = function(env)
+            local alphaHex = env.world.camps[1].hex
+            local stHex = game.guid({ A = 301, B = 0, C = 0, D = 0 })
+            assert(env.journal.write(env.ordersPath, {
+                Ingot = {
+                    kind = "P", item = "Ingot",
+                    first = stHex, second = alphaHex,
+                    count = 4, baseline = 5, seen = true,
+                    recipe = "refine_ingot", missingSince = os.time(),
+                    manual = false,
+                },
+            }))
+        end,
+    })
+    local ok2, err2 = xpcall(function()
+        h2.pressKey("F10")
+        h2.runAllDelays()
+        h2.advanceClock(0.2)
+        h2.pressKey("F10")
+        equal(h2.panel.isOpen(), false)
+
+        h2.resetStats()
+        h2.advanceClock(8.5)
+        h2.fireLoop()
+        equal(h2.stats.syncSnapshots, 1)
+    end, debug.traceback)
+    h2.cleanup()
+    if not ok2 then error(err2, 0) end
+end)
+
+test("Main failure recovery clears previewScan on ExecuteWithDelay missing/throw and resets refreshing lock when ExecuteInGameThread throws", function()
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 12, Ingot = 4 } } },
+    })
+    local ok, err = xpcall(function()
+        -- 1. ExecuteWithDelay missing (nil) during beginPreview with snapshot == nil -> clears previewScan & closes loading panel
+        _G.ExecuteWithDelay = nil
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), false)
+        _G.ExecuteWithDelay = h.defaultExecuteWithDelay
+
+        -- 2. ExecuteWithDelay throws during beginPreview with snapshot == nil -> clears previewScan & closes loading panel
+        h.advanceClock(0.2)
+        h.controls.failNextDelay = true
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), false)
+
+        -- 3. ExecuteWithDelay throws during advancePreview (between slice 1 and slice 2) with snapshot == nil -> closes cleanly & no deadlock
+        h.advanceClock(0.2)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), true)
+        equal(h.pendingPreviewSlices(), 1)
+        h.controls.failNextDelay = true -- fail queueing slice 2 inside advancePreview!
+        equal(h.runNextPreviewSlice(), true)
+        equal(h.panel.isOpen(), false)
+
+        -- Verify NO deadlock: reopening now succeeds cleanly and completes preview!
+        h.advanceClock(0.2)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        h.runAllDelays()
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("金属矿石"), true)
+
+        -- 4. ExecuteWithDelay throws during advancePreview when snapshot ~= nil -> clears previewScan, keeps panel open, next refresh starts new preview
+        h.advanceClock(0.2)
+        h.pressKey("F10") -- close
+        h.advanceClock(3.0)
+        h.pressKey("F10") -- reopen with cached snapshot -> queues slice 1
+        equal(h.panel.isOpen(), true)
+        equal(h.pendingPreviewSlices(), 1)
+        h.controls.failNextDelay = true -- fail queueing slice 2
+        equal(h.runNextPreviewSlice(), true)
+        equal(h.panel.isOpen(), true) -- stays open because cached snapshot exists
+        -- Next open+idle LoopAsync tick starts a fresh preview (proves previewScan was cleared!)
+        h.resetStats()
+        h.advanceClock(15.5)
+        h.fireLoop()
+        equal(h.pendingPreviewSlices(), 1)
+        h.runAllDelays()
+        equal(h.stats.slicedSnapshots, 1)
+
+        -- 5. ExecuteInGameThread throws inside schedule("refresh") -> refreshing is reset to false (no permanent lock!)
+        h.clickButtonByText("金属锭")
+        h.setTargetInput("5")
+        h.clickButtonByText("设定并执行")
+        h.runAllDelays()
+        h.resetStats()
+        h.advanceClock(8.5)
+        h.controls.failNextGameThread = true
+        h.fireLoop() -- calls schedule("refresh") -> ExecuteInGameThread throws
+        equal(h.stats.syncSnapshots, 0)
+        -- Subsequent refresh MUST execute (refreshing was reset to false!)
+        h.advanceClock(8.5)
+        h.fireLoop()
+        equal(h.stats.syncSnapshots, 1)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("Game cross-frame preview stepper safety: forced multi-slice step(ctx, 0) matches sync snapshot, omits native refs, skips vanished/moved stations and invalid preview chests atomically", function()
+    game.resetCaches()
+    local oldName, oldFindAll, oldStaticFind = FName, FindAllOf, StaticFindObject
+    local okRun, errRun = xpcall(function()
+        local function valid() return true end
+        local function asName(v) return { ToString = function() return tostring(v) end } end
+        local function guid(a, b) return { A = a, B = b or 0, C = 0, D = 0 } end
+        FName = asName
+
+        local guild = guid(950)
+        local campAGuid, campBGuid = guid(1), guid(2)
+        local baseA = { IsValid = valid, IsAvailable = valid, GetGroupIdBelongTo = function() return guild end,
+            GetBaseCampName = function() return asName("CampA") end }
+        local baseB = { IsValid = valid, IsAvailable = valid, GetGroupIdBelongTo = function() return guild end,
+            GetBaseCampName = function() return asName("CampB") end }
+        local bases = { [1] = baseA, [2] = baseB }
+
+        local function makeChest(idA, campG, contIdA, slots)
+            local cont = { IsValid = valid, GetId = function() return { ID = guid(contIdA) } end, ItemSlotArray = slots }
+            return {
+                _idA = idA, _valid = true,
+                IsValid = function(self) return self._valid end,
+                GetBaseCampIdBelongTo = function() return campG end,
+                GetInstanceId = function() return guid(idA) end,
+                GetModelInstanceId = function() return guid(idA) end,
+                GetItemContainerModule = function() return { IsValid = valid, GetContainer = function() return cont end } end,
+            }
+        end
+        local function makeSlot(item, count, isValidFlag)
+            return {
+                _valid = isValidFlag ~= false,
+                IsValid = function(self) return self._valid end,
+                StackCount = count,
+                ItemId = { StaticId = asName(item) },
+            }
+        end
+        local function makeStation(idA, campG, recIds, curRec, remain, outItem, outCount)
+            local rList = {}
+            for _, r in ipairs(recIds) do rList[#rList + 1] = asName(r) end
+            return {
+                _idA = idA, _valid = true, _campG = campG,
+                IsValid = function(self) return self._valid end,
+                GetBaseCampIdBelongTo = function(self) return self._campG end,
+                GetInstanceId = function() return guid(idA) end,
+                GetModelInstanceId = function() return guid(idA) end,
+                RecipeIds = rList,
+                GetCurrentRecipeId = function() return asName(curRec or "None") end,
+                GetRemainCreateNum = function() return remain or 0 end,
+                GetProductSlot = function()
+                    return outItem and makeSlot(outItem, outCount or 1, true) or nil
+                end,
+            }
+        end
+
+        local chest1 = makeChest(101, campAGuid, 201, { makeSlot("Ore", 12), makeSlot("None", 0) })
+        local chest2 = makeChest(102, campBGuid, 202, { makeSlot("Ingot", 7), makeSlot("Ore", 5) })
+        local st1 = makeStation(301, campAGuid, { "r_ingot", "r_locked" }, "r_ingot", 2, "Ingot", 1)
+        local st2 = makeStation(302, campBGuid, { "r_nail" }, "None", 0, nil, 0)
+        local gath1 = {
+            _idA = 401, IsValid = valid, GetBaseCampIdBelongTo = function() return campAGuid end,
+            GetInstanceId = function() return guid(401) end, GetModelInstanceId = function() return guid(401) end,
+            GetProductItemId = function() return asName("Ore") end, bIsWorkable = true,
+        }
+        local exp1 = {
+            _idA = 501, IsValid = valid, GetBaseCampIdBelongTo = function() return campAGuid end,
+            GetInstanceId = function() return guid(501) end, GetModelInstanceId = function() return guid(501) end,
+            State = 1, TargetMissionId = asName("M_Forest"),
+        }
+
+        local activeChests = { chest1, chest2 }
+        local activeStations = { st1, st2 }
+        local activeGatherers = { gath1 }
+        local activeExps = { exp1 }
+        local registered = { [101] = chest1, [102] = chest2, [301] = st1, [302] = st2, [401] = gath1, [501] = exp1 }
+
+        local recipeRows = {
+            r_ingot = { Product_Id = asName("Ingot"), Product_Count = 1, Material1_Id = asName("Ore"), Material1_Count = 2 },
+            r_nail = { Product_Id = asName("Nail"), Product_Count = 2, Material1_Id = asName("Ingot"), Material1_Count = 1 },
+            r_locked = { Product_Id = asName("LockedOut"), Product_Count = 1, Material1_Id = asName("Ore"), Material1_Count = 1 },
+            r_unique = { Product_Id = asName("UniqueVanished"), Product_Count = 1, Material1_Id = asName("Ore"), Material1_Count = 1 },
+        }
+        local unlockedMap = { r_ingot = true, r_nail = true, r_unique = true, r_locked = false }
+        local access = {
+            IsValid = valid,
+            GetRowNames = function() return { asName("r_ingot"), asName("r_nail"), asName("r_locked"), asName("r_unique") } end,
+            BP_FindRow = function(_, fn) return recipeRows[fn:ToString()] end,
+        }
+        local tech = {
+            IsValid = valid,
+            IsUnlockCraftRecipe = function(_, fn) return unlockedMap[fn:ToString()] == true end,
+            IsDeniedRecipe = function() return false end,
+        }
+        local ctx = {
+            pc = { IsValid = valid },
+            world = "COROWORLD",
+            playerId = game.guid(guid(888)),
+            guild = game.guid(guild),
+            playerState = { GuildBelongTo = { BaseCampIds = { campAGuid, campBGuid } }, GetTechnologyData = function() return tech end },
+            baseManager = { TryGetModel = function(_, g, out) out.OutModel = bases[g.A]; return out.OutModel ~= nil end },
+            mapManager = {
+                FindConcreteModel = function(_, id) return registered[id.A] end,
+                FindModel = function() return { IsValid = valid } end,
+            },
+        }
+        StaticFindObject = function() return { GetItemRecipeDataTableAccess = function() return access end } end
+        FindAllOf = function(cls)
+            if cls == "PalMapObjectItemChestModel" then return activeChests end
+            if cls == "PalMapObjectConvertItemModel" then return activeStations end
+            if cls == "PalMapObjectProductItemModel" then return activeGatherers end
+            if cls == "PalMapObjectCharacterTeamMissionModel" then return activeExps end
+            return {}
+        end
+
+        -- 1. Forced multi-slice stepping (budgetSec = 0) on the main thread matches sync snapshot, omits native refs, records non-negative timings
+        local syncSnap = game.snapshot(ctx)
+        assert(#syncSnap.camps[1].containers == 1, "sync snapshot must keep camp.containers")
+        assert(syncSnap.stations[1].model ~= nil, "sync snapshot must keep station.model")
+        assert(syncSnap.expeditions[1].model ~= nil, "sync snapshot must keep exp.model")
+
+        game.resetCaches()
+        local stepper = game.createPreviewStepper(ctx)
+        local stepCount = 0
+        local done, previewSnap = false, nil
+        while not done do
+            stepCount = stepCount + 1
+            assert(stepCount <= 64, "preview stepper failed to converge within 64 slices")
+            done, previewSnap = stepper:step(ctx, 0)
+            if not done then equal(previewSnap, nil) end
+        end
+        assert(stepCount >= 12, "expected multi-slice stepping across storage/stations/catalog/gatherers/expeditions, got " .. tostring(stepCount))
+        local doneAgain, snapAgain = stepper:step(ctx, 0)
+        equal(doneAgain, true)
+        equal(snapAgain, previewSnap)
+        equal(previewSnap.incomplete, nil)
+        equal(#previewSnap.camps, #syncSnap.camps)
+        equal(previewSnap.chests, syncSnap.chests)
+        equal(previewSnap.stock.Ore, syncSnap.stock.Ore)
+        equal(previewSnap.stock.Ingot, syncSnap.stock.Ingot)
+        equal(#previewSnap.stations, #syncSnap.stations)
+        equal(previewSnap.stations[1].queueCount, syncSnap.stations[1].queueCount)
+        equal(previewSnap.stations[1].outputCount, syncSnap.stations[1].outputCount)
+        equal(previewSnap.recipes.r_ingot ~= nil, syncSnap.recipes.r_ingot ~= nil)
+        equal(previewSnap.recipes.r_nail ~= nil, syncSnap.recipes.r_nail ~= nil)
+        equal(previewSnap.recipes.r_ingot.output, syncSnap.recipes.r_ingot.output)
+        equal(previewSnap.recipes.r_nail.output, syncSnap.recipes.r_nail.output)
+        equal(#previewSnap.gatherers, #syncSnap.gatherers)
+        equal(#previewSnap.expeditions, #syncSnap.expeditions)
+        equal(#previewSnap.camps[1].containers, 0) -- omitted during preview!
+        equal(#previewSnap.camps[2].containers, 0)
+        equal(previewSnap.stations[1].model, nil) -- omitted during preview!
+        equal(previewSnap.stations[2].model, nil)
+        equal(previewSnap.expeditions[1].model, nil) -- omitted during preview!
+        for _, field in ipairs({
+            "campsMs", "storageFindMs", "storageScanMs", "stationsFindMs", "stationsScanMs",
+            "catalogMs", "availMs", "gatherersMs", "expeditionsMs",
+            "rawChests", "campChests", "totalSlots", "nonEmptySlots",
+        }) do
+            assert(type(previewSnap.timings[field]) == "number" and previewSnap.timings[field] >= 0,
+                "expected non-negative timing field " .. field)
+        end
+        equal(previewSnap.timings.campChests, syncSnap.timings.campChests)
+        equal(previewSnap.timings.totalSlots, syncSnap.timings.totalSlots)
+        equal(previewSnap.timings.nonEmptySlots, syncSnap.timings.nonEmptySlots)
+
+        -- 2. Mid-station vanish and camp reassignment across stepper slices set incomplete=true,
+        --    skip gracefully without throwing, and do NOT pollute recipeAvailability or stationRecMap!
+        game.resetCaches()
+        -- Use 2 recipes per station so step(ctx, 0) yields mid-station (stWork.yielded = true) after recipe 1
+        local stVanish = makeStation(303, campAGuid, { "r_unique", "r_locked" }, "None", 0, nil, 0)
+        local stMoved = makeStation(304, campAGuid, { "r_unique", "r_locked" }, "None", 0, nil, 0)
+        activeStations = { stVanish, stMoved, st2 }
+        registered[303], registered[304] = stVanish, stMoved
+        local findConcreteCounts = {}
+        local origFindConcrete = ctx.mapManager.FindConcreteModel
+        ctx.mapManager.FindConcreteModel = function(self, id)
+            findConcreteCounts[id.A] = (findConcreteCounts[id.A] or 0) + 1
+            return origFindConcrete(self, id)
+        end
+        local stepper2 = game.createPreviewStepper(ctx)
+        local done2, snap2, steps2 = false, nil, 0
+        while not done2 do
+            steps2 = steps2 + 1
+            assert(steps2 <= 64, "stepper2 failed to converge")
+            done2, snap2 = stepper2:step(ctx, 0)
+            if not done2 then
+                -- After stVanish enters its recipe loop and yields after recipe 1, vanish it
+                if findConcreteCounts[303] == 1 and stVanish._valid then
+                    stVanish._valid = false
+                    registered[303] = nil
+                end
+                -- After stMoved enters its recipe loop and yields after recipe 1, reassign its camp to campB
+                if findConcreteCounts[304] == 1 and stMoved._campG == campAGuid then
+                    stMoved._campG = campBGuid
+                end
+            end
+        end
+        ctx.mapManager.FindConcreteModel = origFindConcrete
+        equal(findConcreteCounts[303], 1) -- entered registeredCamp once before yield, then _valid==false failed fast on re-validation
+        equal(findConcreteCounts[304], 2) -- entered registeredCamp once before yield + once after yield (liveCamp ~= camp)
+        equal(snap2.incomplete, true)
+        equal(#snap2.stations, 1)
+        equal(snap2.stations[1].id, game.guid(guid(302))) -- only healthy st2 remains
+        equal(snap2.stationIds[game.guid(guid(303))], nil)
+        equal(snap2.stationIds[game.guid(guid(304))], nil)
+        equal(snap2.recipeAvailability.UniqueVanished.hasFacility, false) -- NOT polluted!
+        equal(snap2.recipeAvailability.Nail.hasFacility, true)
+
+        -- Verify stationRecMap was NOT polluted by the skipped mid-station stMoved:
+        -- without resetting caches, change stMoved's RecipeIds to { "r_nail" } and run sync snapshot.
+        -- If stationRecMap[304] had been polluted with r_unique, sync snapshot would return cached r_unique!
+        stMoved.RecipeIds = { asName("r_nail") }
+        activeStations = { stMoved }
+        local verifyNoPolluteSnap = game.snapshot(ctx)
+        equal(#verifyNoPolluteSnap.stations, 1)
+        equal(verifyNoPolluteSnap.stations[1].recipes.r_nail, true)
+        equal(verifyNoPolluteSnap.stations[1].recipes.r_unique, nil)
+        equal(verifyNoPolluteSnap.recipeAvailability.UniqueVanished.hasFacility, false)
+
+        -- 3. Mid-frame invalid slot in storage_scan: preview skips chest atomically with incomplete=true; sync fails closed!
+        game.resetCaches()
+        local badChest = makeChest(103, campAGuid, 203, {
+            makeSlot("PartialLeakItem", 99, true),
+            makeSlot("BrokenItem", 1, false), -- mid-frame invalid slot!
+        })
+        local chest3 = makeChest(104, campBGuid, 204, { makeSlot("Ore", 8, true) })
+        activeChests = { chest1, badChest, chest3 }
+        activeStations = { st2 }
+        registered[103], registered[104] = badChest, chest3
+
+        local stepper3 = game.createPreviewStepper(ctx)
+        local done3, snap3, steps3 = false, nil, 0
+        while not done3 do
+            steps3 = steps3 + 1
+            assert(steps3 <= 64, "stepper3 failed to converge")
+            done3, snap3 = stepper3:step(ctx, 0)
+        end
+        equal(snap3.incomplete, true)
+        equal(snap3.chests, 2) -- chest1 + chest3
+        equal(snap3.stock.Ore, 20) -- 12 + 8
+        equal(snap3.stock.PartialLeakItem, nil) -- atomic skip: zero partial stock from slot 1!
+        equal(snap3.storage[game.guid(guid(203))], nil)
+
+        -- Sync game.snapshot(ctx) MUST still fail closed with error!
+        local okSyncBad, errSyncBad = pcall(game.snapshot, ctx)
+        equal(okSyncBad, false)
+        assert(tostring(errSyncBad):find("仓库有未同步的物品格", 1, true),
+            "expected sync readStorage invalid slot error, got: " .. tostring(errSyncBad))
+
+        -- Duplicate container across two camps: preview sets incomplete=true, sync throws!
+        local dupChest = makeChest(105, campBGuid, 201, { makeSlot("Ore", 12, true) }) -- same container guid 201 as chest1 in campA!
+        activeChests = { chest1, dupChest }
+        registered[105] = dupChest
+        local stepper4 = game.createPreviewStepper(ctx)
+        local done4, snap4, steps4 = false, nil, 0
+        while not done4 do
+            steps4 = steps4 + 1
+            assert(steps4 <= 64, "stepper4 failed to converge")
+            done4, snap4 = stepper4:step(ctx, 0)
+        end
+        equal(snap4.incomplete, true)
+        local okSyncDup, errSyncDup = pcall(game.snapshot, ctx)
+        equal(okSyncDup, false)
+        assert(tostring(errSyncDup):find("同一个仓库属于多个据点", 1, true),
+            "expected sync duplicate container error, got: " .. tostring(errSyncDup))
+    end, debug.traceback)
+    FName, FindAllOf, StaticFindObject = oldName, oldFindAll, oldStaticFind
+    game.resetCaches()
+    if not okRun then error(errRun, 0) end
+end)
+
+test("Main cancellation & session hygiene: closePanel and LoadMapPreHook cancel queued preview slices, and active automation refresh preempts in-flight previewScan", function()
+    local h = newMainHarness({
+        worldName = "WORLD_A",
+        camps = { { name = "Alpha", stock = { Ore = 50, Ingot = 0 } } },
+    })
+    local ok, err = xpcall(function()
+        local function countPreviewFinishLogs()
+            local n = 0
+            for _, line in ipairs(h.logs) do
+                if line:find("Inventory preview elapsed=", 1, true) then n = n + 1 end
+            end
+            return n
+        end
+
+        -- 1. Closing panel mid-preview cancels queued preview slices (panel never reopens or publishes snapshot)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), true)
+        equal(h.runNextPreviewSlice(), true) -- runs slice 1, yields mid-snapshot, queues slice 2
+        equal(h.pendingPreviewSlices(), 1)
+        h.advanceClock(0.2)
+        h.pressKey("F10") -- closePanel cancels previewScan
+        equal(h.panel.isOpen(), false)
+
+        local finishesBeforeCloseFlush = countPreviewFinishLogs()
+        h.runAllDelays() -- flush stale slice 2
+        equal(h.panel.isOpen(), false)
+        equal(countPreviewFinishLogs(), finishesBeforeCloseFlush)
+        -- Reopening MUST still show loading placeholder (proving cancelled slice 2 never published snapshot!)
+        h.advanceClock(0.2)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), true)
+
+        -- 2. RegisterLoadMapPreHook cancels queued preview slices from WORLD_A so old world snapshot NEVER publishes into WORLD_B
+        equal(h.runNextPreviewSlice(), true) -- slice 1 of WORLD_A yields, queues stale WORLD_A slice 2
+        equal(h.pendingPreviewSlices(), 1)
+        local staleWorldASlice = nil
+        for i, item in ipairs(h.delayedQueue) do
+            if item.ms == 12 then
+                staleWorldASlice = table.remove(h.delayedQueue, i)
+                break
+            end
+        end
+        assert(staleWorldASlice ~= nil, "expected stale WORLD_A slice 2")
+
+        h.fireLoadMapPre()
+        equal(h.panel.isOpen(), false)
+
+        -- Switch to WORLD_B (Wood = 99, Ore = 0) and open panel
+        h.world.name = "WORLD_B"
+        h.world.stockByCamp[h.world.camps[1].hex] = { Wood = 99 }
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        -- Fire stale WORLD_A callback BEFORE WORLD_B finishes!
+        staleWorldASlice.fn()
+        equal(h.hasActiveText("正在读取据点库存"), true) -- WORLD_A slice ignored!
+        h.runAllDelays() -- complete WORLD_B preview
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("木材"), true)
+        equal(h.hasActiveText("50"), false) -- WORLD_A's Ore=50 never leaked!
+
+        -- 3. Active automation == true refresh tick is NEVER dropped by an in-flight previewScan
+        h.world.stockByCamp[h.world.camps[1].hex] = { Ore = 20, Ingot = 0 }
+        h.clickButtonByText("金属锭")
+        h.setTargetInput("5")
+        h.clickButtonByText("设定并执行") -- sets automation = true, runs authoritative refresh()
+        h.runAllDelays()
+
+        -- Close and reopen after 3s -> freshAuth == false -> starts an in-flight previewScan!
+        h.advanceClock(0.2)
+        h.pressKey("F10")
+        h.advanceClock(3.0)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        equal(h.pendingPreviewSlices(), 1)
+        -- Run slice 1 so previewScan stepper is suspended mid-flight
+        equal(h.runNextPreviewSlice(), true)
+        equal(h.pendingPreviewSlices(), 1)
+
+        -- At +5s (total 8s since lastAutoScanAt, <10s stale preview limit), fire active automation LoopAsync tick!
+        h.resetStats()
+        h.advanceClock(5.0)
+        h.fireLoop()
+        equal(h.stats.syncSnapshots, 1) -- active automation refresh was NOT dropped!
+
+        -- Flushing the preempted previewScan slice 2 MUST be a no-op (previewScan was cancelled by refresh())
+        local slicesBefore = h.stats.slicedSnapshots
+        local finishesBefore = countPreviewFinishLogs()
+        h.runAllDelays()
+        equal(h.stats.slicedSnapshots, slicesBefore)
+        equal(countPreviewFinishLogs(), finishesBefore)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("Panel showLoading (zh-CN/en-US), root reuse into full console, zero steady-state layout/vis/lookup calls, and beginHandleFrame close reuse", function()
+    local panel = require("industrial_panel")
+    for _, lang in ipairs({ "zh-CN", "en-US" }) do
+        local en = lang == "en-US"
+        local h = newPanelHarness()
+        local pawn = h.makePawn("LoadingPerfPawn_" .. lang)
+        local pc = h.makePC("LoadingPerfPC_" .. lang, pawn, false)
+        local ctx = { pc = pc, pawn = pawn, currentCamp = "c1" }
+
+        -- 1. showLoading renders localized loading text + Close button (and hides language button)
+        equal(panel.showLoading(ctx, lang), true)
+        equal(panel.isOpen(), true)
+        local loadingRoot = h.root()
+        assert(loadingRoot ~= nil, "expected root widget on showLoading")
+
+        local expectedLoadingText = en and "Reading base inventory…" or "正在读取据点库存…"
+        local expectedCloseText = en and "✕ Close" or "✕ 关闭"
+        local foundLoading, foundClose, foundLangBtn = false, false, false
+        local closeBtnWidget = nil
+        for _, s in ipairs(h.activeWidgets()) do
+            local w = s._widget
+            if w._cls:find("TextBlock", 1, true) then
+                if w._text == expectedLoadingText then foundLoading = true end
+                if w._text == expectedCloseText then foundClose = true end
+                if w._text == "中 / EN" or w._text == "EN / 中文" or w._text == "中文 / EN" then foundLangBtn = true end
+            elseif w._cls:find("Button", 1, true) then
+                closeBtnWidget = w
+            end
+        end
+        equal(foundLoading, true)
+        equal(foundClose, true)
+        equal(foundLangBtn, false)
+        assert(closeBtnWidget ~= nil, "expected Close UButton on loading screen")
+        closeBtnWidget._pressed = true
+        local hit = panel.hitTest(ctx)
+        closeBtnWidget._pressed = false
+        assert(hit and hit.action == "close", "loading screen Close button must hit-test to action=='close'")
+
+        -- 2. Transition from showLoading -> full console reuses exact same root UserWidget
+        local snap = {
+            camps = { { id = "c1", name = en and "Alpha" or "甲号据点", stock = { Ingot = 10, Nail = 5 } } },
+            campById = { c1 = { id = "c1", name = en and "Alpha" or "甲号据点", stock = { Ingot = 10, Nail = 5 } } },
+            stock = { Ingot = 10, Nail = 5 }, pending = {}, queued = {}, buffered = {}, inTransit = {},
+            unknownPending = {}, manualReview = {}, stations = {}, stationIds = {}, recipes = {},
+        }
+        local rowsLarge = {
+            { id = "c1:Ingot", campId = "c1", itemId = "Ingot", itemLabel = "Ingot", current = 10, target = 20, pending = 0, state = "running", productionStatus = "ready" },
+            { id = "c1:Nail", campId = "c1", itemId = "Nail", itemLabel = "Nail", current = 5, target = 50, pending = 0, state = "running", productionStatus = "materials" },
+        }
+        local rowsSmall = { rowsLarge[1] }
+        local fullViewLarge = dashboard.goalConsole(snap, rowsLarge, { lang = lang, automation = true, campId = "c1" })
+        local fullViewSmall = dashboard.goalConsole(snap, rowsSmall, { lang = lang, automation = true, campId = "c1" })
+
+        panel.show(ctx, { lang = lang, content = fullViewLarge })
+        equal(h.root(), loadingRoot) -- root reused!
+        -- Shrink to 1 row so pooled widgets include collapsed unused slots as well
+        panel.show(ctx, { lang = lang, content = fullViewSmall })
+        equal(h.root(), loadingRoot)
+
+        -- 3. Steady-state full redraw triggers 0 SetPosition / SetSize / SetZOrder / SetVisibility / SlotAsCanvasSlot / StaticFindObject
+        h.resetCounts()
+        panel.show(ctx, { lang = lang, content = fullViewSmall })
+        equal(h.counts.setPosition, 0)
+        equal(h.counts.setSize, 0)
+        equal(h.counts.setZOrder, 0)
+        equal(h.counts.setVisibility, 0)
+        equal(h.counts.slotAsCanvasSlot, 0)
+        equal(h.counts.staticFind, 0)
+        equal(h.counts.staticConstruct, 0)
+        equal(h.counts.clearChildren, 0)
+
+        -- 4. M.close() inside beginHandleFrame() reuses frameCanvas.root with 0 extra GetAllWidgetsOfClass
+        panel.beginHandleFrame()
+        panel.isTextFocused(ctx) -- populates frameCanvas.root
+        h.resetCounts()
+        panel.close(ctx, { skipDeferred = true })
+        equal(h.counts.getAllWidgetsOfClass, 0)
+        equal(panel.isOpen(), false)
+        equal(h.root(), nil)
+        panel.endHandleFrame()
+    end
+end)
+
+test("Main rapid F10 toggle debounce (< 0.15s ignored without leaking previewScan) and zero-coroutine runtime guard", function()
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 30, Ingot = 10 } } },
+    })
+    local savedCoroCreate = coroutine.create
+    local savedCoroWrap = coroutine.wrap
+    local coroCalls = 0
+    coroutine.create = function(...)
+        coroCalls = coroCalls + 1
+        return savedCoroCreate(...)
+    end
+    coroutine.wrap = function(...)
+        coroCalls = coroCalls + 1
+        return savedCoroWrap(...)
+    end
+    local ok, err = xpcall(function()
+        -- 1. First F10 opens loading panel and queues exactly 1 previewScan
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), true)
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.pendingPreviewSlices(), 1)
+
+        -- 2. Rapid consecutive F10 presses within < 0.15s are ignored:
+        --    panel stays open, previewScan is not cancelled/restarted, no duplicate slices leaked
+        h.pressKey("F10") -- +0.00s
+        equal(h.panel.isOpen(), true)
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.pendingPreviewSlices(), 1)
+
+        h.advanceClock(0.05)
+        h.pressKey("F10") -- +0.05s
+        equal(h.panel.isOpen(), true)
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.pendingPreviewSlices(), 1)
+
+        h.advanceClock(0.05)
+        h.pressKey("F10") -- +0.10s
+        equal(h.panel.isOpen(), true)
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.pendingPreviewSlices(), 1)
+
+        -- Stepping the active previewScan finishes cleanly on the main thread with 0 coroutines
+        local ran = h.runAllDelays()
+        assert(ran >= 2, "expected multi-slice preview to complete, got " .. tostring(ran))
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("金属矿石"), true)
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.stats.syncSnapshots, 0)
+        equal(h.pendingPreviewSlices(), 0)
+
+        -- 3. Once >= 0.15s has elapsed since the opening toggle, F10 closes cleanly
+        h.advanceClock(0.15)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), false)
+        equal(h.pendingPreviewSlices(), 0)
+
+        -- 4. Rapid F10 within < 0.15s after closing is also ignored (no reopen, no leaked previewScan)
+        h.advanceClock(0.05)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), false)
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.pendingPreviewSlices(), 0)
+
+        -- 5. After >= 0.15s, F10 reopens cleanly and starts a single fresh previewScan
+        h.advanceClock(0.15)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), true)
+        equal(h.stats.slicedSnapshots, 2)
+        equal(h.pendingPreviewSlices(), 1)
+
+        -- 6. Closing mid-preview after >= 0.15s cancels previewScan cleanly without reopening on flush
+        equal(h.runNextPreviewSlice(), true)
+        equal(h.pendingPreviewSlices(), 1)
+        h.advanceClock(0.16)
+        h.pressKey("F10")
+        equal(h.panel.isOpen(), false)
+        h.runAllDelays()
+        equal(h.panel.isOpen(), false)
+        equal(h.stats.slicedSnapshots, 2)
+
+        -- 7. Zero-coroutine guard: entire lifecycle never created a child lua_State
+        equal(coroCalls, 0)
+    end, debug.traceback)
+    coroutine.create = savedCoroCreate
+    coroutine.wrap = savedCoroWrap
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+local function assertZeroOffGameThreadCalls(h)
+    equal(h.offThreadCalls.registerKeyBind, 0)
+    equal(h.offThreadCalls.loopAsync, 0)
+    equal(h.offThreadCalls.executeWithDelay, 0)
+    equal(h.offThreadCalls.executeInGameThread, 0)
+end
+
+local function countLogOccurrences(list, needle)
+    local n = 0
+    for _, entry in ipairs(list) do
+        if entry == needle then n = n + 1 end
+    end
+    return n
+end
+
+test("GameThread hook mode: startup F10 edge-detection, per-frame preview slices, debounce, UButton:IsPressed() hold-latch, IME focus click & modal anti-click-through", function()
+    local h = newMainHarness({
+        hookMode = true,
+        camps = {
+            { name = "Alpha", stock = { Ore = 30, Ingot = 10 } },
+            { name = "Beta", stock = { Wood = 15 } },
+        },
+        preSeed = function(env)
+            local alphaHex = env.world.camps[1].hex
+            local betaHex = env.world.camps[2].hex
+            assert(env.journal.write(env.ordersPath, {
+                [false] = {
+                    kind = "T", item = "Ingot",
+                    first = alphaHex, second = betaHex,
+                    count = 4, baseline = 0,
+                },
+            }))
+        end,
+    })
+    local ok, err = xpcall(function()
+        equal(h.stats.registerHookCalls, 1)
+        assertZeroOffGameThreadCalls(h)
+        local joinedLogs = table.concat(h.logs, "\n")
+        assert(joinedLogs:find("GameThread TickWorldHUDs hook", 1, true), "expected GameThread hook mode startup log")
+
+        -- 1a. Startup with F10 already held arms keyStates.F10 without phantom-firing
+        h.setKey("F10", true)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), false)
+        equal(h.stats.slicedSnapshots, 0)
+        equal(h.stats.syncSnapshots, 0)
+        h.tickHud(0.016) -- still held -> still does not fire
+        equal(h.panel.isOpen(), false)
+
+        -- 1b. false -> true opens showLoading; holding F10=true does NOT repeat; 1 preview slice advances per TickWorldHUDs frame
+        h.setKey("F10", false)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), false)
+
+        h.setKey("F10", true)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), true)
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.stats.syncSnapshots, 0)
+
+        -- Holding F10=true across next frame must NOT close/repeat, and advances exactly 1 preview slice
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), true)
+
+        local sliceFrames = 1
+        while h.hasActiveText("正在读取据点库存") and sliceFrames < 64 do
+            h.tickHud(0.016)
+            sliceFrames = sliceFrames + 1
+        end
+        assert(sliceFrames >= 2, "expected multi-frame preview stepping in TickWorldHUDs, got " .. tostring(sliceFrames))
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), false)
+        equal(h.hasActiveText("金属矿石"), true)
+        equal(h.stats.syncSnapshots, 0)
+
+        -- 1c. >= 0.15s F10 closes cleanly; rapid < 0.15s F10 presses are debounced cleanly (both closed & open)
+        h.setKey("F10", false)
+        h.tickHud(0.20)
+        h.setKey("F10", true)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), false)
+
+        -- Rapid < 0.15s press while closed -> ignored
+        h.setKey("F10", false)
+        h.tickHud(0.03)
+        h.setKey("F10", true)
+        h.tickHud(0.03)
+        equal(h.panel.isOpen(), false)
+
+        -- >= 0.15s elapsed since close -> reopens cleanly
+        h.setKey("F10", false)
+        h.tickHud(0.12)
+        h.setKey("F10", true)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), true)
+
+        -- Rapid < 0.15s press right after reopen -> debounced (stays open!)
+        h.setKey("F10", false)
+        h.tickHud(0.03)
+        h.setKey("F10", true)
+        h.tickHud(0.03)
+        equal(h.panel.isOpen(), true)
+
+        -- Release F10 and finish any reopen preview slices
+        h.setKey("F10", false)
+        for _ = 1, 16 do
+            h.tickHud(0.016)
+        end
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("据点：Alpha"), true)
+
+        -- 2a. UButton:IsPressed() direct click fires once; holding across multiple frames does NOT double-fire; release unlatches
+        local campBtn = h.findButtonByText("据点：Alpha")
+        assert(campBtn, "expected camp cycle button")
+        campBtn._pressed = true
+        h.tickHud(0.016)
+        equal(h.hasActiveText("据点：Beta"), true)
+
+        -- Holding _pressed=true for 3 more frames must NOT cycle again
+        h.tickHud(0.016)
+        h.tickHud(0.016)
+        h.tickHud(0.016)
+        equal(h.hasActiveText("据点：Beta"), true)
+
+        -- Releasing unlatches; next press fires again (Beta -> 全局)
+        campBtn._pressed = false
+        h.tickHud(0.016)
+        campBtn._pressed = true
+        h.tickHud(0.016)
+        equal(h.hasActiveText("据点：全局"), true)
+        campBtn._pressed = false
+        h.tickHud(0.016)
+
+        -- 2b. Clicking a UButton while search box is focused still fires directClick without IME interference
+        assert(h.panel.focusSearch({ pc = h.pc }))
+        equal(h.panel.isTextFocused({ pc = h.pc }), true)
+        local campBtnWhileFocused = h.findButtonByText("据点：全局")
+        assert(campBtnWhileFocused, "expected camp cycle button while search focused")
+        campBtnWhileFocused._pressed = true
+        h.tickHud(0.016)
+        equal(h.hasActiveText("据点：Alpha"), true)
+        campBtnWhileFocused._pressed = false
+        h.tickHud(0.016)
+
+        -- 2c. Modal open prevents click-through to background buttons
+        local bgCampBtn = h.findButtonByText("据点：Alpha")
+        local reviewBannerBtn = h.findButtonByText("点击核验接管")
+        assert(bgCampBtn and reviewBannerBtn, "expected background camp button and review banner button")
+        reviewBannerBtn._pressed = true
+        h.tickHud(0.016)
+        reviewBannerBtn._pressed = false
+        h.tickHud(0.016)
+        equal(h.hasActiveText("待核验订单与调拨"), true)
+
+        -- Pressing background button while review modal is open MUST NOT click through
+        bgCampBtn._pressed = true
+        h.tickHud(0.016)
+        h.tickHud(0.016)
+        equal(h.hasActiveText("待核验订单与调拨"), true)
+        equal(h.hasActiveText("据点：Alpha"), true)
+        equal(h.hasActiveText("据点：Beta"), false)
+        bgCampBtn._pressed = false
+        h.tickHud(0.016)
+
+        assertZeroOffGameThreadCalls(h)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("GameThread hook mode: Escape 3-stage close + frameTimers (120ms/200ms), open-only hotkeys (F4/Ctrl+F/Ctrl+G/Ctrl+Shift+R) & 200ms live search polling", function()
+    local h = newMainHarness({
+        hookMode = true,
+        camps = {
+            { name = "Alpha", stock = { Ore = 30, Ingot = 10, Nail = 5, Wood = 20 } },
+            { name = "Beta", stock = { Ingot = 0 } },
+        },
+        preSeed = function(env)
+            local alphaHex = env.world.camps[1].hex
+            local betaHex = env.world.camps[2].hex
+            assert(env.journal.write(env.ordersPath, {
+                [false] = {
+                    kind = "T", item = "Ingot",
+                    first = alphaHex, second = betaHex,
+                    count = 4, baseline = 0,
+                },
+            }))
+        end,
+    })
+    local ok, err = xpcall(function()
+        equal(h.stats.registerHookCalls, 1)
+        assertZeroOffGameThreadCalls(h)
+
+        local function tapKey(name, dt)
+            h.setKey(name, false)
+            h.tickHud(dt or 0.016)
+            h.setKey(name, true)
+            h.tickHud(0.016)
+            h.setKey(name, false)
+            h.tickHud(0.016)
+        end
+
+        local function tapCombo(mods, name)
+            for _, m in ipairs(mods) do h.setKey(m, true) end
+            h.setKey(name, false)
+            h.tickHud(0.016)
+            h.setKey(name, true)
+            h.tickHud(0.016)
+            h.setKey(name, false)
+            for _, m in ipairs(mods) do h.setKey(m, false) end
+            h.tickHud(0.016)
+        end
+
+        -- 4a. Open-only hotkeys (F4, Ctrl+F, Ctrl+G, Ctrl+Shift+R) MUST NOT fire while panel is closed
+        h.tickHud(0.016) -- arm F10=false
+        tapKey("F4")
+        tapCombo({ "LeftControl" }, "F")
+        tapCombo({ "RightControl" }, "G")
+        tapCombo({ "LeftControl", "LeftShift" }, "R")
+        tapKey("Escape")
+        equal(h.panel.isOpen(), false)
+        equal(h.stats.syncSnapshots, 0)
+        equal(h.stats.slicedSnapshots, 0)
+
+        -- Open panel via F10 & complete preview slices
+        tapKey("F10")
+        equal(h.panel.isOpen(), true)
+        for _ = 1, 32 do
+            if not h.hasActiveText("正在读取据点库存") then break end
+            h.tickHud(0.016)
+        end
+        equal(h.hasActiveText("正在读取据点库存"), false)
+        equal(h.hasActiveText("点击核验接管"), true) -- proves Ctrl+Shift+R did NOT fire while closed!
+
+        -- 3a. Escape Stage 1: closes open modal without closing panel
+        local reviewBtn = h.findButtonByText("点击核验接管")
+        assert(reviewBtn, "expected review banner button")
+        reviewBtn._pressed = true
+        h.tickHud(0.016)
+        reviewBtn._pressed = false
+        h.tickHud(0.016)
+        equal(h.hasActiveText("待核验订单与调拨"), true)
+
+        tapKey("Escape")
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("待核验订单与调拨"), false)
+
+        -- 4b. Ctrl+F focuses search box + 200ms pollSearchTextIfFocused triggers liveSearch on text change
+        tapCombo({ "LeftControl" }, "F")
+        equal(h.panel.focusedInput({ pc = h.pc }), "search")
+
+        -- Stamp lastLiveSearchPollAt on an initial tick with unchanged empty text
+        h.tickHud(0.25)
+        equal(h.hasActiveText("金属矿石"), true)
+
+        -- Change search box text to "木": before 200ms elapses, liveSearch must NOT fire yet
+        h.setSearchInput("木")
+        h.tickHud(0.10)
+        equal(h.hasActiveText("金属矿石"), true)
+        equal(h.hasActiveText("✓ 木材"), false)
+
+        -- Once >= 200ms elapses, pollSearchTextIfFocused fires liveSearch and filters candidates
+        h.tickHud(0.12)
+        equal(h.hasActiveText("✓ 木材"), true)
+        equal(h.hasActiveText("金属矿石"), false)
+
+        -- F4 while search box is focused confirms goalSearchItem (switch query to "钉子")
+        h.setSearchInput("钉子")
+        tapKey("F4")
+        equal(h.hasActiveText("✓ 钉子"), true)
+        equal(h.hasActiveText("✓ 木材"), false)
+
+        -- 3b. Escape Stage 2: blurs focused search box without closing panel
+        equal(h.panel.isTextFocused({ pc = h.pc }), true)
+        tapKey("Escape")
+        equal(h.panel.isOpen(), true)
+        equal(h.panel.isTextFocused({ pc = h.pc }), false)
+
+        -- 4c. Ctrl+G focuses target box, then Escape blurs it
+        tapCombo({ "RightControl" }, "G")
+        equal(h.panel.focusedInput({ pc = h.pc }), "target")
+        tapKey("Escape")
+        equal(h.panel.isOpen(), true)
+        equal(h.panel.isTextFocused({ pc = h.pc }), false)
+
+        -- 4d. Ctrl+Shift+R acknowledges manual-review transfer while panel is open
+        equal(h.hasActiveText("点击核验接管"), true)
+        h.resetStats()
+        tapCombo({ "LeftControl", "LeftShift" }, "R")
+        equal(h.hasActiveText("点击核验接管"), false)
+        equal(h.stats.syncSnapshots, 1)
+
+        -- 4e. F4 with no text box focused toggles automation ON then OFF
+        equal(h.hasActiveText("继续运行"), true)
+        tapKey("F4")
+        equal(h.hasActiveText("暂停运行"), true)
+        tapKey("F4")
+        equal(h.hasActiveText("继续运行"), true)
+
+        -- 3c. Escape Stage 3: closes panel & schedules 120ms / 200ms CommonUI re-enable via frameTimers (ZERO ExecuteWithDelay!)
+        h.setKey("Escape", false)
+        h.tickHud(0.016)
+        h.ph.clearLog()
+        h.setKey("Escape", true)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), false)
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 0)
+
+        -- At +60ms (< 120ms): still deferred
+        h.setKey("Escape", false)
+        h.tickHud(0.060)
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 0)
+
+        -- At +130ms (>= 120ms, < 200ms): 1st frameTimer fires CommonUI:true
+        h.tickHud(0.070)
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 1)
+
+        -- At +210ms (>= 200ms): 2nd frameTimer fires CommonUI:true
+        h.tickHud(0.080)
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 2)
+
+        -- Further ticks do not re-fire drained timers
+        h.tickHud(0.500)
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 2)
+
+        assertZeroOffGameThreadCalls(h)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("GameThread hook mode: adaptive background refresh (8s/15s/25s/nil), LoadMapPreHook cleanup preserving customTimerScheduler, and inTick re-entrancy guard", function()
+    local h = newMainHarness({
+        hookMode = true,
+        camps = { { name = "Alpha", stock = { Ore = 50, Ingot = 0 } } },
+    })
+    local ok, err = xpcall(function()
+        equal(h.stats.registerHookCalls, 1)
+        assertZeroOffGameThreadCalls(h)
+
+        local function tapKey(name, dt)
+            h.setKey(name, false)
+            h.tickHud(dt or 0.016)
+            h.setKey(name, true)
+            h.tickHud(0.016)
+            h.setKey(name, false)
+            h.tickHud(0.016)
+        end
+
+        local function finishPreview()
+            for _ = 1, 32 do
+                if not h.hasActiveText("正在读取据点库存") then break end
+                h.tickHud(0.016)
+            end
+            equal(h.hasActiveText("正在读取据点库存"), false)
+        end
+
+        -- Open once to load profile & finish preview, then close
+        tapKey("F10")
+        finishPreview()
+        equal(h.panel.isOpen(), true)
+        tapKey("F10", 0.20)
+        equal(h.panel.isOpen(), false)
+
+        -- 5a. nil interval (paused & closed): 0 background scans even after 60s
+        h.resetStats()
+        h.tickHud(30.0)
+        h.tickHud(30.0)
+        equal(h.stats.syncSnapshots, 0)
+        equal(h.stats.slicedSnapshots, 0)
+
+        -- 5b. 15s interval (open & idle): triggers sliced preview in TickWorldHUDs at >= 14.5s (ZERO LoopAsync!)
+        tapKey("F10", 0.20)
+        for _ = 1, 24 do h.tickHud(0.016) end -- finish silent cached-reopen previewScan so lastAutoScanAt is stamped
+        h.resetStats()
+        h.tickHud(10.0) -- < 14.5s -> no scan
+        equal(h.stats.slicedSnapshots, 0)
+        equal(h.stats.syncSnapshots, 0)
+        h.tickHud(5.0) -- 15.0s >= 14.5s -> starts sliced preview
+        equal(h.stats.slicedSnapshots, 1)
+        equal(h.stats.syncSnapshots, 0)
+        for _ = 1, 24 do h.tickHud(0.016) end
+
+        -- 5c. 8s interval (active automation with unmet goal): runs sync refresh directly in TickWorldHUDs
+        local ingotBtn = h.findButtonByText("金属锭")
+        assert(ingotBtn, "expected Ingot candidate button")
+        ingotBtn._pressed = true
+        h.tickHud(0.016)
+        ingotBtn._pressed = false
+        h.tickHud(0.016)
+        h.setTargetInput("5")
+        local startBtn = h.findButtonByText("设定并执行")
+        assert(startBtn, "expected Set & Run button")
+        startBtn._pressed = true
+        h.tickHud(0.016)
+        startBtn._pressed = false
+        -- Drain the 60ms immediate refresh frameTimer scheduled by upsertGoalAndStart (ZERO ExecuteWithDelay!)
+        h.tickHud(0.080)
+
+        h.resetStats()
+        h.tickHud(5.0) -- < 7.5s -> no scan
+        equal(h.stats.syncSnapshots, 0)
+        h.tickHud(3.5) -- 8.5s >= 7.5s -> 8s active refresh
+        equal(h.stats.syncSnapshots, 1)
+
+        -- 5d. 25s interval (automation ON, goal completed & no in-flight delivery, panel CLOSED)
+        local alphaHex = h.world.camps[1].hex
+        h.world.stations[1]._remain = 0
+        h.world.stations[1]._currentRecipe = "None"
+        h.world.stockByCamp[alphaHex].Ingot = 10
+        h.tickHud(8.5) -- reconciles delivery and completes batch goal (completed=true)
+        tapKey("F10", 0.20) -- close panel while automation stays ON
+        equal(h.panel.isOpen(), false)
+
+        h.resetStats()
+        h.tickHud(16.0) -- > 8s and > 15s, but < 24.5s -> must NOT scan yet!
+        equal(h.stats.syncSnapshots, 0)
+        h.tickHud(9.5) -- 25.5s >= 24.5s -> 25s idle-automation refresh fires!
+        equal(h.stats.syncSnapshots, 1)
+
+        -- 5e. inTick re-entrancy guard: nested TickWorldHUDs invocation is dropped immediately
+        local origIsKeyDown = h.pc.IsInputKeyDown
+        local probeArmed = true
+        local insideProbe = false
+        local probeRan = false
+        local reentrantCalls = 0
+        h.pc.IsInputKeyDown = function(selfPc, fkey)
+            if insideProbe then
+                reentrantCalls = reentrantCalls + 1
+            elseif probeArmed then
+                probeArmed = false
+                probeRan = true
+                insideProbe = true
+                h.tickHudRaw() -- nested re-entrant TickWorldHUDs call!
+                insideProbe = false
+            end
+            return origIsKeyDown(selfPc, fkey)
+        end
+        h.tickHud(0.016)
+        h.pc.IsInputKeyDown = origIsKeyDown
+        equal(probeRan, true)
+        equal(reentrantCalls, 0)
+
+        -- 5f. LoadMapPreHook cleanup: cancels pending frameTimers, resets key states, cancels previewScan,
+        --     AND preserves customTimerScheduler across panel.resetCaches()!
+        -- Sub-check 1: pending Escape frameTimers (120ms/200ms) are cancelled by LoadMapPreHook
+        tapKey("F10", 0.20)
+        finishPreview()
+        equal(h.panel.isOpen(), true)
+        h.setKey("Escape", false)
+        h.tickHud(0.016)
+        h.ph.clearLog()
+        h.setKey("Escape", true)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), false)
+        h.setKey("Escape", false)
+        h.tickHud(0.030) -- 30ms: still pending
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 0)
+        h.fireLoadMapPre()
+        h.ph.clearLog() -- ignore synchronous releaseInput from LoadMapPreHook's panel.close(skipDeferred=true)
+
+        -- Sub-check 2: LoadMapPreHook cancels frameTimers AND resets keyStates (F10=true on 1st tick after map load arms without phantom-firing)
+        h.world.name = "WORLD_AFTER_LOADMAP"
+        h.world.stockByCamp[alphaHex] = { Wood = 99 }
+        h.setKey("F10", true)
+        h.tickHud(0.300) -- 1st tick after LoadMapPreHook, past 200ms!
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 0)
+        equal(h.panel.isOpen(), false)
+
+        -- Sub-check 3: LoadMapPreHook cancels in-flight previewScan cleanly
+        h.setKey("F10", false)
+        h.tickHud(0.016)
+        h.setKey("F10", true)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("正在读取据点库存"), true)
+        h.setKey("F10", false)
+        h.tickHud(0.016) -- advance slice 1, still loading
+        equal(h.hasActiveText("正在读取据点库存"), true)
+        h.fireLoadMapPre()
+        equal(h.panel.isOpen(), false)
+        local slicesAfterCancel = h.stats.slicedSnapshots
+        for _ = 1, 10 do h.tickHud(0.016) end
+        equal(h.panel.isOpen(), false)
+        equal(h.stats.slicedSnapshots, slicesAfterCancel)
+
+        -- Sub-check 4: customTimerScheduler is preserved across panel.resetCaches() called inside LoadMapPreHook
+        tapKey("F10", 0.20)
+        finishPreview()
+        equal(h.panel.isOpen(), true)
+        equal(h.hasActiveText("木材"), true)
+        h.setKey("Escape", false)
+        h.tickHud(0.016)
+        h.ph.clearLog()
+        h.setKey("Escape", true)
+        h.tickHud(0.016)
+        equal(h.panel.isOpen(), false)
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 0)
+        h.setKey("Escape", false)
+        h.tickHud(0.050)
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 0)
+        h.tickHud(0.080) -- 130ms >= 120ms
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 1)
+        h.tickHud(0.080) -- 210ms >= 200ms
+        equal(countLogOccurrences(h.ph.log, "CommonUI:true"), 2)
+
+        assertZeroOffGameThreadCalls(h)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
 end)
 
 assert(loadfile("PalIndustrialController/Scripts/main.lua"))

@@ -3,6 +3,8 @@ local i18n = require("industrial_i18n")
 local M = {}
 
 local rootPath
+local rootRef = nil
+local customTimerScheduler = nil
 local oldCursor
 local inputCaptured = false
 local gameplaySuppressed = false
@@ -23,6 +25,9 @@ local cachedFlagMaker = nil
 local borderPool = {}
 local buttonPool = {}
 local labelPool = {}
+local buttonChildIdx = {}
+local searchBoxChildIdx = nil
+local buttonPressLatched = false
 local slotState = {}
 local hitTargets = {}
 local searchBoxPath, targetBoxPath = nil, nil
@@ -94,14 +99,218 @@ local function cachedScriptObject(path)
     return nil
 end
 
+-- Static zero-closure pcall helpers (avoid per-call Lua closure allocations on hot UMG paths)
+local function callFNameAdd(name, flag)
+    return FName(name, flag)
+end
+
+local function setFocusableProp(root)
+    root.bIsFocusable = true
+end
+
+local function callSetIsFocusable(root)
+    root:SetIsFocusable(true)
+end
+
+local function callGetFullName(object)
+    return object.GetFullName and object:GetFullName()
+end
+
+local function callEntryGet(entry)
+    return entry:get()
+end
+
+local function callGetAllWidgets(lib, pc, found, cls)
+    lib:GetAllWidgetsOfClass(pc, found, cls, true)
+end
+
+local function callGetChildrenCount(panelWidget)
+    return panelWidget:GetChildrenCount()
+end
+
+local function callGetChildAt(panelWidget, idx)
+    return panelWidget:GetChildAt(idx)
+end
+
+local function readRootWidget(root)
+    return root.WidgetTree and root.WidgetTree.RootWidget
+end
+
+local function readWidgetSlot(widget)
+    return widget.Slot
+end
+
+local function callSlotAsCanvasSlot(layoutLib, widget)
+    return layoutLib:SlotAsCanvasSlot(widget)
+end
+
+local function callReadBoxText(box)
+    return box:GetText():ToString()
+end
+
+local function callHasKeyboardFocus(widget)
+    if widget.HasKeyboardFocus then return widget:HasKeyboardFocus() == true end
+    return false
+end
+
+local function callIsWidgetHovered(widget)
+    if widget.IsHovered then return widget:IsHovered() == true end
+    return false
+end
+
+local function callSetKeyboardFocus(widget)
+    widget:SetKeyboardFocus()
+end
+
+local function callSetUserFocus(root, pc)
+    root:SetUserFocus(pc)
+end
+
+local function callSetVisibility(widget, vis)
+    widget:SetVisibility(vis)
+end
+
+local function callRemoveFromParent(widget)
+    widget:RemoveFromParent()
+end
+
+local function callSetEnableCommonUIInput(palUi, pc, flag, enabled)
+    palUi:SetEnableCommonUIInput(pc, flag, enabled)
+end
+
+local function readPlayerHud(pc)
+    local h = pc.MyHUD
+    if game.valid(h) then return h end
+    if pc.GetHUD then return pc:GetHUD() end
+    return nil
+end
+
+local function callIsAnyOverlayUIActive(hud)
+    return hud:IsAnyOverlayUIActive()
+end
+
+local function callGetPawn(pc)
+    return pc:K2_GetPawn()
+end
+
+local function callGetDefaultPlayerCharacter(pc)
+    return pc:GetDefaultPlayerCharacter()
+end
+
+local function callSetIgnoreMoveInput(pc, on)
+    pc:SetIgnoreMoveInput(on)
+end
+
+local function callSetIgnoreLookInput(pc, on)
+    pc:SetIgnoreLookInput(on)
+end
+
+local function callDisableInput(target, pc)
+    if target.DisableInput then target:DisableInput(pc) end
+end
+
+local function callEnableInput(target, pc)
+    if target.EnableInput then target:EnableInput(pc) end
+end
+
+local function callSetDisableInputFlag(pc, flag, on)
+    if pc.SetDisableInputFlag then pc:SetDisableInputFlag(flag, on) end
+end
+
+local function callSetDisablePlayerInput(pawn, flag, on)
+    if pawn.SetDisablePlayerInput then pawn:SetDisablePlayerInput(flag, on) end
+end
+
+local function callSetInputModeUIOnlyEx(lib, pc, focusWidget, flush)
+    lib:SetInputMode_UIOnlyEx(pc, focusWidget, 0, flush)
+end
+
+local function callSetInputModeGameOnly(lib, pc, flush)
+    lib:SetInputMode_GameOnly(pc, flush)
+end
+
+local function callSetFocusToGameViewport(lib)
+    lib:SetFocusToGameViewport()
+end
+
+local function callSetInputModeGameAndUIEx5(lib, pc, focusWidget, flush)
+    lib:SetInputMode_GameAndUIEx(pc, focusWidget, 0, false, flush == true)
+end
+
+local function callSetInputModeGameAndUIEx4(lib, pc, focusWidget)
+    lib:SetInputMode_GameAndUIEx(pc, focusWidget, 0, false)
+end
+
+local function applyGameAndUIInputMode(lib, pc, focusWidget, flush)
+    if not game.valid(lib) or not game.valid(pc) then return false end
+    if lib.SetInputMode_GameAndUIEx then
+        local ok = pcall(callSetInputModeGameAndUIEx5, lib, pc, focusWidget, flush == true)
+        if not ok then
+            ok = pcall(callSetInputModeGameAndUIEx4, lib, pc, focusWidget)
+        end
+        if ok then return true end
+    end
+    if lib.SetInputMode_UIOnlyEx then
+        return pcall(callSetInputModeUIOnlyEx, lib, pc, focusWidget, flush == true)
+    end
+    return false
+end
+
+local function callIsButtonPressed(widget)
+    if widget.IsPressed then return widget:IsPressed() == true end
+    return false
+end
+
+local function queryButtonHitState(widget)
+    local p = widget.IsPressed and widget:IsPressed() == true or false
+    local h = widget.IsHovered and widget:IsHovered() == true or false
+    return p, h
+end
+
+local function applyTextBoxStyle(box, fontSize)
+    local style = box.WidgetStyle
+    if style then
+        if style.Font then
+            style.Font.Size = fontSize
+        end
+        if style.Padding then
+            style.Padding.Left = 10
+            style.Padding.Top = 6
+            style.Padding.Right = 10
+            style.Padding.Bottom = 6
+        end
+        box.WidgetStyle = style
+    end
+end
+
+local function initLabelWidget(widget)
+    if widget.SetClipping then widget:SetClipping(1) end -- ClipToBounds
+    if widget.SetAutoWrapText then widget:SetAutoWrapText(false) end
+    widget.WrapTextAt = 0
+end
+
+local function callSetTextOverflowPolicy(widget, policy)
+    if widget.SetTextOverflowPolicy then widget:SetTextOverflowPolicy(policy) end
+end
+
+local function callSetColorAndOpacity(widget, colorVal)
+    if widget.SetColorAndOpacity then widget:SetColorAndOpacity(colorVal) end
+end
+
+local function callSetBackgroundColor(widget, fill)
+    if widget.SetBackgroundColor then widget:SetBackgroundColor(fill) end
+end
+
+local function callSetHintText(box, hint)
+    if box.SetHintText then box:SetHintText(FText(hint)) end
+end
+
 local function getFlagName()
     if cachedFlagName ~= nil and cachedFlagMaker == FName then
         return cachedFlagName
     end
     cachedFlagMaker = FName
-    local ok, name = pcall(function()
-        return FName("PalIndustrialController", EFindName and EFindName.FNAME_Add or 1)
-    end)
+    local ok, name = pcall(callFNameAdd, "PalIndustrialController", EFindName and EFindName.FNAME_Add or 1)
     if not ok or name == nil then
         ok, name = pcall(FName, "PalIndustrialController")
     end
@@ -112,13 +321,39 @@ local function getFlagName()
     return nil
 end
 
+function M.setTimerScheduler(fn)
+    customTimerScheduler = type(fn) == "function" and fn or nil
+end
+
+local function canScheduleDelayed()
+    return (customTimerScheduler ~= nil) or (ExecuteWithDelay ~= nil and ExecuteInGameThread ~= nil)
+end
+
+local function scheduleDelayedGameThread(delayMs, fn)
+    if type(fn) ~= "function" then return false end
+    if customTimerScheduler ~= nil then
+        return pcall(customTimerScheduler, delayMs, fn)
+    end
+    if ExecuteWithDelay ~= nil and ExecuteInGameThread ~= nil then
+        return pcall(ExecuteWithDelay, delayMs, function()
+            ExecuteInGameThread(fn)
+        end)
+    end
+    return false
+end
+
 function M.resetCaches()
     closeGeneration = closeGeneration + 1
     showGeneration = showGeneration + 1
+    rootRef = nil
+    buttonChildIdx = {}
+    searchBoxChildIdx = nil
+    buttonPressLatched = false
     scriptCache = {}
     scriptCacheFinder = nil
     cachedFlagName = nil
     cachedFlagMaker = nil
+    slotState = {}
     searchBoxFocused = false
     searchBoxClickGraceUntil = 0
     frameCacheActive = false
@@ -137,9 +372,9 @@ end
 
 local function makeFocusable(root)
     if not game.valid(root) then return end
-    pcall(function() root.bIsFocusable = true end)
+    pcall(setFocusableProp, root)
     if type(root.SetIsFocusable) == "function" then
-        pcall(function() root:SetIsFocusable(true) end)
+        pcall(callSetIsFocusable, root)
     end
 end
 
@@ -152,17 +387,39 @@ end
 
 local function fullPath(object)
     if not object then return nil end
-    local ok, name = pcall(function() return object.GetFullName and object:GetFullName() end)
+    local ok, name = pcall(callGetFullName, object)
     return ok and type(name) == "string" and name:match("%s(.+)$") or nil
 end
 
 local function extractWidget(entry)
     if not entry then return nil end
     if type(entry) == "userdata" and entry.get then
-        local ok, inner = pcall(function() return entry:get() end)
+        local ok, inner = pcall(callEntryGet, entry)
         if ok and inner then return inner end
     end
     return entry
+end
+
+local function findRootInList(list, targetPath)
+    if type(list) == "userdata" and list.ForEach then
+        local matched = nil
+        list:ForEach(function(_, elem)
+            if matched then return end
+            local w = extractWidget(elem)
+            if game.valid(w) and fullPath(w) == targetPath then
+                matched = w
+            end
+        end)
+        return matched
+    end
+    local n = #list
+    for i = 1, n do
+        local w = extractWidget(list[i])
+        if game.valid(w) and fullPath(w) == targetPath then
+            return w
+        end
+    end
+    return nil
 end
 
 local function resolvePlayerController(context)
@@ -192,32 +449,10 @@ local function findRoot(context)
         local cls = cachedScriptObject("/Script/UMG.UserWidget")
         if game.valid(lib) and game.valid(cls) and lib.GetAllWidgetsOfClass then
             local found = {}
-            local ok = pcall(function()
-                lib:GetAllWidgetsOfClass(pc, found, cls, true)
-            end)
+            local ok = pcall(callGetAllWidgets, lib, pc, found, cls)
             if ok then
                 local list = found.FoundWidgets or found
-                local matched = nil
-                local okIter = pcall(function()
-                    if type(list) == "userdata" and list.ForEach then
-                        list:ForEach(function(_, elem)
-                            if matched then return end
-                            local w = extractWidget(elem)
-                            if game.valid(w) and fullPath(w) == rootPath then
-                                matched = w
-                            end
-                        end)
-                    else
-                        local n = #list
-                        for i = 1, n do
-                            local w = extractWidget(list[i])
-                            if game.valid(w) and fullPath(w) == rootPath then
-                                matched = w
-                                break
-                            end
-                        end
-                    end
-                end)
+                local okIter, matched = pcall(findRootInList, list, rootPath)
                 if okIter and game.valid(matched) then
                     return matched
                 end
@@ -229,20 +464,45 @@ local function findRoot(context)
     return nil
 end
 
-local function scanPanelChildren(panelWidget, byPath)
+local function scanPanelChildren(panelWidget, byPath, byIdx)
     if not game.valid(panelWidget) or not panelWidget.GetChildrenCount or not panelWidget.GetChildAt then
         return false
     end
-    local okCount, count = pcall(function() return panelWidget:GetChildrenCount() end)
+    local okCount, count = pcall(callGetChildrenCount, panelWidget)
     if not okCount or type(count) ~= "number" then return false end
     for i = 0, count - 1 do
-        local okChild, child = pcall(function() return panelWidget:GetChildAt(i) end)
+        local okChild, child = pcall(callGetChildAt, panelWidget, i)
         if okChild and game.valid(child) then
             local path = fullPath(child)
-            if path then byPath[path] = child end
+            if path then
+                byPath[path] = child
+                if byIdx then byIdx[path] = i end
+            end
         end
     end
     return true
+end
+
+local function readRootCanvas(root)
+    if not game.valid(root) then return nil end
+    local okCanvas, canvas = pcall(readRootWidget, root)
+    if okCanvas and game.valid(canvas) then return canvas end
+    return nil
+end
+
+local function resolveRootAndCanvasFast(context)
+    if not rootPath then return nil, nil end
+    local root = nil
+    if game.valid(rootRef) and fullPath(rootRef) == rootPath then
+        root = rootRef
+    else
+        root = findRoot(context)
+        rootRef = game.valid(root) and root or nil
+    end
+    if not game.valid(root) then return nil, nil end
+    local canvas = readRootCanvas(root)
+    if not game.valid(canvas) then return root, nil end
+    return root, canvas
 end
 
 local function resolveCanvasChildren(canvas)
@@ -271,7 +531,7 @@ local function resolveCurrentCanvas(context)
         frameCanvas = nil
         return nil, nil, nil, false
     end
-    local okCanvas, canvas = pcall(function() return root.WidgetTree and root.WidgetTree.RootWidget end)
+    local okCanvas, canvas = pcall(readRootWidget, root)
     if not okCanvas or not game.valid(canvas) then
         frameCanvas = nil
         return root, nil, nil, false
@@ -289,6 +549,11 @@ local function validSlot(slot)
     return game.valid(slot)
 end
 
+local function hasValidDirectSlot(widget)
+    local ok, slot = pcall(readWidgetSlot, widget)
+    return ok and validSlot(slot)
+end
+
 local function attachToCanvas(canvas, widget)
     local slot = canvas:AddChildToCanvas(widget)
     if validSlot(slot) then
@@ -296,18 +561,25 @@ local function attachToCanvas(canvas, widget)
             widget.Slot = slot
         end
         slot:SetAnchors({ Minimum = { X = 0.5, Y = 0.5 }, Maximum = { X = 0.5, Y = 0.5 } })
-        return slot
+        local childIdx = nil
+        if canvas.GetChildrenCount then
+            local okCount, count = pcall(callGetChildrenCount, canvas)
+            if okCount and type(count) == "number" and count >= 1 then
+                childIdx = count - 1
+            end
+        end
+        return slot, childIdx
     end
-    return nil
+    return nil, nil
 end
 
 local function getCanvasSlot(widget)
     if not game.valid(widget) then return nil end
-    local ok, slot = pcall(function() return widget.Slot end)
+    local ok, slot = pcall(readWidgetSlot, widget)
     if ok and validSlot(slot) then return slot end
     local layoutLib = cachedScriptObject("/Script/UMG.Default__WidgetLayoutLibrary")
     if game.valid(layoutLib) and layoutLib.SlotAsCanvasSlot then
-        local ok2, cSlot = pcall(function() return layoutLib:SlotAsCanvasSlot(widget) end)
+        local ok2, cSlot = pcall(callSlotAsCanvasSlot, layoutLib, widget)
         if ok2 and validSlot(cSlot) then return cSlot end
     end
     return nil
@@ -345,6 +617,62 @@ local function charWidth(code, size)
     return px * 0.56
 end
 
+local function wrapTextUtf8(normalized, size, maxWidth, lines)
+    for paragraph in (normalized .. "\n"):gmatch("(.-)\n") do
+        if paragraph == "" then
+            lines[#lines + 1] = ""
+        else
+            local tokens = {}
+            for _, code in utf8.codes(paragraph) do
+                local ch = utf8.char(code)
+                local cw = charWidth(code, size)
+                local breakable = (code > 127) or (code == 32) or (code == 45) or (code == 47)
+                tokens[#tokens + 1] = { ch = ch, w = cw, code = code, breakable = breakable }
+            end
+            local cur, curW, lastBreakIdx = {}, 0, nil
+            local i = 1
+            while i <= #tokens do
+                local tok = tokens[i]
+                if curW + tok.w > maxWidth and #cur > 0 then
+                    if lastBreakIdx and lastBreakIdx < #cur then
+                        local head = {}
+                        for k = 1, lastBreakIdx do head[k] = cur[k].ch end
+                        lines[#lines + 1] = (table.concat(head):gsub("%s+$", ""))
+                        local tail, tailW = {}, 0
+                        for k = lastBreakIdx + 1, #cur do
+                            if #tail > 0 or cur[k].code ~= 32 then
+                                tail[#tail + 1] = cur[k]
+                                tailW = tailW + cur[k].w
+                            end
+                        end
+                        cur, curW, lastBreakIdx = tail, tailW, nil
+                    else
+                        local head = {}
+                        for k = 1, #cur do head[k] = cur[k].ch end
+                        lines[#lines + 1] = (table.concat(head):gsub("%s+$", ""))
+                        cur, curW, lastBreakIdx = {}, 0, nil
+                        if tok.code == 32 then i = i + 1 end
+                    end
+                else
+                    if #cur == 0 and tok.code == 32 then
+                        i = i + 1
+                    else
+                        cur[#cur + 1] = tok
+                        curW = curW + tok.w
+                        if tok.breakable then lastBreakIdx = #cur end
+                        i = i + 1
+                    end
+                end
+            end
+            if #cur > 0 then
+                local tail = {}
+                for k = 1, #cur do tail[k] = cur[k].ch end
+                lines[#lines + 1] = (table.concat(tail):gsub("%s+$", ""))
+            end
+        end
+    end
+end
+
 -- Deterministic UTF-8 line wrapper (tolerates invalid UTF-8 bytes cleanly via pcall fallback).
 -- Returns (wrappedString, lineCount) with explicit \n line breaks so UE5.1 TextBlocks never collapse to 0 width.
 local function wrapText(value, size, maxWidth)
@@ -358,65 +686,7 @@ local function wrapText(value, size, maxWidth)
 
     local normalized = raw:gsub("\r\n", "\n"):gsub("\r", "\n")
     local lines = {}
-    local function pushLine(line)
-        lines[#lines + 1] = line
-    end
-
-    local ok = pcall(function()
-        for paragraph in (normalized .. "\n"):gmatch("(.-)\n") do
-            if paragraph == "" then
-                pushLine("")
-            else
-                local tokens = {}
-                for _, code in utf8.codes(paragraph) do
-                    local ch = utf8.char(code)
-                    local cw = charWidth(code, size)
-                    local breakable = (code > 127) or (code == 32) or (code == 45) or (code == 47)
-                    tokens[#tokens + 1] = { ch = ch, w = cw, code = code, breakable = breakable }
-                end
-                local cur, curW, lastBreakIdx = {}, 0, nil
-                local i = 1
-                while i <= #tokens do
-                    local tok = tokens[i]
-                    if curW + tok.w > maxWidth and #cur > 0 then
-                        if lastBreakIdx and lastBreakIdx < #cur then
-                            local head = {}
-                            for k = 1, lastBreakIdx do head[k] = cur[k].ch end
-                            pushLine((table.concat(head):gsub("%s+$", "")))
-                            local tail, tailW = {}, 0
-                            for k = lastBreakIdx + 1, #cur do
-                                if #tail > 0 or cur[k].code ~= 32 then
-                                    tail[#tail + 1] = cur[k]
-                                    tailW = tailW + cur[k].w
-                                end
-                            end
-                            cur, curW, lastBreakIdx = tail, tailW, nil
-                        else
-                            local head = {}
-                            for k = 1, #cur do head[k] = cur[k].ch end
-                            pushLine((table.concat(head):gsub("%s+$", "")))
-                            cur, curW, lastBreakIdx = {}, 0, nil
-                            if tok.code == 32 then i = i + 1 end
-                        end
-                    else
-                        if #cur == 0 and tok.code == 32 then
-                            i = i + 1
-                        else
-                            cur[#cur + 1] = tok
-                            curW = curW + tok.w
-                            if tok.breakable then lastBreakIdx = #cur end
-                            i = i + 1
-                        end
-                    end
-                end
-                if #cur > 0 then
-                    local tail = {}
-                    for k = 1, #cur do tail[k] = cur[k].ch end
-                    pushLine((table.concat(tail):gsub("%s+$", "")))
-                end
-            end
-        end
-    end)
+    local ok = pcall(wrapTextUtf8, normalized, size, maxWidth, lines)
 
     if not ok then
         lines = {}
@@ -424,7 +694,7 @@ local function wrapText(value, size, maxWidth)
         local charsPerLine = math.max(8, math.floor(maxWidth / estCharW))
         for paragraph in (normalized .. "\n"):gmatch("(.-)\n") do
             if paragraph == "" then
-                pushLine("")
+                lines[#lines + 1] = ""
             else
                 local idx, len = 1, #paragraph
                 while idx <= len do
@@ -438,7 +708,7 @@ local function wrapText(value, size, maxWidth)
                         end
                     end
                     if endIdx < idx then endIdx = math.min(len, idx + charsPerLine - 1) end
-                    pushLine(paragraph:sub(idx, endIdx))
+                    lines[#lines + 1] = paragraph:sub(idx, endIdx)
                     idx = endIdx + 1
                 end
             end
@@ -451,26 +721,28 @@ end
 
 local function readBoxTextObj(box)
     if not game.valid(box) then return nil end
-    local ok, text = pcall(function() return box:GetText():ToString() end)
+    local ok, text = pcall(callReadBoxText, box)
     if ok then return text end
     return nil
 end
 
 local function hasKeyboardFocus(widget)
     if not game.valid(widget) then return false end
-    local ok, focused = pcall(function()
-        if widget.HasKeyboardFocus then return widget:HasKeyboardFocus() == true end
-        return false
-    end)
+    local ok, focused = pcall(callHasKeyboardFocus, widget)
     return ok and focused == true
+end
+
+local function queryDeferredButtonHit(btn, box)
+    if btn.IsPressed and btn:IsPressed() == true then return true end
+    if btn.IsHovered and btn:IsHovered() == true then
+        return (not game.valid(box)) or (not hasKeyboardFocus(box))
+    end
+    return false
 end
 
 local function isWidgetHoveredObj(widget)
     if not game.valid(widget) then return false end
-    local ok, hovered = pcall(function()
-        if widget.IsHovered then return widget:IsHovered() == true end
-        return false
-    end)
+    local ok, hovered = pcall(callIsWidgetHovered, widget)
     return ok and hovered == true
 end
 
@@ -479,7 +751,13 @@ local function collapseWidget(widget, path)
     local st = path and slotState[path]
     if not st or st.vis ~= 1 then
         widget:SetVisibility(1) -- Collapsed
-        if st then st.vis = 1 end
+        if path then
+            if not st then
+                st = {}
+                slotState[path] = st
+            end
+            st.vis = 1
+        end
     end
 end
 
@@ -487,7 +765,7 @@ local function collapseTextBox(box, path, root)
     if not game.valid(box) then return end
     if hasKeyboardFocus(box) and game.valid(root) and root.SetKeyboardFocus then
         makeFocusable(root)
-        pcall(function() root:SetKeyboardFocus() end)
+        pcall(callSetKeyboardFocus, root)
     end
     collapseWidget(box, path)
 end
@@ -496,7 +774,7 @@ local function setCommonUIInput(pc, flag, enabled)
     if not game.valid(pc) or flag == nil then return end
     local palUi = cachedScriptObject("/Script/Pal.Default__PalUIUtility")
     if game.valid(palUi) and palUi.SetEnableCommonUIInput then
-        pcall(function() palUi:SetEnableCommonUIInput(pc, flag, enabled == true) end)
+        pcall(callSetEnableCommonUIInput, palUi, pc, flag, enabled == true)
     end
 end
 
@@ -504,14 +782,9 @@ local function detectVanillaOverlay(pc, fallbackCursor)
     -- Query the HUD directly. UE4SS can crash while marshaling a bool-return
     -- post-hook before its Lua callback runs.
     if not M.isOpen() and game.valid(pc) then
-        local okHud, hud = pcall(function()
-            local h = pc.MyHUD
-            if game.valid(h) then return h end
-            if pc.GetHUD then return pc:GetHUD() end
-            return nil
-        end)
+        local okHud, hud = pcall(readPlayerHud, pc)
         if okHud and game.valid(hud) and hud.IsAnyOverlayUIActive then
-            local okActive, active = pcall(function() return hud:IsAnyOverlayUIActive() end)
+            local okActive, active = pcall(callIsAnyOverlayUIActive, hud)
             if okActive and type(active) == "boolean" then
                 return active
             end
@@ -540,14 +813,14 @@ local function collectCandidatePawns(context, pc, includeSaved)
     end
     if game.valid(pc) then
         if pc.K2_GetPawn then
-            local ok, currentPawn = pcall(function() return pc:K2_GetPawn() end)
+            local ok, currentPawn = pcall(callGetPawn, pc)
             if ok then
                 local p = addPawn(currentPawn)
                 primaryPath = primaryPath or p
             end
         end
         if pc.GetDefaultPlayerCharacter then
-            local ok, defChar = pcall(function() return pc:GetDefaultPlayerCharacter() end)
+            local ok, defChar = pcall(callGetDefaultPlayerCharacter, pc)
             if ok then
                 defaultCharPath = addPawn(defChar)
             end
@@ -581,17 +854,17 @@ local function suppressGameplay(context, on)
         suppressedPawnPath = primaryPath
         suppressedDefaultCharPath = defaultCharPath
         if suppressedPcPath then
-            moveInputIgnored = pcall(function() pc:SetIgnoreMoveInput(true) end)
-            lookInputIgnored = pcall(function() pc:SetIgnoreLookInput(true) end)
+            moveInputIgnored = pcall(callSetIgnoreMoveInput, pc, true)
+            lookInputIgnored = pcall(callSetIgnoreLookInput, pc, true)
         end
-        pcall(function() if pc.DisableInput then pc:DisableInput(pc) end end)
+        pcall(callDisableInput, pc, pc)
         if flag ~= nil then
-            pcall(function() if pc.SetDisableInputFlag then pc:SetDisableInputFlag(flag, true) end end)
+            pcall(callSetDisableInputFlag, pc, flag, true)
         end
         for _, pawn in ipairs(pawns) do
-            pcall(function() if pawn.DisableInput then pawn:DisableInput(pc) end end)
+            pcall(callDisableInput, pawn, pc)
             if flag ~= nil then
-                pcall(function() if pawn.SetDisablePlayerInput then pawn:SetDisablePlayerInput(flag, true) end end)
+                pcall(callSetDisablePlayerInput, pawn, flag, true)
             end
         end
         gameplaySuppressed = true
@@ -609,9 +882,7 @@ local function captureInput(context, focusWidget, flush)
         inputCaptured = true
     end
     pc.bShowMouseCursor = true
-    if game.valid(lib) and lib.SetInputMode_UIOnlyEx then
-        pcall(function() lib:SetInputMode_UIOnlyEx(pc, focusWidget, 0, flush == true) end)
-    end
+    applyGameAndUIInputMode(lib, pc, focusWidget, flush == true)
 end
 
 -- Unconditional full unlock on close: NEVER early-return when gameplaySuppressed == false.
@@ -639,13 +910,13 @@ local function releaseInput(context, gen, resolvedPc, precomputedKeepUi, skipDef
             capturedPc = ok and found or nil
         end
         if game.valid(capturedPc) then
-            if moveInputIgnored then pcall(function() capturedPc:SetIgnoreMoveInput(false) end) end
-            if lookInputIgnored then pcall(function() capturedPc:SetIgnoreLookInput(false) end) end
+            if moveInputIgnored then pcall(callSetIgnoreMoveInput, capturedPc, false) end
+            if lookInputIgnored then pcall(callSetIgnoreLookInput, capturedPc, false) end
             if controllerChanged then
                 if flag ~= nil then
-                    pcall(function() if capturedPc.SetDisableInputFlag then capturedPc:SetDisableInputFlag(flag, false) end end)
+                    pcall(callSetDisableInputFlag, capturedPc, flag, false)
                 end
-                pcall(function() if capturedPc.EnableInput then capturedPc:EnableInput(capturedPc) end end)
+                pcall(callEnableInput, capturedPc, capturedPc)
             end
         end
     end
@@ -662,24 +933,24 @@ local function releaseInput(context, gen, resolvedPc, precomputedKeepUi, skipDef
     -- When closing via Esc in live UE4SS, delay CommonUI re-enable by ~120ms so the trailing
     -- Esc key event is swallowed and cannot open Palworld's native Esc Pause menu.
     local deferCommonUI = (fromEscape == true) and (not skipDeferred) and (not keepUi)
-        and (ExecuteWithDelay ~= nil) and (ExecuteInGameThread ~= nil)
+        and canScheduleDelayed()
 
     if game.valid(pc) then
         if not deferCommonUI then
             setCommonUIInput(pc, flag, true)
         end
         if flag ~= nil then
-            pcall(function() if pc.SetDisableInputFlag then pc:SetDisableInputFlag(flag, false) end end)
+            pcall(callSetDisableInputFlag, pc, flag, false)
         end
-        pcall(function() if pc.EnableInput then pc:EnableInput(pc) end end)
+        pcall(callEnableInput, pc, pc)
     end
 
     for _, pawn in ipairs(pawns) do
         if game.valid(pc) then
-            pcall(function() if pawn.EnableInput then pawn:EnableInput(pc) end end)
+            pcall(callEnableInput, pawn, pc)
         end
         if flag ~= nil then
-            pcall(function() if pawn.SetDisablePlayerInput then pawn:SetDisablePlayerInput(flag, false) end end)
+            pcall(callSetDisablePlayerInput, pawn, flag, false)
         end
     end
 
@@ -689,47 +960,45 @@ local function releaseInput(context, gen, resolvedPc, precomputedKeepUi, skipDef
             pc.bShowMouseCursor = false
             if game.valid(lib) then
                 if lib.SetInputMode_GameOnly then
-                    pcall(function() lib:SetInputMode_GameOnly(pc, true) end)
+                    pcall(callSetInputModeGameOnly, lib, pc, true)
                 end
                 if lib.SetFocusToGameViewport then
-                    pcall(function() lib:SetFocusToGameViewport() end)
+                    pcall(callSetFocusToGameViewport, lib)
                 end
             end
-            if not skipDeferred and ExecuteWithDelay and ExecuteInGameThread then
+            if not skipDeferred and canScheduleDelayed() then
                 local delays = deferCommonUI and { 120, 200 } or { 60, 180 }
                 for _, delayMs in ipairs(delays) do
-                    pcall(ExecuteWithDelay, delayMs, function()
-                        ExecuteInGameThread(function()
-                            if gen ~= closeGeneration or M.isOpen() then return end
-                            local livePc = resolvePlayerController(nil)
-                            if not game.valid(livePc) then return end
-                            local liveFlag = getFlagName()
-                            setCommonUIInput(livePc, liveFlag, true)
-                            if detectVanillaOverlay(livePc, false) then return end
-                            if liveFlag ~= nil then
-                                pcall(function() if livePc.SetDisableInputFlag then livePc:SetDisableInputFlag(liveFlag, false) end end)
+                    scheduleDelayedGameThread(delayMs, function()
+                        if gen ~= closeGeneration or M.isOpen() then return end
+                        local livePc = resolvePlayerController(nil)
+                        if not game.valid(livePc) then return end
+                        local liveFlag = getFlagName()
+                        setCommonUIInput(livePc, liveFlag, true)
+                        if detectVanillaOverlay(livePc, false) then return end
+                        if liveFlag ~= nil then
+                            pcall(callSetDisableInputFlag, livePc, liveFlag, false)
+                        end
+                        pcall(callEnableInput, livePc, livePc)
+                        livePc.bShowMouseCursor = false
+                        local liveLib = cachedScriptObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+                        if game.valid(liveLib) then
+                            if liveLib.SetInputMode_GameOnly then
+                                pcall(callSetInputModeGameOnly, liveLib, livePc, false)
                             end
-                            pcall(function() if livePc.EnableInput then livePc:EnableInput(livePc) end end)
-                            livePc.bShowMouseCursor = false
-                            local liveLib = cachedScriptObject("/Script/UMG.Default__WidgetBlueprintLibrary")
-                            if game.valid(liveLib) then
-                                if liveLib.SetInputMode_GameOnly then
-                                    pcall(function() liveLib:SetInputMode_GameOnly(livePc, false) end)
-                                end
-                                if liveLib.SetFocusToGameViewport then
-                                    pcall(function() liveLib:SetFocusToGameViewport() end)
-                                end
+                            if liveLib.SetFocusToGameViewport then
+                                pcall(callSetFocusToGameViewport, liveLib)
                             end
-                        end)
+                        end
                     end)
                 end
             end
         else
             pc.bShowMouseCursor = true
             if game.valid(lib) and lib.SetInputMode_GameAndUIEx then
-                local ok = pcall(function() lib:SetInputMode_GameAndUIEx(pc, nil, 0, false, false) end)
+                local ok = pcall(callSetInputModeGameAndUIEx5, lib, pc, nil, false)
                 if not ok then
-                    pcall(function() lib:SetInputMode_GameAndUIEx(pc, nil, 0, false) end)
+                    pcall(callSetInputModeGameAndUIEx4, lib, pc, nil)
                 end
             end
         end
@@ -792,7 +1061,7 @@ function M.focusSearch(context)
     local _, _, children, usedFastPass = resolveCurrentCanvas(context)
     local box = resolveChild(children, usedFastPass, searchBoxPath)
     if game.valid(box) then
-        pcall(function() box:SetKeyboardFocus() end)
+        pcall(callSetKeyboardFocus, box)
         searchBoxFocused = not modalOverlayActive
         return true
     end
@@ -804,7 +1073,7 @@ function M.focusTarget(context)
     local _, _, children, usedFastPass = resolveCurrentCanvas(context)
     local box = resolveChild(children, usedFastPass, targetBoxPath)
     if game.valid(box) then
-        pcall(function() box:SetKeyboardFocus() end)
+        pcall(callSetKeyboardFocus, box)
         searchBoxFocused = false
         searchBoxClickGraceUntil = 0
         return true
@@ -815,30 +1084,30 @@ end
 function M.clearTextFocus(context)
     searchBoxFocused = false
     searchBoxClickGraceUntil = 0
-    local root = findRoot(context)
+    local root = (rootPath and frameCacheActive and frameCanvas and game.valid(frameCanvas.root))
+        and frameCanvas.root or findRoot(context)
     if not game.valid(root) then return false end
     local moved = false
     makeFocusable(root)
     local pc = resolvePlayerController(context)
     local lib = game.valid(pc) and cachedScriptObject("/Script/UMG.Default__WidgetBlueprintLibrary") or nil
     if game.valid(pc) and root.SetUserFocus then
-        local ok = pcall(function() root:SetUserFocus(pc) end)
+        local ok = pcall(callSetUserFocus, root, pc)
         if ok then moved = true end
     end
     if game.valid(lib) and lib.SetFocusToGameViewport then
-        local ok = pcall(function() lib:SetFocusToGameViewport() end)
+        local ok = pcall(callSetFocusToGameViewport, lib)
         if ok then moved = true end
     end
-    if game.valid(pc) and game.valid(lib) and lib.SetInputMode_UIOnlyEx then
-        local ok = pcall(function() lib:SetInputMode_UIOnlyEx(pc, root, 0, false) end)
-        if ok then moved = true end
+    if applyGameAndUIInputMode(lib, pc, root, false) then
+        moved = true
     end
     if game.valid(pc) and root.SetUserFocus then
-        local ok = pcall(function() root:SetUserFocus(pc) end)
+        local ok = pcall(callSetUserFocus, root, pc)
         if ok then moved = true end
     end
     if root.SetKeyboardFocus then
-        local ok = pcall(function() root:SetKeyboardFocus() end)
+        local ok = pcall(callSetKeyboardFocus, root)
         if ok then moved = true end
     end
     return moved
@@ -890,11 +1159,7 @@ function M.hitTest(context, onDeferredHit)
         local entry = hitTargets[i]
         local widget = resolveChild(children, usedFastPass, entry.path)
         if game.valid(widget) then
-            local ok, pressed, hovered = pcall(function()
-                local p = widget.IsPressed and widget:IsPressed() == true or false
-                local h = widget.IsHovered and widget:IsHovered() == true or false
-                return p, h
-            end)
+            local ok, pressed, hovered = pcall(queryButtonHitState, widget)
             if ok then
                 if pressed then
                     searchBoxFocused = false
@@ -911,51 +1176,163 @@ function M.hitTest(context, onDeferredHit)
         return hoveredEntry and hoveredEntry.action or nil
     end
 
-    if hoveredEntry ~= nil and type(onDeferredHit) == "function" and ExecuteWithDelay and ExecuteInGameThread then
+    if hoveredEntry ~= nil and type(onDeferredHit) == "function" and canScheduleDelayed() then
         local gen = showGeneration
         local targetPath = hoveredEntry.path
         local targetAction = hoveredEntry.action
         local focusedPath = activeFocusedBoxPath
-        pcall(ExecuteWithDelay, 25, function()
-            ExecuteInGameThread(function()
-                if not M.isOpen() or showGeneration ~= gen then return end
-                local _, _, liveChildren, liveFast = resolveCurrentCanvas(nil)
-                local btn = resolveChild(liveChildren, liveFast, targetPath)
-                if not game.valid(btn) then return end
-                local box = focusedPath and resolveChild(liveChildren, liveFast, focusedPath) or nil
-                local okHit, shouldFire = pcall(function()
-                    if btn.IsPressed and btn:IsPressed() == true then return true end
-                    if btn.IsHovered and btn:IsHovered() == true then
-                        return (not game.valid(box)) or (not hasKeyboardFocus(box))
-                    end
-                    return false
-                end)
-                if okHit and shouldFire then
-                    searchBoxFocused = false
-                    pcall(onDeferredHit, targetAction)
-                end
-            end)
+        scheduleDelayedGameThread(25, function()
+            if not M.isOpen() or showGeneration ~= gen then return end
+            local _, _, liveChildren, liveFast = resolveCurrentCanvas(nil)
+            local btn = resolveChild(liveChildren, liveFast, targetPath)
+            if not game.valid(btn) then return end
+            local box = focusedPath and resolveChild(liveChildren, liveFast, focusedPath) or nil
+            local okHit, shouldFire = pcall(queryDeferredButtonHit, btn, box)
+            if okHit and shouldFire then
+                searchBoxFocused = false
+                pcall(onDeferredHit, targetAction)
+            end
         end)
     end
     return nil
 end
 
-local function styleTextBox(box, fontSize)
-    pcall(function()
-        local style = box.WidgetStyle
-        if style then
-            if style.Font then
-                style.Font.Size = fontSize
+-- Zero-allocation GameThread UButton:IsPressed() rising-edge detector (reverse Z-order).
+function M.pollButtonPress(context)
+    if not M.isOpen() or #hitTargets == 0 then
+        buttonPressLatched = false
+        return nil
+    end
+    local _, canvas = resolveRootAndCanvasFast(context)
+    if not game.valid(canvas) then
+        buttonPressLatched = false
+        return nil
+    end
+
+    local anyPressed = false
+    local fallbackChildren, fallbackFast, fallbackIdx = nil, false, nil
+    local fallbackLoaded = false
+    local hasGetChildAt = canvas.GetChildAt ~= nil
+
+    for i = #hitTargets, 1, -1 do
+        local entry = hitTargets[i]
+        local path = entry and entry.path
+        if path then
+            local btn = nil
+            local usedIdx = false
+            local idx = buttonChildIdx[path]
+            if idx ~= nil and hasGetChildAt then
+                local okChild, child = pcall(callGetChildAt, canvas, idx)
+                if okChild and game.valid(child) then
+                    btn = child
+                    usedIdx = true
+                end
             end
-            if style.Padding then
-                style.Padding.Left = 10
-                style.Padding.Top = 6
-                style.Padding.Right = 10
-                style.Padding.Bottom = 6
+            if not game.valid(btn) then
+                if not fallbackLoaded then
+                    fallbackChildren = {}
+                    fallbackIdx = {}
+                    fallbackFast = scanPanelChildren(canvas, fallbackChildren, fallbackIdx)
+                    fallbackLoaded = true
+                end
+                btn = resolveChild(fallbackChildren, fallbackFast, path)
+                if fallbackIdx and fallbackIdx[path] ~= nil then
+                    buttonChildIdx[path] = fallbackIdx[path]
+                end
             end
-            box.WidgetStyle = style
+            if game.valid(btn) then
+                local okPressed, pressed = pcall(callIsButtonPressed, btn)
+                if okPressed and pressed == true then
+                    if usedIdx and fullPath(btn) ~= path then
+                        buttonChildIdx[path] = nil
+                        if not fallbackLoaded then
+                            fallbackChildren = {}
+                            fallbackIdx = {}
+                            fallbackFast = scanPanelChildren(canvas, fallbackChildren, fallbackIdx)
+                            fallbackLoaded = true
+                        end
+                        btn = resolveChild(fallbackChildren, fallbackFast, path)
+                        if fallbackIdx and fallbackIdx[path] ~= nil then
+                            buttonChildIdx[path] = fallbackIdx[path]
+                        end
+                        if game.valid(btn) then
+                            okPressed, pressed = pcall(callIsButtonPressed, btn)
+                        else
+                            okPressed, pressed = false, false
+                        end
+                    end
+                    if okPressed and pressed == true then
+                        anyPressed = true
+                        if not buttonPressLatched then
+                            buttonPressLatched = true
+                            searchBoxFocused = false
+                            searchBoxClickGraceUntil = 0
+                            return entry.action
+                        end
+                        break
+                    end
+                end
+            end
         end
-    end)
+    end
+
+    if not anyPressed then
+        buttonPressLatched = false
+    end
+    return nil
+end
+
+-- GameThread O(1) live search text poll (only reads text while searchBox has keyboard focus).
+function M.pollSearchTextIfFocused(context)
+    if not M.isOpen() or not searchBoxActive or modalOverlayActive or not searchBoxPath then
+        return nil
+    end
+    local _, canvas = resolveRootAndCanvasFast(context)
+    if not game.valid(canvas) then
+        searchBoxFocused = false
+        return nil
+    end
+    local searchBox = nil
+    local usedIdx = false
+    if searchBoxChildIdx ~= nil and canvas.GetChildAt then
+        local okChild, child = pcall(callGetChildAt, canvas, searchBoxChildIdx)
+        if okChild and game.valid(child) then
+            searchBox = child
+            usedIdx = true
+        end
+    end
+    if not game.valid(searchBox) then
+        local byPath, byIdx = {}, {}
+        local usedFastPass = scanPanelChildren(canvas, byPath, byIdx)
+        searchBox = resolveChild(byPath, usedFastPass, searchBoxPath)
+        if byIdx[searchBoxPath] ~= nil then
+            searchBoxChildIdx = byIdx[searchBoxPath]
+        end
+    end
+    if not game.valid(searchBox) or not hasKeyboardFocus(searchBox) then
+        searchBoxFocused = false
+        return nil
+    end
+    if usedIdx and fullPath(searchBox) ~= searchBoxPath then
+        searchBoxChildIdx = nil
+        local byPath, byIdx = {}, {}
+        local usedFastPass = scanPanelChildren(canvas, byPath, byIdx)
+        searchBox = resolveChild(byPath, usedFastPass, searchBoxPath)
+        if byIdx[searchBoxPath] ~= nil then
+            searchBoxChildIdx = byIdx[searchBoxPath]
+        end
+        if not game.valid(searchBox) or not hasKeyboardFocus(searchBox) then
+            searchBoxFocused = false
+            return nil
+        end
+    end
+    searchBoxFocused = true
+    searchBoxClickGraceUntil = 0
+    return readBoxTextObj(searchBox)
+end
+
+local function styleTextBox(box, fontSize)
+    pcall(applyTextBoxStyle, box, fontSize)
 end
 
 function M.close(context, opts)
@@ -966,12 +1343,21 @@ function M.close(context, opts)
     showGeneration = showGeneration + 1
     local gen = closeGeneration
 
-    local current = findRoot(context)
+    local current
+    if rootPath and frameCacheActive and frameCanvas and game.valid(frameCanvas.root) then
+        current = frameCanvas.root
+    else
+        current = findRoot(context)
+    end
     -- Clear rootPath FIRST so M.isOpen() becomes false BEFORE querying live MyHUD:IsAnyOverlayUIActive()
     rootPath = nil
+    rootRef = nil
     borderPool = {}
     buttonPool = {}
     labelPool = {}
+    buttonChildIdx = {}
+    searchBoxChildIdx = nil
+    buttonPressLatched = false
     slotState = {}
     hitTargets = {}
     searchBoxPath, targetBoxPath = nil, nil
@@ -986,14 +1372,14 @@ function M.close(context, opts)
     local keepUi = detectVanillaOverlay(pc, wasCursorVisible)
 
     if game.valid(current) then
-        pcall(function() current:SetVisibility(1) end)
+        pcall(callSetVisibility, current, 1)
         if not keepUi then
             local lib = cachedScriptObject("/Script/UMG.Default__WidgetBlueprintLibrary")
             if game.valid(lib) and lib.SetFocusToGameViewport then
-                pcall(function() lib:SetFocusToGameViewport() end)
+                pcall(callSetFocusToGameViewport, lib)
             end
         end
-        pcall(function() current:RemoveFromParent() end)
+        pcall(callRemoveFromParent, current)
     end
 
     releaseInput(context, gen, pc, keepUi, skipDeferred, fromEscape)
@@ -1594,9 +1980,13 @@ function M.show(context, view)
     frameCanvas = nil
     if opening then
         rootPath = nil
+        rootRef = nil
         borderPool = {}
         buttonPool = {}
         labelPool = {}
+        buttonChildIdx = {}
+        searchBoxChildIdx = nil
+        buttonPressLatched = false
         slotState = {}
         searchBoxPath, targetBoxPath = nil, nil
         searchBoxActive, targetBoxActive = false, false
@@ -1635,15 +2025,15 @@ function M.show(context, view)
             path = fullPath(widget)
             borderPool[borderUsed] = path
             if path then slotState[path] = {} end
-        else
-            slot = getCanvasSlot(widget)
         end
         local st = path and slotState[path]
         if not st then
             st = {}
             if path then slotState[path] = st end
         end
-        applyLayout(slot, st, x, y, w, h, zOrder)
+        if slot or st.x ~= x or st.y ~= y or st.w ~= w or st.h ~= h or st.z ~= zOrder then
+            applyLayout(slot or getCanvasSlot(widget), st, x, y, w, h, zOrder)
+        end
         if not sameColor(st.fill, fill) then
             widget:SetBrushColor(fill)
             st.fill = fill
@@ -1667,7 +2057,6 @@ function M.show(context, view)
         zOrder = zOrder + 1
         local wrapBool = (wrap == true)
         local rawText = tostring(value)
-        local displayText = wrapBool and select(1, wrapText(rawText, size, math.max(40, w - 8))) or rawText
         local targetOverflow = wrapBool and 0 or 1 -- 0 = Clip, 1 = Ellipsis
         local path = labelPool[labelUsed]
         local widget = path and resolveChild(children, usedFastPass, path) or nil
@@ -1681,23 +2070,34 @@ function M.show(context, view)
             labelPool[labelUsed] = path
             if path then slotState[path] = {} end
             isNew = true
-        else
-            slot = getCanvasSlot(widget)
         end
         local st = path and slotState[path]
         if not st then
             st = {}
             if path then slotState[path] = st end
         end
-        applyLayout(slot, st, x, y, w, h, zOrder)
+        if slot or st.x ~= x or st.y ~= y or st.w ~= w or st.h ~= h or st.z ~= zOrder then
+            applyLayout(slot or getCanvasSlot(widget), st, x, y, w, h, zOrder)
+        end
+        local displayText
+        if wrapBool then
+            local wrapW = math.max(40, w - 8)
+            if st.wrappedText ~= nil and st.rawText == rawText and st.wrapW == wrapW and st.wrapFontSize == size then
+                displayText = st.wrappedText
+            else
+                displayText = select(1, wrapText(rawText, size, wrapW))
+                st.rawText = rawText
+                st.wrapW = wrapW
+                st.wrapFontSize = size
+                st.wrappedText = displayText
+            end
+        else
+            displayText = rawText
+        end
         if isNew then
             -- Explicit \n breaks from wrapText() handle wrapping; keep WrapTextAt=0 & AutoWrapText=false once on
             -- creation so STextBlock never bakes a stale narrow wrap width across pooled reuse!
-            pcall(function()
-                if widget.SetClipping then widget:SetClipping(1) end -- ClipToBounds
-                if widget.SetAutoWrapText then widget:SetAutoWrapText(false) end
-                widget.WrapTextAt = 0
-            end)
+            pcall(initLabelWidget, widget)
         end
         if st.fontSize ~= size then
             local font = widget.Font
@@ -1714,9 +2114,7 @@ function M.show(context, view)
             st.text = displayText
         end
         if st.overflow ~= targetOverflow then
-            pcall(function()
-                if widget.SetTextOverflowPolicy then widget:SetTextOverflowPolicy(targetOverflow) end
-            end)
+            pcall(callSetTextOverflowPolicy, widget, targetOverflow)
             st.overflow = targetOverflow
         end
         if st.vis ~= 3 then
@@ -1739,31 +2137,36 @@ function M.show(context, view)
         local slot
         local isNew = false
         if not game.valid(widget) then
-            if path then slotState[path] = nil end
+            if path then
+                slotState[path] = nil
+                buttonChildIdx[path] = nil
+            end
             widget = construct("Button", tree)
-            slot = attachToCanvas(canvas, widget)
+            local childIdx
+            slot, childIdx = attachToCanvas(canvas, widget)
             path = fullPath(widget)
             buttonPool[buttonUsed] = path
-            if path then slotState[path] = {} end
+            if path then
+                slotState[path] = {}
+                if childIdx ~= nil then
+                    buttonChildIdx[path] = childIdx
+                end
+            end
             isNew = true
-        else
-            slot = getCanvasSlot(widget)
         end
         local st = path and slotState[path]
         if not st then
             st = {}
             if path then slotState[path] = st end
         end
-        applyLayout(slot, st, x, y, w, h, zOrder)
+        if slot or st.x ~= x or st.y ~= y or st.w ~= w or st.h ~= h or st.z ~= zOrder then
+            applyLayout(slot or getCanvasSlot(widget), st, x, y, w, h, zOrder)
+        end
         if isNew then
-            pcall(function()
-                if widget.SetColorAndOpacity then widget:SetColorAndOpacity(palette.white) end
-            end)
+            pcall(callSetColorAndOpacity, widget, palette.white)
         end
         if not sameColor(st.fill, fill) then
-            pcall(function()
-                if widget.SetBackgroundColor then widget:SetBackgroundColor(fill) end
-            end)
+            pcall(callSetBackgroundColor, widget, fill)
             st.fill = fill
         end
         if st.vis ~= 0 then
@@ -1792,20 +2195,28 @@ function M.show(context, view)
         if not game.valid(box) then
             if path then slotState[path] = nil end
             box = construct("EditableTextBox", tree)
-            slot = attachToCanvas(canvas, box)
+            local childIdx
+            slot, childIdx = attachToCanvas(canvas, box)
             path = fullPath(box)
-            if isSearch then searchBoxPath = path else targetBoxPath = path end
+            if isSearch then
+                searchBoxPath = path
+                searchBoxChildIdx = childIdx
+            else
+                targetBoxPath = path
+            end
             if path then slotState[path] = {} end
             isNew = true
-        else
-            slot = getCanvasSlot(box)
         end
         local st = path and slotState[path]
         if not st then
             st = {}
             if path then slotState[path] = st end
         end
-        applyLayout(slot, st, x, y, w, h, zOrder)
+        if slot or st.x ~= x or st.y ~= y or st.w ~= w or st.h ~= h or st.z ~= zOrder then
+            applyLayout(slot or getCanvasSlot(box), st, x, y, w, h, zOrder)
+        elseif not hasValidDirectSlot(box) then
+            getCanvasSlot(box)
+        end
         if isNew then
             box:SetIsReadOnly(false)
             box:SetForegroundColor(palette.darkText)
@@ -1821,9 +2232,7 @@ function M.show(context, view)
             end
         end
         if hint and st.hint ~= hint then
-            pcall(function()
-                if box.SetHintText then box:SetHintText(FText(hint)) end
-            end)
+            pcall(callSetHintText, box, hint)
             st.hint = hint
         end
         if st.vis ~= 0 then
@@ -1909,21 +2318,33 @@ function M.show(context, view)
     -- Collapse unused pooled slots instead of calling ClearChildren()
     for i = borderUsed + 1, #borderPool do
         local path = borderPool[i]
-        collapseWidget(resolveChild(children, usedFastPass, path), path)
+        local st = path and slotState[path]
+        if not st or st.vis ~= 1 then
+            collapseWidget(resolveChild(children, usedFastPass, path), path)
+        end
     end
     for i = buttonUsed + 1, #buttonPool do
         local path = buttonPool[i]
-        collapseWidget(resolveChild(children, usedFastPass, path), path)
+        local st = path and slotState[path]
+        if not st or st.vis ~= 1 then
+            collapseWidget(resolveChild(children, usedFastPass, path), path)
+        end
     end
     for i = labelUsed + 1, #labelPool do
         local path = labelPool[i]
-        collapseWidget(resolveChild(children, usedFastPass, path), path)
+        local st = path and slotState[path]
+        if not st or st.vis ~= 1 then
+            collapseWidget(resolveChild(children, usedFastPass, path), path)
+        end
     end
     searchBoxActive = usedSearchBox
     if not usedSearchBox and searchBoxPath then
         searchBoxFocused = false
         searchBoxClickGraceUntil = 0
-        collapseTextBox(resolveChild(children, usedFastPass, searchBoxPath), searchBoxPath, root)
+        local st = slotState[searchBoxPath]
+        if not st or st.vis ~= 1 then
+            collapseTextBox(resolveChild(children, usedFastPass, searchBoxPath), searchBoxPath, root)
+        end
     elseif modalOverlayActive or not usedSearchBox or not currentSearchBox then
         searchBoxFocused = false
         searchBoxClickGraceUntil = 0
@@ -1938,10 +2359,14 @@ function M.show(context, view)
     end
     targetBoxActive = usedTargetBox
     if not usedTargetBox and targetBoxPath then
-        collapseTextBox(resolveChild(children, usedFastPass, targetBoxPath), targetBoxPath, root)
+        local st = slotState[targetBoxPath]
+        if not st or st.vis ~= 1 then
+            collapseTextBox(resolveChild(children, usedFastPass, targetBoxPath), targetBoxPath, root)
+        end
     end
 
     rootPath = assert(fullPath(root))
+    rootRef = root
     if opening then
         root:AddToViewport(8900)
         captureInput(context, root, true)
