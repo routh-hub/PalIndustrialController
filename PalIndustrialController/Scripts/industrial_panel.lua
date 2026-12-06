@@ -1646,7 +1646,13 @@ local function drawGoalConsole(ui, data, en)
             end
             ui.text(642, ry + 10, 222, 24, qtyText, 14, isBlocked and palette.danger or palette.accent)
 
-            drawProgressBar(ui, 66, ry + 50, 798, 8, ratio, barColor)
+            drawProgressBar(ui, 66, ry + 50, 668, 8, ratio, barColor)
+
+            local highPriority = row.priority == 1
+            local priorityKey = highPriority and "goal_priority_high"
+                or (row.priority == -1 and "goal_priority_low" or "goal_priority_normal")
+            ui.button(750, ry + 39, 114, 28, palette.button, { action = "goalCyclePriority", id = row.id },
+                i18n.t(lang, priorityKey), 12, palette.text, highPriority and palette.borderBright or palette.border)
 
             local toggleLabel = isPaused and (en and "Resume" or "启用") or (en and "Pause" or "暂停")
             local toggleFill = isPaused and palette.buttonPrimary or palette.button

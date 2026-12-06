@@ -1,5 +1,7 @@
 local M = {}
 
+local okWfMod, wfMod = pcall(require, "industrial_workforce")
+
 local suitNames = {
     [1] = "生火", [2] = "浇水", [3] = "播种", [4] = "发电",
     [5] = "手工作业", [6] = "采集", [7] = "伐木", [8] = "采矿",
@@ -226,10 +228,32 @@ local function findGathererById(snapshot, stationId)
     return nil
 end
 
+local function findRanchById(snapshot, stationId)
+    if not snapshot or not stationId then return nil end
+    for _, r in ipairs(snapshot.ranches or {}) do
+        if r.id == stationId then return r end
+    end
+    return nil
+end
+
+local function getRanchDropsFor(workforce, characterId)
+    if type(workforce) == "table" and type(workforce.ranchDropsFor) == "function" then
+        return workforce.ranchDropsFor(characterId)
+    end
+    if okWfMod and wfMod and type(wfMod.ranchDropsFor) == "function" then
+        return wfMod.ranchDropsFor(characterId)
+    end
+    return nil
+end
+
 -- Builds a deterministic live Pal dispatch plan (unassign finished/unhealthy mod-managed
--- workers first, then assign best eligible idle/unfixed workers to active stations
--- and needed resource gathering pits).
+-- workers first, then assign best eligible idle/unfixed workers to active stations,
+-- needed resource gathering pits/farms, and ranches).
 function M.canStaffGatherer(gatherer)
+    if type(gatherer) ~= "table" then return false end
+    if gatherer.kind == "farm" and (gatherer.cropState == 1 or gatherer.cropState == 3) then
+        return false
+    end
     local fixedType = gatherer.assignableFixedType
     return gatherer.isWorkable ~= false and gatherer.workState == 1 and gatherer.workGuid ~= nil
         and (fixedType == 0 or fixedType == 2) and not gatherer.energyWaiting
@@ -250,6 +274,8 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
     local conflicts = options.conflicts or {}
     local advisory = #conflicts > 0 or options.palAutoDispatch == false
     local missingMaterials = type(options.missingMaterials) == "table" and options.missingMaterials or nil
+    local stationPriorities = type(options.stationPriorities) == "table" and options.stationPriorities or nil
+    local materialPriorities = type(options.materialPriorities) == "table" and options.materialPriorities or nil
 
     local result = {
         mode = advisory and "advisory" or "active",
@@ -276,6 +302,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
     local activeManagedPals = {}
     local activeManagedStations = {}
     local activeManagedGatherers = {}
+    local activeManagedRanches = {}
     local releasedPals = {}
     local failedStationsThisTick = {}
     local confirmedStationsThisTick = {}
@@ -287,7 +314,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
             local skipRpc = false
             local st = nil
             if snapshot then
-                if entry.kind == "gather" then
+                if entry.kind == "gather" or entry.kind == "farm" then
                     st = findGathererById(snapshot, entry.stationId)
                     local stillNeeded = entry.productItem ~= nil
                         and missingMaterials ~= nil
@@ -299,12 +326,35 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                     elseif entry.workId and st.workId and st.workId ~= entry.workId then
                         releaseReason = "work_changed"
                         skipRpc = true
+                    elseif st.kind == "farm" and st.cropState == 1 then
+                        releaseReason = "gatherer_unworkable"
+                    elseif st.kind == "farm" and st.cropState == 3 then
+                        releaseReason = "farm_growing"
                     elseif st.isWorkable == false then
                         releaseReason = "gatherer_unworkable"
                     elseif st.workState ~= 1 then
                         releaseReason = "work_not_workable"
+                    elseif entry.suit and st.workSuitability and st.workSuitability ~= entry.suit then
+                        releaseReason = "suit_changed"
                     elseif st.energyWaiting == true then
                         releaseReason = "energy_waiting"
+                    elseif st.cannotApproach == true then
+                        releaseReason = "cannot_approach"
+                    end
+                elseif entry.kind == "ranch" then
+                    st = findRanchById(snapshot, entry.stationId)
+                    local stillNeeded = entry.productItem ~= nil
+                        and missingMaterials ~= nil
+                        and (missingMaterials[entry.productItem] or 0) > 0
+                    if not st then
+                        releaseReason = "station_missing"
+                    elseif not stillNeeded then
+                        releaseReason = "material_satisfied"
+                    elseif entry.workId and st.workId and st.workId ~= entry.workId then
+                        releaseReason = "work_changed"
+                        skipRpc = true
+                    elseif st.isWorkable == false or st.workState ~= 1 then
+                        releaseReason = "work_not_workable"
                     elseif st.cannotApproach == true then
                         releaseReason = "cannot_approach"
                     end
@@ -393,9 +443,12 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                     end
                 end
                 if entry.stationId then
-                    if entry.kind == "gather" then
+                    if entry.kind == "gather" or entry.kind == "farm" then
                         activeManagedGatherers[entry.stationId] = activeManagedGatherers[entry.stationId] or {}
                         activeManagedGatherers[entry.stationId][instKey] = true
+                    elseif entry.kind == "ranch" then
+                        activeManagedRanches[entry.stationId] = activeManagedRanches[entry.stationId] or {}
+                        activeManagedRanches[entry.stationId][instKey] = true
                     else
                         activeManagedStations[entry.stationId] = true
                     end
@@ -434,7 +487,11 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
     -- Build set of Pals already working on any active production station (never rip them off!)
     local busyOnActiveStation = {}
     local candidates = {}
+    local campHasBuffered = {}
     for _, st in ipairs(snapshot.stations or {}) do
+        if st.camp and (st.outputCount or 0) > 0 then
+            campHasBuffered[st.camp] = true
+        end
         if not st.idle and (st.queueCount or 0) > 0 and type(st.assignedPalIds) == "table" then
             for pid in pairs(st.assignedPalIds) do
                 busyOnActiveStation[pid] = true
@@ -458,8 +515,16 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
             candidates[#candidates + 1] = st
         end
     end
+    for _, g in ipairs(snapshot.gatherers or {}) do
+        if g.camp and (g.outputCount or 0) > 0 then
+            campHasBuffered[g.camp] = true
+        end
+    end
 
     table.sort(candidates, function(a, b)
+        local pa = (stationPriorities and type(stationPriorities[a.id]) == "number") and stationPriorities[a.id] or 0
+        local pb = (stationPriorities and type(stationPriorities[b.id]) == "number") and stationPriorities[b.id] or 0
+        if pa ~= pb then return pa > pb end
         local ca, cb = a.camp or "", b.camp or ""
         if ca ~= cb then return ca < cb end
         return (a.id or "") < (b.id or "")
@@ -469,6 +534,55 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
     local criticalInfraSuits = { [4] = true, [11] = true, [13] = true }
 
     local chosenPals = {}
+    local function isTransportCapable(pal)
+        return pal ~= nil
+            and ((pal.suitabilities and pal.suitabilities[12] or 0) > 0)
+            and not (pal.disabled and pal.disabled[12])
+    end
+
+    -- Transport Pal protection: count free healthy awake Transport-capable Pals per camp
+    -- (excluding Pals working on critical continuous infrastructure or assigned to ranches).
+    local busyOnAnyRanch = {}
+    for _, r in ipairs(snapshot.ranches or {}) do
+        if type(r.assignedPalIds) == "table" then
+            for pid in pairs(r.assignedPalIds) do
+                busyOnAnyRanch[pid] = true
+            end
+        end
+    end
+    local freeTransportCount = {}
+    for _, campId in ipairs(sortedKeys(workforce.camps)) do
+        local count = 0
+        for _, pal in ipairs(workforce.camps[campId] or {}) do
+            local instKey = pal.instKey or ((campId or "") .. "/" .. (pal.characterId or pal.name or ""))
+            local curSuit = pal.currentSuitability
+            local onCriticalInfra = curSuit ~= nil and criticalInfraSuits[curSuit] == true
+            if isTransportCapable(pal)
+                and not isUnhealthy(pal)
+                and (not pal.sleeping or isNocturnal(pal))
+                and not pal.isFixed
+                and not activeManagedPals[instKey]
+                and not busyOnActiveStation[instKey]
+                and not busyOnAnyRanch[instKey]
+                and not onCriticalInfra
+                and not releasedPals[instKey]
+                and not chosenPals[instKey] then
+                count = count + 1
+            end
+        end
+        freeTransportCount[campId] = count
+    end
+
+    local function consumeChosenPal(campId, best)
+        chosenPals[best.instKey] = true
+        if campId and isTransportCapable(best.pal) and (freeTransportCount[campId] or 0) > 0 then
+            freeTransportCount[campId] = freeTransportCount[campId] - 1
+        end
+        if not options.previewOnly and not options.deferDwell then
+            state.lastChangeAt[best.key] = now
+        end
+    end
+
     local function pickBestPal(campId, suit, excludeMap)
         local workers = workforce.camps and workforce.camps[campId] or {}
         local best = nil
@@ -478,6 +592,11 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
             local locked = pal.disabled and pal.disabled[suit]
             local curSuit = pal.currentSuitability
             local onCriticalInfra = curSuit ~= nil and criticalInfraSuits[curSuit] == true and curSuit ~= suit
+            local protectTransport = suit ~= 12
+                and campId ~= nil
+                and campHasBuffered[campId] == true
+                and isTransportCapable(pal)
+                and (freeTransportCount[campId] or 0) <= 1
             if rank > 0
                 and not locked
                 and not pal.isFixed
@@ -485,6 +604,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                 and not busyOnActiveStation[instKey]
                 and not (excludeMap and excludeMap[instKey])
                 and not onCriticalInfra
+                and not protectTransport
                 and not releasedPals[instKey]
                 and not chosenPals[instKey]
                 and (not options.requirePalIdTable or pal.palIdTable ~= nil)
@@ -505,15 +625,13 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
         return best
     end
 
+    local unstaffedCraft = {}
     for _, st in ipairs(candidates) do
         if #result.assigns >= maxPerTick then break end
         local suit = st.workSuitability
         local best = pickBestPal(st.camp, suit, st.assignedPalIds)
         if best then
-            chosenPals[best.instKey] = true
-            if not options.previewOnly and not options.deferDwell then
-                state.lastChangeAt[best.key] = now
-            end
+            consumeChosenPal(st.camp, best)
             local camp = snapshot.campById and snapshot.campById[st.camp]
             local campGuid = (camp and camp.guid) or st.campGuid
             result.assigns[#result.assigns + 1] = {
@@ -536,12 +654,103 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                 reason = ("自动派工：%s → 「%s」(Lv.%d，评分 %.0f)"):format(
                     best.pal.name or best.instKey, suitNames[suit] or "?", best.rank, best.score),
             }
+        else
+            unstaffedCraft[#unstaffedCraft + 1] = st
         end
     end
 
-    -- Step 2b (Auto-dispatch Pals to Resource Gathering Pits when raw materials are short)
+    -- Step 2a-realloc (Bottleneck reallocation): if an urgent crafting station has no free worker,
+    -- cleanly unassign a dwell-elapsed MOD-managed gatherer/farm Pal in the same camp so the next
+    -- tick can assign it to the crafting bottleneck without breaking anti-oscillation guarantees.
+    if #unstaffedCraft > 0 and #result.assigns < maxPerTick then
+        local reallocations = 0
+        local managedKeys = sortedKeys(modManaged)
+        for _, st in ipairs(unstaffedCraft) do
+            if #result.assigns + reallocations >= maxPerTick then break end
+            local suit = st.workSuitability
+            local bestRealloc = nil
+            for _, instKey in ipairs(managedKeys) do
+                if activeManagedPals[instKey] and not releasedPals[instKey] then
+                    local entry = modManaged[instKey]
+                    if type(entry) == "table"
+                        and entry.campKey == st.camp
+                        and (entry.kind == "gather" or entry.kind == "farm")
+                        and entry.assignedAt
+                        and (now - entry.assignedAt) >= dwell then
+                        local pal = palByInst[instKey]
+                        local playerReassigned = pal ~= nil and pal.isFixed
+                            and pal.fixedWorkId and entry.workId and pal.fixedWorkId ~= entry.workId
+                        local rank = pal and pal.suitabilities and pal.suitabilities[suit] or 0
+                        local dwellKey = (st.camp or "") .. "/" .. instKey
+                        local lastAt = state.lastChangeAt[dwellKey]
+                        local curSuit = pal and pal.currentSuitability
+                        local onCriticalInfra = curSuit ~= nil and criticalInfraSuits[curSuit] == true and curSuit ~= suit
+                        local blockedByTransportProtection = suit ~= 12
+                            and st.camp ~= nil
+                            and campHasBuffered[st.camp] == true
+                            and isTransportCapable(pal)
+                            and (freeTransportCount[st.camp] or 0) == 0
+                        if pal
+                            and not playerReassigned
+                            and not busyOnActiveStation[instKey]
+                            and not onCriticalInfra
+                            and not blockedByTransportProtection
+                            and (not options.requirePalIdTable or pal.palIdTable ~= nil)
+                            and not isUnhealthy(pal)
+                            and (not pal.sleeping or isNocturnal(pal))
+                            and rank > 0
+                            and not (pal.disabled and pal.disabled[suit])
+                            and (not lastAt or (now - lastAt) >= dwell) then
+                            local matPrio = (materialPriorities and entry.productItem
+                                and type(materialPriorities[entry.productItem]) == "number")
+                                and materialPriorities[entry.productItem] or 0
+                            local speed = (pal.craftSpeeds and pal.craftSpeeds[suit]) or 0
+                            local craftScore = speed + rank * 1000 + passiveBonus(pal)
+                            if not bestRealloc
+                                or matPrio < bestRealloc.matPrio
+                                or (matPrio == bestRealloc.matPrio and craftScore > bestRealloc.craftScore)
+                                or (matPrio == bestRealloc.matPrio and craftScore == bestRealloc.craftScore and instKey < bestRealloc.instKey) then
+                                bestRealloc = {
+                                    instKey = instKey,
+                                    entry = entry,
+                                    matPrio = matPrio,
+                                    craftScore = craftScore,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+            if bestRealloc then
+                local e = bestRealloc.entry
+                releasedPals[bestRealloc.instKey] = true
+                activeManagedPals[bestRealloc.instKey] = nil
+                reallocations = reallocations + 1
+                result.unassigns[#result.unassigns + 1] = {
+                    kind = e.kind,
+                    productItem = e.productItem,
+                    stationMasterId = e.stationMasterId,
+                    instKey = e.instKey or bestRealloc.instKey,
+                    campKey = e.campKey,
+                    campGuid = e.campGuid,
+                    stationId = e.stationId,
+                    workId = e.workId,
+                    workGuid = e.workGuid,
+                    palIdTable = e.palIdTable,
+                    palName = e.palName,
+                    suit = e.suit,
+                    targetStationId = st.id,
+                    targetSuit = suit,
+                    reason = "reallocated_to_bottleneck",
+                    skipRpc = false,
+                }
+            end
+        end
+    end
+
+    -- Step 2b (Auto-dispatch Pals to Resource Gathering Pits & Farms when raw materials are short)
+    local busyOnNeededGatherer = {}
     if #result.assigns < maxPerTick and missingMaterials and next(missingMaterials) ~= nil then
-        local busyOnNeededGatherer = {}
         local gatherCandidates = {}
         for _, g in ipairs(snapshot.gatherers or {}) do
             local shortage = g.productItem and missingMaterials[g.productItem] or 0
@@ -566,8 +775,12 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                     and (g.fixedWorkers or 0) < maxWorkers
                     and not (state.stationFailUntil[g.id] and now < state.stationFailUntil[g.id])
                     and not (options.disabledStations and options.disabledStations[g.id]) then
+                    local matPrio = (materialPriorities and g.productItem
+                        and type(materialPriorities[g.productItem]) == "number")
+                        and materialPriorities[g.productItem] or 0
                     gatherCandidates[#gatherCandidates + 1] = {
                         gatherer = g,
+                        priority = matPrio,
                         shortage = shortage,
                         effectiveAssigned = effectiveAssigned,
                     }
@@ -576,6 +789,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
         end
 
         table.sort(gatherCandidates, function(a, b)
+            if a.priority ~= b.priority then return a.priority > b.priority end
             if a.shortage ~= b.shortage then return a.shortage > b.shortage end
             if a.effectiveAssigned ~= b.effectiveAssigned then return a.effectiveAssigned < b.effectiveAssigned end
             local ca, cb = a.gatherer.camp or "", b.gatherer.camp or ""
@@ -589,14 +803,12 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
             local suit = g.workSuitability
             local best = pickBestPal(g.camp, suit, busyOnNeededGatherer)
             if best then
-                chosenPals[best.instKey] = true
-                if not options.previewOnly and not options.deferDwell then
-                    state.lastChangeAt[best.key] = now
-                end
+                consumeChosenPal(g.camp, best)
                 local camp = snapshot.campById and snapshot.campById[g.camp]
                 local campGuid = (camp and camp.guid) or g.campGuid
+                local assignKind = (g.kind == "farm") and "farm" or "gather"
                 result.assigns[#result.assigns + 1] = {
-                    kind = "gather",
+                    kind = assignKind,
                     productItem = g.productItem,
                     stationMasterId = g.masterId,
                     instKey = best.instKey,
@@ -615,6 +827,175 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                     assignedAt = now,
                     reason = ("缺料采掘派工：%s → 「%s」(%s, Lv.%d，评分 %.0f)"):format(
                         best.pal.name or best.instKey, suitNames[suit] or "?", g.productItem or "?", best.rank, best.score),
+                }
+            end
+        end
+    end
+
+    -- Step 2c (Auto-dispatch suit-13 Pals to Ranches when ranch-droppable materials are short)
+    if #result.assigns < maxPerTick
+        and missingMaterials and next(missingMaterials) ~= nil
+        and type(snapshot.ranches) == "table" and #snapshot.ranches > 0 then
+        local busyOnRanch = {}
+        for pid in pairs(busyOnNeededGatherer) do
+            busyOnRanch[pid] = true
+        end
+        for _, r in ipairs(snapshot.ranches) do
+            if type(r.assignedPalIds) == "table" then
+                for pid in pairs(r.assignedPalIds) do
+                    busyOnRanch[pid] = true
+                end
+            end
+        end
+
+        local function pickBestRanchPal(campId)
+            local workers = workforce.camps and workforce.camps[campId] or {}
+            local best = nil
+            for _, pal in ipairs(workers) do
+                local instKey = pal.instKey or ((campId or "") .. "/" .. (pal.characterId or pal.name or ""))
+                local rank = pal.suitabilities and pal.suitabilities[13] or 0
+                local locked = pal.disabled and pal.disabled[13]
+                local curSuit = pal.currentSuitability
+                local onCriticalInfra = curSuit ~= nil and criticalInfraSuits[curSuit] == true and curSuit ~= 13
+                local protectTransport = campId ~= nil
+                    and campHasBuffered[campId] == true
+                    and isTransportCapable(pal)
+                    and (freeTransportCount[campId] or 0) <= 1
+                if rank > 0
+                    and not locked
+                    and not pal.isFixed
+                    and not activeManagedPals[instKey]
+                    and not busyOnActiveStation[instKey]
+                    and not busyOnRanch[instKey]
+                    and not onCriticalInfra
+                    and not protectTransport
+                    and not releasedPals[instKey]
+                    and not chosenPals[instKey]
+                    and (not options.requirePalIdTable or pal.palIdTable ~= nil)
+                    and not isUnhealthy(pal)
+                    and (not pal.sleeping or isNocturnal(pal)) then
+                    local key = (campId or "") .. "/" .. instKey
+                    local lastAt = state.lastChangeAt[key]
+                    if not lastAt or (now - lastAt) >= dwell then
+                        local drops = getRanchDropsFor(workforce, pal.characterId)
+                        local matchedItem, matchedPrio, matchedShortage = nil, -1, 0
+                        if type(drops) == "table" then
+                            for _, itemId in ipairs(drops) do
+                                local shortage = missingMaterials[itemId] or 0
+                                if shortage > 0 then
+                                    local mp = (materialPriorities and type(materialPriorities[itemId]) == "number")
+                                        and materialPriorities[itemId] or 0
+                                    if not matchedItem
+                                        or mp > matchedPrio
+                                        or (mp == matchedPrio and shortage > matchedShortage)
+                                        or (mp == matchedPrio and shortage == matchedShortage and itemId < matchedItem) then
+                                        matchedItem = itemId
+                                        matchedPrio = mp
+                                        matchedShortage = shortage
+                                    end
+                                end
+                            end
+                        end
+                        if matchedItem then
+                            local speed = (pal.craftSpeeds and pal.craftSpeeds[13]) or 0
+                            local idleBonus = (curSuit == 0 or curSuit == nil) and 500 or 0
+                            local score = speed + rank * 1000 + passiveBonus(pal) + idleBonus
+                            if not best
+                                or matchedPrio > best.matchedPrio
+                                or (matchedPrio == best.matchedPrio and matchedShortage > best.matchedShortage)
+                                or (matchedPrio == best.matchedPrio and matchedShortage == best.matchedShortage and score > best.score)
+                                or (matchedPrio == best.matchedPrio and matchedShortage == best.matchedShortage and score == best.score and key < best.key) then
+                                best = {
+                                    pal = pal,
+                                    instKey = instKey,
+                                    key = key,
+                                    rank = rank,
+                                    speed = speed,
+                                    score = score,
+                                    matchedItem = matchedItem,
+                                    matchedPrio = matchedPrio,
+                                    matchedShortage = matchedShortage,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+            return best
+        end
+
+        local ranchCandidates = {}
+        for _, r in ipairs(snapshot.ranches) do
+            local fixedType = r.assignableFixedType
+            local maxWorkers = math.max(1, r.maxWorkers or 1)
+            local effectiveAssigned = r.assignedWorkers or 0
+            local managedSet = activeManagedRanches[r.id]
+            if managedSet then
+                for pid in pairs(managedSet) do
+                    if not (r.assignedPalIds and r.assignedPalIds[pid]) then
+                        effectiveAssigned = effectiveAssigned + 1
+                    end
+                end
+            end
+            if r.isWorkable ~= false
+                and r.workGuid ~= nil
+                and r.workState == 1
+                and (fixedType == 0 or fixedType == 2)
+                and not r.cannotApproach
+                and not r.energyWaiting
+                and effectiveAssigned < maxWorkers
+                and (r.fixedWorkers or 0) < maxWorkers
+                and not (state.stationFailUntil[r.id] and now < state.stationFailUntil[r.id])
+                and not (options.disabledStations and options.disabledStations[r.id]) then
+                local preview = pickBestRanchPal(r.camp)
+                if preview then
+                    ranchCandidates[#ranchCandidates + 1] = {
+                        ranch = r,
+                        priority = preview.matchedPrio,
+                        shortage = preview.matchedShortage,
+                        effectiveAssigned = effectiveAssigned,
+                    }
+                end
+            end
+        end
+
+        table.sort(ranchCandidates, function(a, b)
+            if a.priority ~= b.priority then return a.priority > b.priority end
+            if a.shortage ~= b.shortage then return a.shortage > b.shortage end
+            if a.effectiveAssigned ~= b.effectiveAssigned then return a.effectiveAssigned < b.effectiveAssigned end
+            local ca, cb = a.ranch.camp or "", b.ranch.camp or ""
+            if ca ~= cb then return ca < cb end
+            return (a.ranch.id or "") < (b.ranch.id or "")
+        end)
+
+        for _, item in ipairs(ranchCandidates) do
+            if #result.assigns >= maxPerTick then break end
+            local r = item.ranch
+            local best = pickBestRanchPal(r.camp)
+            if best then
+                consumeChosenPal(r.camp, best)
+                local camp = snapshot.campById and snapshot.campById[r.camp]
+                local campGuid = (camp and camp.guid) or r.campGuid
+                result.assigns[#result.assigns + 1] = {
+                    kind = "ranch",
+                    productItem = best.matchedItem,
+                    stationMasterId = r.masterId,
+                    instKey = best.instKey,
+                    dwellKey = best.key,
+                    campKey = r.camp,
+                    campGuid = campGuid,
+                    stationId = r.id,
+                    workId = r.workId,
+                    workGuid = r.workGuid,
+                    palIdTable = best.pal.palIdTable,
+                    palName = best.pal.name,
+                    suit = 13,
+                    rank = best.rank,
+                    speed = best.speed,
+                    score = best.score,
+                    assignedAt = now,
+                    reason = ("缺料牧场派工：%s → 「%s」(%s, Lv.%d，评分 %.0f)"):format(
+                        best.pal.name or best.instKey, suitNames[13] or "牧场", best.matchedItem or "?", best.rank, best.score),
                 }
             end
         end

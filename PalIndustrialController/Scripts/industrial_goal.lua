@@ -3,6 +3,7 @@ local M = {}
 local HEADER = "PalIndustrialGoals\t1"
 local CORRUPT_MSG = "目标配置文件损坏 · 补货已暂停"
 local BACKOFF_DELAYS = { 15, 30, 60 }
+local NEXT_PRIORITY = { [0] = 1, [1] = -1, [-1] = 0 }
 
 local function clampInt(value, minVal, maxVal, fallback)
     local n = tonumber(value)
@@ -63,10 +64,16 @@ function M.read(path, readLegacyTargets)
         for rawLine in file:lines() do
             local line = rawLine:gsub("\r$", "")
             if line ~= "" then
+                local baseLine, priorityStr = line:match("^(.-)\t(p[%-]?1)$")
+                local priority = 0
+                if priorityStr then
+                    priority = priorityStr == "p1" and 1 or -1
+                    line = baseLine
+                end
                 local campId, itemId, targetStr, enabledStr, hystStr, baseStr, batchStr, completedStr =
                     line:match("^([%w_%-%*]+)\t([%w_%-]+)\t(%d+)\t([01])\t(%d+)\t(%d+)\t(%d+)\t([01])$")
                 local isBatchRow = campId ~= nil
-                if not isBatchRow then
+                if not isBatchRow and priority == 0 then
                     campId, itemId, targetStr, enabledStr, hystStr, baseStr, batchStr =
                         line:match("^([%w_%-%*]+)\t([%w_%-]+)\t(%d+)\t([01])\t(%d+)\t(%d+)\t(%d+)$")
                     isBatchRow = campId ~= nil
@@ -109,6 +116,7 @@ function M.read(path, readLegacyTargets)
                     itemId = itemId,
                     target = target,
                     enabled = enabledStr == "1",
+                    priority = priority,
                     hysteresisPct = hyst,
                     baseStock = baseStock,
                     batchCount = batchCount,
@@ -135,6 +143,7 @@ function M.read(path, readLegacyTargets)
                         itemId = itemId,
                         target = parsedTarget,
                         enabled = true,
+                        priority = 0,
                         hysteresisPct = 0,
                     }
                 end
@@ -165,6 +174,8 @@ function M.write(path, goalList, replaceFn)
             return nil, "无效的目标数量: " .. tostring(g.target)
         end
         local hyst = clampInt(g.hysteresisPct, 0, 50, 0)
+        local priority = parseStrictInt(g.priority == nil and 0 or g.priority, -1, 1)
+        if priority == nil then return nil, "无效的目标优先级: " .. tostring(g.priority) end
         local baseStock, batchCount, completed = nil, nil, nil
         if g.batchCount ~= nil then
             batchCount = parseStrictInt(g.batchCount, 1, 1000000)
@@ -182,6 +193,7 @@ function M.write(path, goalList, replaceFn)
             itemId = g.itemId,
             target = target,
             enabled = g.enabled ~= false,
+            priority = priority,
             hysteresisPct = hyst,
             baseStock = baseStock,
             batchCount = batchCount,
@@ -191,26 +203,12 @@ function M.write(path, goalList, replaceFn)
     sortGoals(sorted)
     local lines = { HEADER }
     for _, g in ipairs(sorted) do
+        local fields = {g.campId, g.itemId, tostring(g.target), g.enabled and "1" or "0", tostring(g.hysteresisPct)}
         if g.batchCount ~= nil then
-            lines[#lines + 1] = table.concat({
-                g.campId,
-                g.itemId,
-                tostring(g.target),
-                g.enabled and "1" or "0",
-                tostring(g.hysteresisPct),
-                tostring(g.baseStock or 0),
-                tostring(g.batchCount),
-                g.completed and "1" or "0",
-            }, "\t")
-        else
-            lines[#lines + 1] = table.concat({
-                g.campId,
-                g.itemId,
-                tostring(g.target),
-                g.enabled and "1" or "0",
-                tostring(g.hysteresisPct),
-            }, "\t")
+            fields[6], fields[7], fields[8] = tostring(g.baseStock or 0), tostring(g.batchCount), g.completed and "1" or "0"
         end
+        if g.priority ~= 0 then fields[#fields + 1] = "p" .. g.priority end
+        lines[#lines + 1] = table.concat(fields, "\t")
     end
     return writer(path, lines)
 end
@@ -228,6 +226,8 @@ function M.upsert(goalList, campId, itemId, target, opts)
     if not parsedTarget then
         return false, "目标数量必须为 1..1000000 的整数"
     end
+    local priority = parseStrictInt(opts.priority, -1, 1)
+    if opts.priority ~= nil and priority == nil then return false, "目标优先级无效" end
     local parsedBatch, parsedBase = nil, nil
     if opts.batchCount ~= nil and opts.batchCount ~= false then
         parsedBatch = parseStrictInt(opts.batchCount, 1, 1000000)
@@ -246,6 +246,7 @@ function M.upsert(goalList, campId, itemId, target, opts)
             entry.id = id
             entry.campId = normCamp
             entry.target = parsedTarget
+            if priority ~= nil then entry.priority = priority end
             if opts.enabled ~= nil then
                 entry.enabled = opts.enabled ~= false
             end
@@ -273,6 +274,7 @@ function M.upsert(goalList, campId, itemId, target, opts)
         itemId = itemId,
         target = parsedTarget,
         enabled = opts.enabled ~= false,
+        priority = priority or 0,
         hysteresisPct = clampInt(opts.hysteresisPct, 0, 50, 10),
         baseStock = parsedBatch and parsedBase or nil,
         batchCount = parsedBatch,
@@ -281,6 +283,16 @@ function M.upsert(goalList, campId, itemId, target, opts)
     goalList[#goalList + 1] = entry
     sortGoals(goalList)
     return true, entry
+end
+
+function M.cyclePriority(goalList, goalId)
+    for _, goal in ipairs(goalList) do
+        if goal.id == goalId then
+            local previous = goal.priority
+            goal.priority = NEXT_PRIORITY[previous or 0]
+            return goal, previous
+        end
+    end
 end
 
 function M.remove(goalList, goalId)
@@ -317,7 +329,22 @@ function M.toLegacyTargets(goalList)
 end
 
 function M.newRuntimeState()
-    return { met = {}, failures = {}, lastExceptions = {}, goalDiagnostics = {}, stallDiagnostics = {} }
+    return { met = {}, failures = {}, lastExceptions = {}, goalDiagnostics = {}, stallDiagnostics = {}, readySkips = {} }
+end
+
+function M.recordArbitration(runtime, selectedGoalId, goalDiagnostics, sharedGoalIds)
+    local previous, skipped = runtime.readySkips or {}, {}
+    for goalId, diagnostic in pairs(goalDiagnostics) do
+        if goalId ~= selectedGoalId and not (sharedGoalIds and sharedGoalIds[goalId]) then
+            local code = diagnostic.code
+            if code == "ready" or code == "prerequisite" then
+                skipped[goalId] = (previous[goalId] or 0) + 1
+            elseif code == "queue" or code == "delivery" or code == "material" then
+                skipped[goalId] = previous[goalId]
+            end
+        end
+    end
+    runtime.readySkips = skipped
 end
 
 function M.recordFailure(runtime, key, diagnostic, now, previousAttempts)
@@ -410,6 +437,7 @@ local HEALTHY_PHASES = {
 
 local HARD_RUNTIME_FAULTS = {
     stall = true,
+    delivery_stall = true,
     energy = true,
     path = true,
     blocked = true,
@@ -538,6 +566,7 @@ function M.evaluate(snapshot, goalList, runtime, options)
             need = need,
             progress = progress,
             enabled = enabled,
+            priority = goal.priority or 0,
             hysteresisPct = hyst,
             state = state,
             exception = exc,

@@ -7,6 +7,7 @@ local recipeCache = {}
 local palLabelCache = {}
 local stationLabelCache = {}
 local missionLabelCache = {}
+local farmCropCache = {}
 local recipeCatalogByOutput
 local recipeCatalogRetryAt
 local recipeEligibilityCache = { at = 0, byPlayer = nil, map = {}, availSig = nil, availCatalog = nil, availMap = nil }
@@ -65,6 +66,42 @@ local function readInstanceIdGuid(id)
     return id.InstanceId and M.guid(id.InstanceId) or nil
 end
 
+local function callIsTransportToStorage(model)
+    return model:IsTransportToStorage()
+end
+
+local function readViewCanTransportOut(view)
+    return view.bCanTransportOut
+end
+
+local function callGetFilterOffList(container)
+    return container:GetFilterOffList()
+end
+
+local function callGetItemContainer(model)
+    return model:GetItemContainer()
+end
+
+local function callGetItemContainerModule(model)
+    return model:GetItemContainerModule()
+end
+
+local function callGetContainer(mod)
+    return mod:GetContainer()
+end
+
+local function readItemSlotArray(container)
+    return container.ItemSlotArray
+end
+
+local function callGetBaseCampIdBelongTo(model)
+    return model:GetBaseCampIdBelongTo()
+end
+
+local function callFindAllOf(className)
+    return FindAllOf and FindAllOf(className) or {}
+end
+
 function M.valid(object)
     if not object then return false end
     local ok, valid = pcall(callIsValid, object)
@@ -77,6 +114,7 @@ function M.resetCaches()
     palLabelCache = {}
     stationLabelCache = {}
     missionLabelCache = {}
+    farmCropCache = {}
     recipeCatalogByOutput = nil
     recipeCatalogRetryAt = nil
     recipeEligibilityCache = { at = 0, byPlayer = nil, map = {}, availSig = nil, availCatalog = nil, availMap = nil }
@@ -314,6 +352,10 @@ local function readSlot(slot)
     return item, amount
 end
 
+local function readSlotAt(slots, i)
+    return readSlot(slots[i])
+end
+
 local function addStock(stock, item, amount)
     if item then stock[item] = (stock[item] or 0) + amount end
 end
@@ -324,12 +366,13 @@ local function registeredCamp(context, model, camps)
     if not camp then return end
     local id = model:GetInstanceId()
     local key = M.guid(id)
-    if not key or not M.valid(context.mapManager:FindConcreteModel(id)) then return end
+    local registered = key and context.mapManager:FindConcreteModel(id)
+    if not M.valid(registered) then return end
     local parent = context.mapManager:FindModel(model:GetModelInstanceId())
     if not M.valid(parent) then return end
     local process = parent.BuildProcess
     if M.valid(process) and not process:IsCompleted() then return end
-    return camp, key, parent
+    return camp, key, parent, registered
 end
 
 local function readContainerPreview(container)
@@ -406,6 +449,9 @@ end
 local function inferSuitabilityFromMaster(masterId)
     if not masterId then return nil end
     local lower = masterId:lower()
+    if lower:find("farmblock", 1, true) or lower:find("monsterfarm", 1, true) then
+        return nil
+    end
     if lower:find("cool", 1, true) or lower:find("fridge", 1, true) or lower:find("icebox", 1, true)
         or lower:find("icecrusher", 1, true) then
         return 11 -- EPalWorkSuitability::Cool
@@ -706,6 +752,12 @@ local function finalizeStation(model, parent, station, camp, snapshot, facilitie
     station.outputItem, station.outputCount = item, amount
     station.activeRecipe = current and current.id
     station.idle = remaining == 0 and amount == 0 and current == nil
+    local canTransportOut = false
+    if model.IsTransportToStorage then
+        local okTransport, valTransport = pcall(callIsTransportToStorage, model)
+        canTransportOut = okTransport and valTransport == true
+    end
+    station.canTransportOut = canTransportOut
     readStationRuntime(model, parent, station)
     snapshot.stations[#snapshot.stations + 1] = station
     snapshot.stationIds[station.id] = station
@@ -809,47 +861,272 @@ local function readStations(context, camps, snapshot, timings)
     timings.availMs = math.max(0, (os.clock() - tAvail) * 1000)
 end
 
--- Reads registered resource gathering pits (PalMapObjectProductItemModel).
--- Verified in CXXHeaderDump/Pal.hpp: bIsWorkable, ProductItemId, GetProductItemId().
-local function readGatherers(context, camps, snapshot)
-    local okList, models = pcall(function()
-        return FindAllOf and FindAllOf("PalMapObjectProductItemModel") or {}
+local function readModelOutputContainer(model)
+    local container = nil
+    if model.GetItemContainer then
+        local okC, c = pcall(callGetItemContainer, model)
+        if okC and M.valid(c) then container = c end
+    end
+    if not container and model.GetItemContainerModule then
+        local okM, mod = pcall(callGetItemContainerModule, model)
+        if okM and M.valid(mod) and mod.GetContainer then
+            local okC2, c2 = pcall(callGetContainer, mod)
+            if okC2 and M.valid(c2) then container = c2 end
+        end
+    end
+    if not M.valid(container) then
+        return false, nil, 0
+    end
+    local outItem, outCount = nil, 0
+    local okSlots, slots = pcall(readItemSlotArray, container)
+    if okSlots and slots then
+        local okLen, size = pcall(readLength, slots)
+        if okLen and type(size) == "number" and size > 0 and size <= 4096 then
+            for i = 1, size do
+                local okS, sItem, sAmount = pcall(readSlotAt, slots, i)
+                if okS and sItem and sAmount > 0 then
+                    if not outItem then
+                        outItem = sItem
+                        outCount = sAmount
+                    elseif sItem == outItem then
+                        outCount = outCount + sAmount
+                    end
+                end
+            end
+        end
+    end
+    return true, outItem, outCount
+end
+
+-- Reads registered resource gathering pits (PalMapObjectProductItemModel & PalMapObjectMultiProductModel).
+-- Verified in CXXHeaderDump/Pal.hpp:28836-28856 & 28489-28520.
+local function readGatherers(context, camps, snapshot, omitModel)
+    local seen = {}
+    for i = 1, #snapshot.gatherers do
+        local g = snapshot.gatherers[i]
+        if g and g.id then seen[g.id] = true end
+    end
+
+    local okList, models = pcall(callFindAllOf, "PalMapObjectProductItemModel")
+    if okList and type(models) == "table" then
+        for _, model in ipairs(models) do
+            local okReg, camp, id, parent = pcall(registeredCamp, context, model, camps)
+            if okReg and camp and id and not seen[id] then
+                seen[id] = true
+                local productItem = nil
+                pcall(function()
+                    if model.GetProductItemId then
+                        productItem = M.name(model:GetProductItemId())
+                    end
+                    if not productItem and model.ProductItemId then
+                        productItem = M.name(model.ProductItemId)
+                    end
+                end)
+                local isWorkable = false
+                pcall(function()
+                    isWorkable = model.bIsWorkable == true
+                end)
+                local hasContainer, outItem, outCount = readModelOutputContainer(model)
+                local gatherer = {
+                    id = id,
+                    camp = camp.id,
+                    campGuid = camp.guid,
+                    kind = "gatherer",
+                    productItem = productItem,
+                    isWorkable = isWorkable,
+                    hasContainer = hasContainer,
+                    outputItem = outItem,
+                    outputCount = outCount,
+                }
+                readStationRuntime(model, parent, gatherer)
+                if not gatherer.workSuitability then
+                    gatherer.workSuitability = inferSuitabilityFromProduct(productItem)
+                end
+                gatherer.model = (not omitModel) and model or nil
+                snapshot.gatherers[#snapshot.gatherers + 1] = gatherer
+            end
+        end
+    end
+
+    local okMulti, multiModels = pcall(callFindAllOf, "PalMapObjectMultiProductModel")
+    if okMulti and type(multiModels) == "table" then
+        for _, model in ipairs(multiModels) do
+            local okReg, camp, id, parent = pcall(registeredCamp, context, model, camps)
+            if okReg and camp and id and not seen[id] then
+                seen[id] = true
+                local productItem = nil
+                pcall(function()
+                    if model.GetCurrentProductId then
+                        productItem = M.name(model:GetCurrentProductId())
+                    end
+                    if not productItem and model.CurrentProductId then
+                        productItem = M.name(model.CurrentProductId)
+                    end
+                end)
+                local isWorkable = false
+                pcall(function()
+                    isWorkable = model.bIsWorkable == true
+                end)
+                local hasContainer, outItem, outCount = readModelOutputContainer(model)
+                local gatherer = {
+                    id = id,
+                    camp = camp.id,
+                    campGuid = camp.guid,
+                    kind = "multi_product",
+                    productItem = productItem,
+                    isWorkable = isWorkable,
+                    hasContainer = hasContainer,
+                    outputItem = outItem,
+                    outputCount = outCount,
+                }
+                readStationRuntime(model, parent, gatherer)
+                if not gatherer.workSuitability then
+                    gatherer.workSuitability = inferSuitabilityFromProduct(productItem)
+                end
+                gatherer.model = (not omitModel) and model or nil
+                snapshot.gatherers[#snapshot.gatherers + 1] = gatherer
+            end
+        end
+    end
+
+    table.sort(snapshot.gatherers, function(a, b) return a.id < b.id end)
+end
+
+-- Maps FarmBlock crop data row id -> harvested item id via UPalMasterDataTablesUtility:GetFarmCropDataTableAccess.
+-- Verified in CXXHeaderDump/Pal.hpp:5130, 29443, 29735.
+local function resolveFarmCropItem(context, cropDataId)
+    if not cropDataId then return nil end
+    local cached = farmCropCache[cropDataId]
+    if cached ~= nil then return cached end
+    local ok, item = pcall(function()
+        local utility = findScript("/Script/Pal.Default__PalMasterDataTablesUtility")
+        if not utility or (utility.IsValid and not M.valid(utility)) or not utility.GetFarmCropDataTableAccess then return nil end
+        local access = utility:GetFarmCropDataTableAccess(context.pc)
+        if not M.valid(access) or not access.BP_FindRow then return nil end
+        local out = {}
+        local row = access:BP_FindRow(FName(cropDataId), out)
+        if not row or out.bResult == false then return nil end
+        return row.CropItemId and M.name(row.CropItemId) or nil
     end)
+    if ok and item then
+        farmCropCache[cropDataId] = item
+        return item
+    end
+    return cropDataId
+end
+
+-- Reads registered plantations / crop plots (PalMapObjectFarmBlockV2Model, including FarmBlockRecipeModel).
+-- Verified in CXXHeaderDump/Pal.hpp:27169-27190 & Pal_enums.hpp:1740 (1=NoSelect, 2=Watered, 3=Growup, 4=Harvestable, 5=Seeding).
+local function readFarms(context, camps, snapshot)
+    local okList, models = pcall(callFindAllOf, "PalMapObjectFarmBlockV2Model")
+    if not okList or type(models) ~= "table" then return end
+    local seen = {}
+    for i = 1, #snapshot.gatherers do
+        local g = snapshot.gatherers[i]
+        if g and g.id then seen[g.id] = true end
+    end
+    local added = false
+    for _, model in ipairs(models) do
+        local okReg, camp, id, parent = pcall(registeredCamp, context, model, camps)
+        if okReg and camp and id and not seen[id] then
+            seen[id] = true
+            local cropDataId = nil
+            pcall(function()
+                if model.GetCurrentCropDataId then
+                    cropDataId = M.name(model:GetCurrentCropDataId())
+                end
+                if not cropDataId and model.CurrentCropDataId then
+                    cropDataId = M.name(model.CurrentCropDataId)
+                end
+            end)
+            local stateVal = 0
+            pcall(function()
+                local s = (model.GetCurrentState and model:GetCurrentState()) or model.CurrentState
+                if type(s) == "number" then stateVal = s end
+            end)
+            local productItem = resolveFarmCropItem(context, cropDataId)
+            local farm = {
+                id = id,
+                camp = camp.id,
+                campGuid = camp.guid,
+                kind = "farm",
+                productItem = productItem,
+                cropDataId = cropDataId,
+                cropState = stateVal,
+                isWorkable = (stateVal ~= 1 and productItem ~= nil),
+                model = nil,
+            }
+            readStationRuntime(model, parent, farm)
+            if not farm.workSuitability then
+                if stateVal == 5 then
+                    farm.workSuitability = 3 -- EPalWorkSuitability::Seeding
+                elseif stateVal == 2 then
+                    farm.workSuitability = 2 -- EPalWorkSuitability::Watering
+                elseif stateVal == 4 then
+                    farm.workSuitability = 6 -- EPalWorkSuitability::Collection (Gathering)
+                end
+            end
+            snapshot.gatherers[#snapshot.gatherers + 1] = farm
+            added = true
+        end
+    end
+    if added then
+        table.sort(snapshot.gatherers, function(a, b) return a.id < b.id end)
+    end
+end
+
+-- Reads registered ranches (PalMapObjectMonsterFarmModel) and active assigned Pal drop items.
+-- Verified in CXXHeaderDump/Pal.hpp:28439, 38732-38740, 7977-7982.
+local function readRanches(context, camps, snapshot)
+    local okList, models = pcall(callFindAllOf, "PalMapObjectMonsterFarmModel")
     if not okList or type(models) ~= "table" then return end
     local seen = {}
     for _, model in ipairs(models) do
         local okReg, camp, id, parent = pcall(registeredCamp, context, model, camps)
         if okReg and camp and id and not seen[id] then
             seen[id] = true
-            local productItem = nil
-            pcall(function()
-                if model.GetProductItemId then
-                    productItem = M.name(model:GetProductItemId())
-                end
-                if not productItem and model.ProductItemId then
-                    productItem = M.name(model.ProductItemId)
-                end
-            end)
-            local isWorkable = false
-            pcall(function()
-                isWorkable = model.bIsWorkable == true
-            end)
-            local gatherer = {
+            local producedItems, producedList = {}, {}
+            local ranch = {
                 id = id,
                 camp = camp.id,
                 campGuid = camp.guid,
-                productItem = productItem,
-                isWorkable = isWorkable,
+                kind = "ranch",
+                producedItems = producedItems,
+                producedList = producedList,
+                model = nil,
             }
-            readStationRuntime(model, parent, gatherer)
-            if not gatherer.workSuitability then
-                gatherer.workSuitability = inferSuitabilityFromProduct(productItem)
-            end
-            gatherer.model = nil
-            snapshot.gatherers[#snapshot.gatherers + 1] = gatherer
+            readStationRuntime(model, parent, ranch)
+            ranch.workSuitability = ranch.workSuitability or 13 -- EPalWorkSuitability::MonsterFarm
+            pcall(function()
+                if not model.GetWorkeeModule then return end
+                local workee = model:GetWorkeeModule()
+                if not M.valid(workee) then return end
+                local work = workee:GetWork()
+                if not M.valid(work) then return end
+                local repArr = work.AssignRepInfoArray
+                local items = repArr and repArr.Items
+                if not items then return end
+                local count = math.min(#items, 16)
+                for i = 1, count do
+                    pcall(function()
+                        local elem = unwrapWorkItem(items[i])
+                        local wa = elem and elem.WorkAssign
+                        if M.valid(wa) and (not wa.IsAssigned or wa:IsAssigned() == true) then
+                            local spawnInfo = wa.SpawnItemInfoPerAction
+                            local itemId = spawnInfo and spawnInfo.StaticItemId and M.name(spawnInfo.StaticItemId)
+                            if itemId and not producedItems[itemId] then
+                                producedItems[itemId] = true
+                                producedList[#producedList + 1] = itemId
+                            end
+                        end
+                    end)
+                end
+            end)
+            table.sort(producedList)
+            snapshot.ranches[#snapshot.ranches + 1] = ranch
         end
     end
-    table.sort(snapshot.gatherers, function(a, b) return a.id < b.id end)
+    table.sort(snapshot.ranches, function(a, b) return a.id < b.id end)
 end
 
 -- Lightweight expedition station scan (PalMapObjectCharacterTeamMissionModel).
@@ -1122,7 +1399,7 @@ local function newEmptySnapshot()
     }
     local snapshot = {
         camps = {}, campById = {}, stock = {}, storage = {}, stations = {}, stationIds = {},
-        gatherers = {}, expeditions = {}, recipes = {}, chests = 0,
+        gatherers = {}, ranches = {}, expeditions = {}, recipes = {}, chests = 0,
         queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {}, manualReview = {},
         timings = timings,
     }
@@ -1179,7 +1456,9 @@ function M.snapshot(context)
     finalizeCampStorage(snapshot)
     readStations(context, camps, snapshot, timings)
     local tGath = os.clock()
-    readGatherers(context, camps, snapshot)
+    readGatherers(context, camps, snapshot, false)
+    readFarms(context, camps, snapshot)
+    readRanches(context, camps, snapshot)
     timings.gatherersMs = math.max(0, (os.clock() - tGath) * 1000)
     local tExp = os.clock()
     readExpeditions(context, camps, snapshot, false)
@@ -1606,7 +1885,9 @@ function M.createPreviewStepper(context)
 
             elseif phase == "gatherers" then
                 local t0 = os.clock()
-                readGatherers(liveContext, camps, snapshot)
+                readGatherers(liveContext, camps, snapshot, true)
+                readFarms(liveContext, camps, snapshot)
+                readRanches(liveContext, camps, snapshot)
                 timings.gatherersMs = math.max(0, (os.clock() - t0) * 1000)
                 phase = "expeditions"
                 if (os.clock() - sliceStart) >= budgetSec then return false, nil end
@@ -1819,8 +2100,13 @@ function M.invalidateRecipeEligibility()
     end
 end
 
-local function prepareOrder(context, station, recipe, batches)
-    local factory = station.model
+local function hasRemoteAuthority(context)
+    if not M.valid(context.pc) then return false end
+    local ok, authority = pcall(function() return context.pc:HasAuthority() end)
+    return ok and authority == true
+end
+
+local function prepareOrder(context, factory, recipe, batches)
     local convertClass = findScript("/Script/Pal.PalUIConvertItemModel")
     local view = StaticConstructObject(convertClass, context.pc)
     if not M.valid(view) then return nil, "无法创建生产请求" end
@@ -1833,7 +2119,7 @@ local function prepareOrder(context, station, recipe, batches)
         local okMax, maxProd = pcall(function() return settings:CalcMaxProductableNum() end)
         if okMax and type(maxProd) == "number" then
             if maxProd <= 0 then
-                return nil, "原版判定缺少材料", "material"
+                return nil, "原版判定缺少材料", "material", nil, "maxProd=" .. tostring(maxProd)
             end
             actualBatches = math.min(actualBatches, math.floor(maxProd))
         end
@@ -1842,19 +2128,148 @@ local function prepareOrder(context, station, recipe, batches)
     local accepted = settings:GetProductNum()
     if M.name(settings:GetRecipeId()) ~= recipe.id
         or type(accepted) ~= "number" or accepted < 1 or accepted > actualBatches or accepted ~= math.floor(accepted) then
-        return nil, "原版面板无法接受该批量"
+        return nil, "原版面板无法接受该批量", nil, nil,
+            ("accepted=%s req=%s"):format(tostring(accepted), tostring(actualBatches))
     end
     actualBatches = accepted
     local result = view:CanStartProduction()
     if result ~= 0 then
-        local reasons = { [1] = { "配方不可用", "recipe" }, [2] = { "设备脱离加载范围", "access" },
+        local reasons = { [1] = { "配方不可用", "recipe" }, [2] = { "原版找不到生产设备实体", "access" },
             [3] = { "能源模块不可用", "energy" }, [4] = { "原版判定缺少材料", "material" },
             [5] = { "能源不足", "energy" } }
         local reason = reasons[result]
-        if reason then return nil, reason[1], reason[2] end
-        return nil, "原版生产校验返回 " .. tostring(result), "unknown"
+        local detail = ("canStart=%s batches=%s"):format(tostring(result), tostring(actualBatches))
+        if reason then return nil, reason[1], reason[2], nil, detail end
+        return nil, "原版生产校验返回 " .. tostring(result), "unknown", nil, detail
     end
-    return view, nil, nil, actualBatches
+    return view, nil, nil, actualBatches, nil
+end
+
+local function allowsRemote(options)
+    if not options then return false end
+    if options.remoteDispatch ~= nil then return options.remoteDispatch == true end
+    return options.experimentalRemoteDispatch == true
+end
+
+local function readRawGuid(value)
+    if not value then return nil end
+    local ok, a, b, c, d = pcall(readGuidFields, value)
+    if not ok or type(a) ~= "number" or type(b) ~= "number"
+        or type(c) ~= "number" or type(d) ~= "number" then
+        return nil
+    end
+    return { A = a, B = b, C = c, D = d }
+end
+
+local function guidsEqual(a, b)
+    if not a or not b then return false end
+    return a.A == b.A and a.B == b.B and a.C == b.C and a.D == b.D
+end
+
+local function verifyInsideBaseCampGuid(comp, expected)
+    if not M.valid(comp) then return false end
+    local okProp, propVal = pcall(function() return comp.NowInsideBaseCampID end)
+    if not okProp or not guidsEqual(readRawGuid(propVal), expected) then
+        return false
+    end
+    local okHasFn, hasFn = pcall(function() return comp.GetInsideBaseCampID ~= nil end)
+    if not okHasFn then return false end
+    if hasFn then
+        local okFn, fnVal = pcall(function() return comp:GetInsideBaseCampID() end)
+        if not okFn or not guidsEqual(readRawGuid(fnVal), expected) then
+            return false
+        end
+    end
+    return true
+end
+
+local function writeInsideBaseCampGuid(comp, guidTbl)
+    if not M.valid(comp) or not guidTbl then return false end
+    local okProp, prop = pcall(function() return comp.NowInsideBaseCampID end)
+    if okProp and prop ~= nil then
+        local okMut = pcall(function()
+            prop.A = guidTbl.A
+            prop.B = guidTbl.B
+            prop.C = guidTbl.C
+            prop.D = guidTbl.D
+        end)
+        if okMut and verifyInsideBaseCampGuid(comp, guidTbl) then
+            return true
+        end
+    end
+    local okAssign = pcall(function()
+        comp.NowInsideBaseCampID = { A = guidTbl.A, B = guidTbl.B, C = guidTbl.C, D = guidTbl.D }
+    end)
+    if okAssign and verifyInsideBaseCampGuid(comp, guidTbl) then
+        return true
+    end
+    return false
+end
+
+-- Resolves UPalInsideBaseCampCheckComponent from APalPlayerCharacter (Pal.hpp:12650, 25124).
+-- Falls back to UPalUtility::GetPlayerCharacter (Pal.hpp:38067) / GetDefaultPlayerCharacter
+-- (Pal.hpp:13114) when the player is riding a Pal.
+local function resolveInsideBaseCampComponent(context)
+    if not context then return nil end
+    if M.valid(context.pawn) then
+        local okComp, comp = pcall(function() return context.pawn.InsideBaseCampCheckComponent end)
+        if okComp and M.valid(comp) then return comp end
+    end
+    if M.valid(context.pc) then
+        local okDef, defChar = pcall(function()
+            return context.pc.GetDefaultPlayerCharacter and context.pc:GetDefaultPlayerCharacter() or nil
+        end)
+        if okDef and M.valid(defChar) then
+            local okComp, comp = pcall(function() return defChar.InsideBaseCampCheckComponent end)
+            if okComp and M.valid(comp) then return comp end
+        end
+        local okUtil, utility = pcall(findScript, "/Script/Pal.Default__PalUtility")
+        if okUtil and M.valid(utility) then
+            local okChar, playerChar = pcall(function()
+                return utility.GetPlayerCharacter and utility:GetPlayerCharacter(context.pc) or nil
+            end)
+            if okChar and M.valid(playerChar) then
+                local okComp, comp = pcall(function() return playerChar.InsideBaseCampCheckComponent end)
+                if okComp and M.valid(comp) then return comp end
+            end
+        end
+    end
+    return nil
+end
+
+-- Temporarily scopes UPalInsideBaseCampCheckComponent::NowInsideBaseCampID (Pal.hpp:25130)
+-- to the target factory's base camp during synchronous remote order validation & submission
+-- on singleplayer/host authority, without firing enter/leave delegates or moving the player.
+-- Returns (restoreFn, scoped, hasComponent).
+local function acquireTargetBaseCampScope(context, targetGuidRaw)
+    local targetTbl = readRawGuid(targetGuidRaw)
+    if not targetTbl or not M.guid(targetTbl) then
+        return nil, false, false
+    end
+    local comp = resolveInsideBaseCampComponent(context)
+    if not M.valid(comp) then
+        return nil, false, false
+    end
+    local okCur, curVal = pcall(function() return comp.NowInsideBaseCampID end)
+    local savedTbl = okCur and readRawGuid(curVal) or nil
+    if not savedTbl then
+        return nil, false, true
+    end
+    if guidsEqual(savedTbl, targetTbl) then
+        return nil, true, true
+    end
+    local okWrite, wrote = pcall(writeInsideBaseCampGuid, comp, targetTbl)
+    if not okWrite or not wrote then
+        pcall(writeInsideBaseCampGuid, comp, savedTbl)
+        return nil, false, true
+    end
+    local restored = false
+    local function restore()
+        if restored then return end
+        restored = true
+        pcall(writeInsideBaseCampGuid, comp, savedTbl)
+    end
+    return restore, true, true
 end
 
 function M.startOrder(context, station, recipe, batches, beforeRequest, options)
@@ -1864,48 +2279,209 @@ function M.startOrder(context, station, recipe, batches, beforeRequest, options)
     end
     local remote = context.currentCamp ~= station.camp
     if remote then
-        if not (options and options.experimentalRemoteDispatch == true) then
-            return nil, "等待进入生产据点"
+        if not allowsRemote(options) then
+            return nil, "等待进入生产据点", "access"
         end
-        if context.pc and context.pc.HasAuthority then
-            local okAuth, hasAuth = pcall(function() return context.pc:HasAuthority() end)
-            if not okAuth or hasAuth ~= true then
-                return nil, "远程下单仅限单人或房主权威端", "access"
-            end
+        if not hasRemoteAuthority(context) then
+            return nil, "远程下单仅限单人或房主权威端", "access"
         end
+        local ok, camp, liveId, _, registered = pcall(registeredCamp, context, factory, { [station.camp] = station })
+        if not ok or not camp or liveId ~= station.id then
+            return nil, "远程设备已变动或未同步", "access"
+        end
+        local parentId = M.guid(factory:GetModelInstanceId())
+        if registered.bDisposed or M.guid(registered:GetInstanceId()) ~= station.id
+            or not parentId or M.guid(registered:GetModelInstanceId()) ~= parentId then
+            return nil, "远程设备已变动或未同步", "access"
+        end
+        factory = registered
     end
-    if M.guid(factory:GetBaseCampIdBelongTo()) ~= station.camp then return nil, "设备已移动" end
+    local targetCampGuidRaw = factory:GetBaseCampIdBelongTo()
+    if M.guid(targetCampGuidRaw) ~= station.camp then return nil, "设备已移动" end
     local output = factory:GetProductSlot()
     if M.name(factory:GetCurrentRecipeId()) or factory:GetRemainCreateNum() ~= 0
         or (M.valid(output) and output.StackCount ~= 0) then return nil, "设备已接单", "queue" end
-    local view, why, code, actualBatches
+
+    local restoreScope, scoped, hasComp = nil, false, false
     if remote then
-        local prepOk
-        prepOk, view, why, code, actualBatches = pcall(prepareOrder, context, station, recipe, batches)
-        if not prepOk then return nil, "远程设备校验失败: " .. tostring(view), "access" end
-    else
-        view, why, code, actualBatches = prepareOrder(context, station, recipe, batches)
+        restoreScope, scoped, hasComp = acquireTargetBaseCampScope(context, targetCampGuidRaw)
+        if not scoped and (hasComp or M.valid(context.pawn)) then
+            return nil, "无法切换远程据点仓库上下文", "access",
+                ("hasComp=%s pawnValid=%s"):format(tostring(hasComp), tostring(M.valid(context.pawn)))
+        end
     end
-    if not view then return nil, why, code end
-    beforeRequest(actualBatches or batches)
-    if not factory:IsTransportToStorage() then
-        view:UpdateProductSetting_TransportToStorage(true)
+
+    local function runOrder()
+        local view, why, code, actualBatches, detail
+        if remote then
+            local prepOk
+            prepOk, view, why, code, actualBatches, detail = pcall(prepareOrder, context, factory, recipe, batches)
+            if not prepOk then return nil, "远程设备校验失败: " .. tostring(view), "access" end
+        else
+            view, why, code, actualBatches, detail = prepareOrder(context, factory, recipe, batches)
+        end
+        if not view then
+            local fullDetail = remote
+                and (("scoped=%s hasComp=%s %s"):format(tostring(scoped), tostring(hasComp), tostring(detail or "")))
+                or detail
+            return nil, why, code, fullDetail
+        end
+        beforeRequest(actualBatches or batches)
+        local transportEnabled = false
+        if factory.IsTransportToStorage then
+            local okT, valT = pcall(callIsTransportToStorage, factory)
+            transportEnabled = okT and valT == true
+        end
+        local okViewT, viewFlag = pcall(readViewCanTransportOut, view)
+        local viewTransportOff = okViewT and viewFlag == false
+        if view.UpdateProductSetting_TransportToStorage and (not transportEnabled or viewTransportOff) then
+            pcall(function() view:UpdateProductSetting_TransportToStorage(true) end)
+        end
+        view:StartProduction()
+        return M.name(factory:GetCurrentRecipeId()) == recipe.id and factory:GetRemainCreateNum() > 0,
+            "已提交原版订单，等待设备确认"
     end
-    view:StartProduction()
-    return M.name(factory:GetCurrentRecipeId()) == recipe.id and factory:GetRemainCreateNum() > 0,
-        "已提交原版订单，等待设备确认"
+
+    local okRun, r1, r2, r3, r4 = pcall(runOrder)
+    if restoreScope then
+        pcall(restoreScope)
+    end
+    if not okRun then
+        error(r1, 0)
+    end
+    return r1, r2, r3, r4
 end
 
-local function destinationSlot(container, item)
+-- Safely cancels an active MOD-submitted crafting order on a registered ConvertItemModel
+-- using UPalMapObjectConvertItemModel::Cancel_ServerInternal(int32 RequestPlayerId) (Pal.hpp:26894).
+-- Works for both local and remote loaded guild bases on singleplayer/host authority.
+function M.cancelOrder(context, stationId, expectedRecipeId, campId)
+    if type(context) ~= "table" or not stationId or not campId then
+        return false, "取消参数不完整"
+    end
+    if not hasRemoteAuthority(context) then
+        return false, "取消生产仅限单人或房主权威端"
+    end
+    if not M.valid(context.playerState) then
+        return false, "玩家状态未就绪"
+    end
+    local playerId = nil
+    pcall(function()
+        playerId = (context.playerState.GetPlayerId and context.playerState:GetPlayerId())
+            or context.playerState.PlayerId
+    end)
+    if type(playerId) ~= "number" then
+        return false, "无法获取玩家网络 ID"
+    end
+    local okList, models = pcall(callFindAllOf, "PalMapObjectConvertItemModel")
+    if not okList or type(models) ~= "table" then
+        return false, "无法读取生产设备列表"
+    end
+    local campMap = { [campId] = { id = campId } }
+    local targetModel = nil
+    for _, model in ipairs(models) do
+        local okReg, camp, liveId, _, registered = pcall(registeredCamp, context, model, campMap)
+        if okReg and camp and liveId == stationId then
+            local candidate = (registered and M.valid(registered)) and registered or model
+            if M.valid(candidate) and not candidate.bDisposed then
+                local okBc, belCamp = pcall(callGetBaseCampIdBelongTo, candidate)
+                if okBc and M.guid(belCamp) == campId then
+                    targetModel = candidate
+                    break
+                end
+            end
+        end
+    end
+    if not M.valid(targetModel) then
+        return false, "目标生产设备已变动或未同步"
+    end
+    local okCur, curRecipe, remain = pcall(function()
+        return M.name(targetModel:GetCurrentRecipeId()), targetModel:GetRemainCreateNum()
+    end)
+    if not okCur then
+        return false, "无法读取设备当前订单"
+    end
+    if curRecipe == nil and (type(remain) ~= "number" or remain == 0) then
+        return true, "already_finished"
+    end
+    if expectedRecipeId and curRecipe ~= expectedRecipeId then
+        return false, "设备当前配方已变化，跳过取消"
+    end
+    if type(remain) == "number" and remain <= 0 then
+        return true, "already_finished"
+    end
+    if not targetModel.Cancel_ServerInternal then
+        return false, "原版取消生产接口不可用"
+    end
+    local okCancel, errCancel = pcall(function()
+        targetModel:Cancel_ServerInternal(playerId)
+    end)
+    if not okCancel then
+        return false, "原版取消生产失败: " .. tostring(errCancel)
+    end
+    local okAfter, afterRecipe, afterRemain = pcall(function()
+        return M.name(targetModel:GetCurrentRecipeId()), targetModel:GetRemainCreateNum()
+    end)
+    if okAfter and afterRecipe == nil and (type(afterRemain) ~= "number" or afterRemain == 0) then
+        return true, "cancelled"
+    end
+    return false, "原版设备未确认取消"
+end
+
+-- Ranks a chest container for receiving `item`:
+--   3 = already has a non-max stack of `item` (guaranteed filter-compatible & clean stacking)
+--   2 = has an empty slot and unfiltered (GetFilterOffList absent or empty)
+--   1 = has an empty slot but has filter entries (fallback)
+--   0 = cannot accept (full)
+-- Verified in CXXHeaderDump/Pal.hpp:25438 (UPalItemContainer::GetFilterOffList).
+local function containerAcceptRank(container, item)
     local slots = container.ItemSlotArray
-    local empty
+    if not slots then return 0 end
+    local empty = false
     for i = 1, #slots do
         local slot = slots[i]
         local existing, amount = readSlot(slot)
-        if amount == 0 then empty = true end
-        if existing == item and not slot:IsMaxStack() then return true end
+        if amount == 0 then
+            empty = true
+        elseif existing == item and not slot:IsMaxStack() then
+            return 3
+        end
     end
-    return empty
+    if not empty then return 0 end
+    if container.GetFilterOffList then
+        local ok, offList = pcall(callGetFilterOffList, container)
+        if ok and offList then
+            local okLen, len = pcall(readLength, offList)
+            if okLen and type(len) == "number" and len > 0 then
+                return 1
+            end
+        end
+    end
+    return 2
+end
+
+local function destinationSlot(container, item)
+    return containerAcceptRank(container, item) > 0
+end
+
+local function rankedContainers(containers, item, remote)
+    local candidates = {}
+    if not containers then return candidates end
+    for idx = 1, #containers do
+        local into = containers[idx]
+        local validInto = into ~= nil and ((remote and M.valid(into)) or (not remote and (into.IsValid == nil or M.valid(into))))
+        if validInto then
+            local okRank, rank = pcall(containerAcceptRank, into, item)
+            if okRank and type(rank) == "number" and rank > 0 then
+                candidates[#candidates + 1] = { container = into, rank = rank, idx = idx }
+            end
+        end
+    end
+    table.sort(candidates, function(a, b)
+        if a.rank ~= b.rank then return a.rank > b.rank end
+        return a.idx < b.idx
+    end)
+    return candidates
 end
 
 function M.move(context, snapshot, request, beforeRequest, options)
@@ -1916,14 +2492,11 @@ function M.move(context, snapshot, request, beforeRequest, options)
     end
     local remote = context.currentCamp ~= destination.id
     if remote then
-        if not (options and options.experimentalRemoteDispatch == true) then
+        if not allowsRemote(options) then
             return nil, "等待进入调拨目标据点", "access"
         end
-        if context.pc and context.pc.HasAuthority then
-            local okAuth, hasAuth = pcall(function() return context.pc:HasAuthority() end)
-            if not okAuth or hasAuth ~= true then
-                return nil, "远程调拨仅限单人或房主权威端", "access"
-            end
+        if not hasRemoteAuthority(context) then
+            return nil, "远程调拨仅限单人或房主权威端", "access"
         end
     end
     local item = FName(request.item)
@@ -1939,21 +2512,21 @@ function M.move(context, snapshot, request, beforeRequest, options)
                 local slot = slots[i]
                 local id, available = readSlot(slot)
                 if id == request.item then
-                    for _, into in ipairs(destination.containers) do
-                        if (not remote or M.valid(into)) and destinationSlot(into, request.item) then
-                            local beforeSource = from:GetItemStackCount64(item)
-                            local beforeDestination = into:GetItemStackCount64(item)
-                            local amount = math.min(available, request.amount)
-                            local ticket = guidLibrary:NewGuid()
-                            beforeRequest(amount)
-                            network:RequestMoveToContainer_ToServer(ticket, into:GetId(),
-                                { { SlotId = slot:GetSlotId(), Num = amount } })
-                            local removed = beforeSource - from:GetItemStackCount64(item)
-                            local received = into:GetItemStackCount64(item) - beforeDestination
-                            if removed == received and received > 0 and received <= amount then return received end
-                            if removed ~= 0 or received ~= 0 then error("调拨前后物品数量不一致") end
-                            return false, "原版尚未确认调拨"
-                        end
+                    local candidates = rankedContainers(destination.containers, request.item, remote)
+                    if #candidates > 0 then
+                        local into = candidates[1].container
+                        local beforeSource = from:GetItemStackCount64(item)
+                        local beforeDestination = into:GetItemStackCount64(item)
+                        local amount = math.min(available, request.amount)
+                        local ticket = guidLibrary:NewGuid()
+                        beforeRequest(amount)
+                        network:RequestMoveToContainer_ToServer(ticket, into:GetId(),
+                            { { SlotId = slot:GetSlotId(), Num = amount } })
+                        local removed = beforeSource - from:GetItemStackCount64(item)
+                        local received = into:GetItemStackCount64(item) - beforeDestination
+                        if removed == received and received > 0 and received <= amount then return received end
+                        if removed ~= 0 or received ~= 0 then error("调拨前后物品数量不一致") end
+                        return false, "原版尚未确认调拨"
                     end
                     return nil, "目的地无可用仓库格"
                 end
@@ -1961,6 +2534,159 @@ function M.move(context, snapshot, request, beforeRequest, options)
         end
     end
     return nil, "来源仓库缺料"
+end
+
+-- Safely moves finished output from a ConvertItemModel product slot (only when remaining == 0)
+-- or a ProductItemModel/MultiProductModel container into a same-camp chest with strict conservation.
+function M.collectStationOutput(context, snapshot, station, options)
+    if type(context) ~= "table" or type(station) ~= "table" or not station.camp then
+        return nil, "设备信息无效", "delivery"
+    end
+    local camp = snapshot and snapshot.campById and snapshot.campById[station.camp]
+    if not camp or not camp.containers or #camp.containers == 0 then
+        return nil, "据点无可用仓库", "transport"
+    end
+    local remote = context.currentCamp ~= station.camp
+    if remote then
+        if not allowsRemote(options) or not hasRemoteAuthority(context) then
+            return nil, "等待进入生产据点", "access"
+        end
+    elseif not hasRemoteAuthority(context) then
+        return nil, "请在单人或房主模式下使用", "access"
+    end
+    local model = station.model
+    if not M.valid(model) or model.bDisposed then
+        return nil, "设备已变动", "access"
+    end
+    local okReg, liveCamp, liveId, _, registered = pcall(registeredCamp, context, model, { [station.camp] = camp })
+    if not okReg or not liveCamp or liveId ~= station.id then
+        return nil, "设备已变动或未同步", "access"
+    end
+    if registered then
+        local parentId = M.guid(model:GetModelInstanceId())
+        if registered.bDisposed or M.guid(registered:GetInstanceId()) ~= station.id
+            or not parentId or M.guid(registered:GetModelInstanceId()) ~= parentId then
+            return nil, "设备已变动或未同步", "access"
+        end
+        model = registered
+    end
+    local okCampId, belCamp = pcall(callGetBaseCampIdBelongTo, model)
+    if not okCampId or M.guid(belCamp) ~= station.camp then
+        return nil, "设备已移动", "access"
+    end
+
+    local slot, item, amount = nil, nil, 0
+    if station.kind == nil then
+        local okRem, remNum = pcall(function() return model.GetRemainCreateNum and model:GetRemainCreateNum() end)
+        if not okRem or remNum ~= 0 then
+            return nil, "设备仍在生产中", "queue"
+        end
+        local okSlotObj, slotObj = pcall(function() return model.GetProductSlot and model:GetProductSlot() end)
+        slot = okSlotObj and slotObj or nil
+        if not M.valid(slot) then
+            return nil, "设备无待搬成品", "delivery"
+        end
+        local okRead, rItem, rAmount = pcall(readSlot, slot)
+        if not okRead then
+            return nil, "设备产出槽暂未同步", "delivery"
+        end
+        item, amount = rItem, rAmount
+        if not item or amount <= 0 then
+            return nil, "设备无待搬成品", "delivery"
+        end
+    elseif station.kind == "gatherer" or station.kind == "multi_product" then
+        local srcContainer = nil
+        if model.GetItemContainer then
+            local okC, c = pcall(callGetItemContainer, model)
+            if okC and M.valid(c) then srcContainer = c end
+        end
+        if not srcContainer and model.GetItemContainerModule then
+            local okM, mod = pcall(callGetItemContainerModule, model)
+            if okM and M.valid(mod) and mod.GetContainer then
+                local okC2, c2 = pcall(callGetContainer, mod)
+                if okC2 and M.valid(c2) then srcContainer = c2 end
+            end
+        end
+        if not M.valid(srcContainer) then
+            return nil, "设备无待搬成品", "delivery"
+        end
+        local okSlots, srcSlots = pcall(readItemSlotArray, srcContainer)
+        if not okSlots or not srcSlots then
+            return nil, "设备无待搬成品", "delivery"
+        end
+        local okLen, srcSize = pcall(readLength, srcSlots)
+        if not okLen or type(srcSize) ~= "number" or srcSize > 4096 then
+            return nil, "设备仓库暂未同步", "delivery"
+        end
+        for i = 1, srcSize do
+            local okR, sItem, sAmount = pcall(readSlotAt, srcSlots, i)
+            if okR and sItem and sAmount > 0 then
+                slot, item, amount = srcSlots[i], sItem, sAmount
+                break
+            end
+        end
+        if not slot or not item or amount <= 0 then
+            return nil, "设备无待搬成品", "delivery"
+        end
+    else
+        return nil, "该设施不支持直接搬运", "delivery"
+    end
+
+    -- Preserve active order baseline isolation: never collect a different station's or gatherer's
+    -- output of the same item into a camp while another order for that item is still awaiting receipt.
+    if journal.holdsStock(snapshot, item, station.camp)
+        and (not snapshot.awaiting or snapshot.awaiting[item] ~= station.id) then
+        return nil, "等待同据点原版订单核验后再搬运", "delivery"
+    end
+
+    local candidates = rankedContainers(camp.containers, item, remote)
+    if #candidates == 0 then
+        return nil, "据点无可用仓库格", "transport"
+    end
+    local utility = findScript("/Script/Pal.Default__PalUtility")
+    local transmitter = utility and utility.GetNetworkTransmitter and utility:GetNetworkTransmitter(context.pc)
+    local network = M.valid(transmitter) and transmitter:GetItem()
+    if not M.valid(network) then
+        return nil, "物品移动接口尚未就绪", "transport"
+    end
+    local guidLibrary = findScript("/Script/Engine.Default__KismetGuidLibrary")
+    if not guidLibrary or not guidLibrary.NewGuid then
+        return nil, "无法生成搬运票据", "transport"
+    end
+
+    local itemName = FName(item)
+    for i = 1, #candidates do
+        local into = candidates[i].container
+        local okPre, curItem, beforeSource = pcall(readSlot, slot)
+        if not okPre or curItem ~= item or beforeSource <= 0 then
+            break
+        end
+        local moveAmount = math.min(beforeSource, amount)
+        local okPreDest, beforeDest, destId, slotId, ticket = pcall(function()
+            return into:GetItemStackCount64(itemName), into:GetId(), slot:GetSlotId(), guidLibrary:NewGuid()
+        end)
+        if okPreDest and type(beforeDest) == "number" and destId and slotId and ticket then
+            if options and type(options.onBeforeRpc) == "function" then
+                options.onBeforeRpc(item, moveAmount)
+            end
+            network:RequestMoveToContainer_ToServer(ticket, destId,
+                { { SlotId = slotId, Num = moveAmount } })
+            local afterItem, afterCount = readSlot(slot)
+            if afterItem ~= nil and afterItem ~= item then
+                error("设备成品入箱前后数量不一致")
+            end
+            local afterSource = (afterItem == item) and afterCount or 0
+            local removed = beforeSource - afterSource
+            local received = into:GetItemStackCount64(itemName) - beforeDest
+            if removed == received and received > 0 and received <= moveAmount then
+                return received, item
+            end
+            if removed ~= 0 or received ~= 0 then
+                error("设备成品入箱前后数量不一致")
+            end
+        end
+    end
+    return nil, "原版未允许直接搬运出设备，等待帕鲁搬运", "delivery"
 end
 
 local function validGuidArg(g)

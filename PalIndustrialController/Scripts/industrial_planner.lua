@@ -4,6 +4,7 @@ local journal = require("industrial_journal")
 local defaultMaxBatch = 20
 local unlimitedBatchCap = 999999
 local maxDepth = 16
+local readySkipLimit = 4
 
 local function resolveMaxBatch(options)
     if options and options.unlimitedBatch == true then
@@ -38,6 +39,34 @@ local function block(code, message, item, camp, station, suitability)
     return { code = code, message = message, item = item, camp = camp, station = station, suitability = suitability }
 end
 
+local function stationDeliveryStall(snapshot, station, item)
+    if not station then return nil end
+    local finishedOutput = (station.outputCount or 0) > 0 and (station.queueCount or 0) == 0 and not station.queueUnknown
+    if not finishedOutput then return nil end
+    if station.collectBlockedReason then
+        return block("delivery_stall", "设备产出无法入箱：" .. tostring(station.collectBlockedReason),
+            item or station.outputItem, station.camp, station.id, 12)
+    end
+    local isTracked = snapshot and snapshot.awaiting and station.outputItem
+        and snapshot.awaiting[station.outputItem] == station.id
+    if station.canTransportOut == false and not isTracked then
+        return block("delivery_stall", "设备残留未开启搬运的成品，待自动入箱或手动取走",
+            item or station.outputItem, station.camp, station.id, 12)
+    end
+    return nil
+end
+
+local function findOutputStallForItem(snapshot, campId, item)
+    if not snapshot or not item then return nil end
+    for _, st in ipairs(snapshot.stations or {}) do
+        if st.outputItem == item and (campId == "*" or not campId or st.camp == campId) then
+            local stall = stationDeliveryStall(snapshot, st, item)
+            if stall then return stall end
+        end
+    end
+    return nil
+end
+
 local function orderStatus(snapshot, item)
     local stationId = snapshot.awaiting[item]
     local station = snapshot.stationIds and snapshot.stationIds[stationId]
@@ -52,6 +81,8 @@ local function orderStatus(snapshot, item)
             return block("queue", "原版生产排队中", item, station.camp, station.id, station.workSuitability)
         end
         if station.outputItem == item and (station.outputCount or 0) > 0 then
+            local stall = stationDeliveryStall(snapshot, station, item)
+            if stall then return stall end
             return block("delivery", "成品等待搬运", item, station.camp, station.id, 12)
         end
     end
@@ -86,7 +117,7 @@ local function reserveGoal(state, campId, item, target)
     floors[item] = math.max(floors[item] or 0, target)
 end
 
-local function supply(state, item)
+local function baseSupply(state, item)
     local cached = state.supply[item]
     if cached then return cached end
 
@@ -140,6 +171,40 @@ local function supply(state, item)
     return fresh
 end
 
+local function supply(state, item)
+    local base = baseSupply(state, item)
+    local entries = state.softReserve and state.softReserve[item]
+    if not entries or state.currentTier == nil then return base end
+    local campDeduct, totalDeduct = nil, 0
+    for i = 1, #entries do
+        local r = entries[i]
+        if state.currentTier < r.tier and r.amount > 0 then
+            campDeduct = campDeduct or {}
+            campDeduct[r.camp] = (campDeduct[r.camp] or 0) + r.amount
+        end
+    end
+    if not campDeduct then return base end
+    local camps = {}
+    for campId, surplus in pairs(base.camps) do
+        local d = campDeduct[campId] or 0
+        if d > 0 then
+            local used = math.min(surplus, d)
+            camps[campId] = surplus - used
+            totalDeduct = totalDeduct + used
+        else
+            camps[campId] = surplus
+        end
+    end
+    if totalDeduct <= 0 then return base end
+    return {
+        camps = camps,
+        pending = base.pending,
+        undistributed = base.undistributed,
+        actual = math.max(0, base.actual - totalDeduct),
+        future = math.max(0, base.future - totalDeduct),
+    }
+end
+
 function M.materialStock(snapshot, goalList, options)
     local runtime = options and options.runtime
     local state = { snapshot = snapshot, campReserve = {}, globalReserve = {}, supply = {} }
@@ -158,14 +223,20 @@ function M.materialStock(snapshot, goalList, options)
     end
 end
 
-local function gathererFor(snapshot, item, disabledStations)
+local function gathererFor(snapshot, item, disabledStations, options)
     local blockedDiag, blockedRank = nil, 99
     for _, gatherer in ipairs(snapshot.gatherers or {}) do
         if gatherer.productItem == item then
             local disabled = disabledStations and disabledStations[gatherer.id]
             local noEnergy = gatherer.energyRequired and gatherer.energyWaiting
             local noPath = gatherer.cannotApproach
-            local unworkable = gatherer.isWorkable == false
+            local unworkable
+            if gatherer.kind == "farm" then
+                unworkable = (gatherer.cropState == 1)
+                    or (gatherer.cropState ~= 3 and gatherer.isWorkable == false)
+            else
+                unworkable = gatherer.isWorkable == false
+            end
             if not disabled and not noEnergy and not noPath and not unworkable then
                 return gatherer, nil
             end
@@ -184,13 +255,62 @@ local function gathererFor(snapshot, item, disabledStations)
             end
         end
     end
+    for _, ranch in ipairs(snapshot.ranches or {}) do
+        local produces = ranch.producedItems and ranch.producedItems[item]
+        if produces then
+            local disabled = disabledStations and disabledStations[ranch.id]
+            local noEnergy = ranch.energyRequired and ranch.energyWaiting
+            local noPath = ranch.cannotApproach
+            local unworkable = ranch.isWorkable == false
+            local suit = ranch.workSuitability or 13
+            if not disabled and not noEnergy and not noPath and not unworkable then
+                return {
+                    id = ranch.id,
+                    camp = ranch.camp,
+                    workSuitability = suit,
+                    kind = "ranch",
+                }, nil
+            end
+            local rank, diag
+            if disabled then
+                rank, diag = 3, block("access", "牧场已被手动禁用", item, ranch.camp, ranch.id, suit)
+            elseif noEnergy then
+                rank, diag = 1, block("energy", "牧场缺电，等待供电恢复", item, ranch.camp, ranch.id, 4)
+            elseif noPath then
+                rank, diag = 2, block("path", "帕鲁无法接近牧场，请检查路径", item, ranch.camp, ranch.id, suit)
+            else
+                rank, diag = 4, block("station", "牧场当前不可作业", item, ranch.camp, ranch.id, suit)
+            end
+            if rank < blockedRank then
+                blockedRank, blockedDiag = rank, diag
+            end
+        end
+    end
+    if options and options.ranchSupplyItems and options.ranchSupplyItems[item] then
+        local val = options.ranchSupplyItems[item]
+        local campId = type(val) == "string" and val or (type(val) == "table" and val.camp or nil)
+        return { camp = campId, workSuitability = 13, kind = "ranch" }, nil
+    end
+    if options and options.expeditionSupplyItems and options.expeditionSupplyItems[item] then
+        local val = options.expeditionSupplyItems[item]
+        local campId = type(val) == "table" and val.camp or nil
+        return { camp = campId, kind = "expedition" }, nil
+    end
     return nil, blockedDiag
 end
 
-local function unavailable(snapshot, item, camp, ingredient, disabledStations)
-    local gatherer, gathererBlock = gathererFor(snapshot, item, disabledStations)
+local function unavailable(snapshot, item, camp, ingredient, disabledStations, options)
+    local gatherer, gathererBlock = gathererFor(snapshot, item, disabledStations, options)
     if gatherer then
-        local diag = block("material", "等待采集补充材料", item, gatherer.camp or camp,
+        local msg = "等待采集补充材料"
+        if gatherer.kind == "farm" then
+            msg = "等待农田种植产出材料"
+        elseif gatherer.kind == "ranch" then
+            msg = "等待牧场产出补充材料"
+        elseif gatherer.kind == "expedition" then
+            msg = "等待远征获取补充材料"
+        end
+        local diag = block("material", msg, item, gatherer.camp or camp,
             gatherer.id, gatherer.workSuitability)
         diag.phase = "materials"
         return diag
@@ -264,7 +384,7 @@ local function recipeRank(state, choice, batches, depth, visiting, available, bu
                     diag = block("access", "兼容生产设施已被手动禁用", material, choice.station.camp)
                 end
             else
-                diag = unavailable(state.snapshot, material, choice.station.camp, true, state.disabledStations)
+                diag = unavailable(state.snapshot, material, choice.station.camp, true, state.disabledStations, state.sourceOptions)
                 materialRank = diag.phase == "materials" and 1 or (diag.code == "material" and 3 or 4)
             end
             if materialRank > rank then rank, reason = materialRank, diag end
@@ -274,7 +394,29 @@ local function recipeRank(state, choice, batches, depth, visiting, available, bu
     return rank, reason, balance, route
 end
 
-local function planItem(state, item, needed, preferredCamp, depth, visiting, requiredRoute)
+local function collectChoiceReserve(state, choice, batches, excludeA, excludeB)
+    if not state.softReserve or not choice or not choice.station or not choice.recipe then return nil end
+    local campId = choice.station.camp
+    if not campId or batches <= 0 then return nil end
+    local reserved = nil
+    for _, material in ipairs(choice.materialOrder or {}) do
+        if material ~= excludeA and material ~= excludeB then
+            local units = choice.recipe.materials and choice.recipe.materials[material] or 0
+            if units > 0 then
+                local stock = supply(state, material)
+                local localStock = math.min(stock.actual, stock.camps[campId] or 0)
+                local amount = math.min(localStock, batches * units)
+                if amount > 0 then
+                    reserved = reserved or {}
+                    reserved[#reserved + 1] = { camp = campId, item = material, amount = amount }
+                end
+            end
+        end
+    end
+    return reserved
+end
+
+local function planItem(state, item, needed, preferredCamp, depth, visiting, requiredRoute, parentMaterials)
     local requiredRecipe = requiredRoute and requiredRoute[item]
     if state.snapshot.unknownPending[item] then return nil, block("queue", "原版队列数量未知", item) end
     if state.snapshot.awaiting[item] then return nil, orderStatus(state.snapshot, item) end
@@ -282,7 +424,7 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
     if visiting[item] then return nil, block("recipe", "配方存在循环", item) end
     if depth > maxDepth or state.budget <= 0 then return nil, block("recipe", "配方依赖超过规划上限", item) end
     local choices = state.byOutput[item]
-    if not choices then return nil, unavailable(state.snapshot, item, preferredCamp, depth > 1, state.disabledStations) end
+    if not choices then return nil, unavailable(state.snapshot, item, preferredCamp, depth > 1, state.disabledStations, state.sourceOptions) end
 
     local best, groups, reason = nil, {}, nil
     local readyWaitingReason, waitingChoices = nil, {}
@@ -301,9 +443,10 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
             elseif station.cannotApproach then
                 reason = reason or block("path", "帕鲁无法接近设备", item, station.camp, station.id, station.workSuitability)
             else
-                local diag = block(full and "delivery" or "queue",
-                    full and "设备有待搬产物" or "等待设备空闲", item, station.camp, station.id,
-                    full and 12 or station.workSuitability)
+                local diag = stationDeliveryStall(state.snapshot, station, item)
+                    or block(full and "delivery" or "queue",
+                        full and "设备有待搬产物" or "等待设备空闲", item, station.camp, station.id,
+                        full and 12 or station.workSuitability)
                 reason = reason or diag
                 waitingChoices[#waitingChoices + 1] = { choice = choice, diag = diag, accessible = accessible }
             end
@@ -321,29 +464,50 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
                 batchCap = math.min(unlimitedBatchCap, math.floor(batchCap))
             end
             local batches = math.min(batchCap, math.ceil(needed / recipe.count))
-            local runnable = batches
+            local capacity = batchCap
             local dependencies = {}
+            local missingInputs = 0
+            local fullMissingQty, oneBatchMissingQty = 0, 0
             for _, material in ipairs(choice.materialOrder) do
                 local stock = supply(state, material)
                 local localStock = math.min(stock.actual, stock.camps[camp.id] or 0)
                 local units = recipe.materials[material]
-                runnable = math.min(runnable, math.floor(localStock / units))
+                capacity = math.min(capacity, math.floor(localStock / units))
+                if localStock < batches * units then
+                    missingInputs = missingInputs + 1
+                    fullMissingQty = fullMissingQty + (batches * units - localStock)
+                end
                 if localStock < units then
+                    oneBatchMissingQty = oneBatchMissingQty + (units - localStock)
                     dependencies[#dependencies + 1] = {
                         camp = camp.id, item = material, localStock = localStock, stock = stock,
                         units = units, batchNeeds = batches * units,
                     }
                 end
             end
+            local runnable = math.min(batches, capacity)
             if runnable > 0 and accessible then
                 local role = state.campRoles and state.campRoles[station.camp]
                 local roleMatch = role and station.workSuitability and roleSuitabilityBonus[role]
                     and roleSuitabilityBonus[role][station.workSuitability] and 1 or 0
+                local locScore = (station.camp == preferredCamp and 2 or 0) + roleMatch
+                local suitPower = 0
+                if state.campSuitabilityPower and station.camp and station.workSuitability then
+                    local campPowers = state.campSuitabilityPower[station.camp]
+                    if campPowers and type(campPowers[station.workSuitability]) == "number" then
+                        suitPower = campPowers[station.workSuitability]
+                    end
+                end
                 local tieBase = batchCap + 1
-                local score = ((station.camp == preferredCamp and 2 or 0) + roleMatch) * tieBase + runnable
-                if not best or best.score < score then
+                local score = locScore * tieBase + runnable
+                local isBetter = not best
+                    or locScore > best.locScore
+                    or (locScore == best.locScore and runnable > best.batches)
+                    or (locScore == best.locScore and runnable == best.batches and suitPower > best.suitPower)
+                if isBetter then
                     best = { kind = "produce", item = item, recipe = recipe, station = station,
-                        batches = runnable, score = score }
+                        batches = runnable, score = score, batchCapacity = capacity,
+                        locScore = locScore, suitPower = suitPower }
                 end
             elseif runnable > 0 then
                 local diag = block("access", "等待进入目标据点", item, station.camp, station.id, station.workSuitability)
@@ -351,12 +515,18 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
                 readyWaitingReason = readyWaitingReason or diag
             elseif #dependencies > 0 then
                 groups[#groups + 1] = { choice = choice, batches = batches, dependencies = dependencies,
-                    accessible = accessible }
+                    accessible = accessible, missingInputs = missingInputs,
+                    fullMissingQty = fullMissingQty, oneBatchMissingQty = oneBatchMissingQty }
             end
         end
     end
     if best then return best end
     if #groups == 0 then
+        if depth == 1 and #waitingChoices > 0 and reason == waitingChoices[1].diag and waitingChoices[1].accessible then
+            local wc = waitingChoices[1]
+            local wcBatches = math.min(state.maxBatch, math.ceil(needed / wc.choice.recipe.count))
+            state.lastPlanReserve = collectChoiceReserve(state, wc.choice, wcBatches)
+        end
         return nil, reason or block("access", "等待进入有兼容设备的据点", item, choices[1].station.camp)
     end
 
@@ -365,6 +535,7 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
     local rankBudget = { left = 128 }
     local dependencies, preferredRank, preferredPartial, hardBlock = {}, 4, true, nil
     local preferredAccessible = false
+    local preferredDeps, preferredMissingInputs, preferredMissingQty = math.huge, math.huge, math.huge
     for _, group in ipairs(groups) do
         local rank, diag, _, route = recipeRank(state, group.choice, group.batches, depth, visiting, available, rankBudget, {}, {})
         local partial = false
@@ -372,22 +543,52 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
             local firstRank, _, _, firstRoute = recipeRank(state, group.choice, 1, depth, visiting, available, rankBudget, {}, {})
             if firstRank < 4 then rank, partial, route = firstRank, true, firstRoute end
         end
-        if rank < preferredRank or (rank == preferredRank and
-            ((not preferredAccessible and group.accessible)
-                or (group.accessible == preferredAccessible and preferredPartial and not partial))) then
+        local effDeps = #group.dependencies
+        local effMissingInputs = partial and effDeps or group.missingInputs
+        local effMissingQty = partial and group.oneBatchMissingQty or group.fullMissingQty
+        local isBetter = rank < preferredRank
+            or (rank == preferredRank and (
+                (not preferredAccessible and group.accessible)
+                or (group.accessible == preferredAccessible and preferredPartial and not partial)
+                or (group.accessible == preferredAccessible and partial == preferredPartial and (
+                    effDeps < preferredDeps
+                    or (effDeps == preferredDeps and effMissingInputs < preferredMissingInputs)
+                    or (effDeps == preferredDeps and effMissingInputs == preferredMissingInputs and effMissingQty < preferredMissingQty)
+                ))
+            ))
+        if isBetter then
             dependencies, preferredRank, preferredPartial, preferredAccessible = {}, rank, partial, group.accessible
+            preferredDeps, preferredMissingInputs, preferredMissingQty = effDeps, effMissingInputs, effMissingQty
         end
-        if rank == preferredRank and rank < 4 and partial == preferredPartial and group.accessible == preferredAccessible then
+        if rank == preferredRank and rank < 4 and partial == preferredPartial and group.accessible == preferredAccessible
+            and effDeps == preferredDeps and effMissingInputs == preferredMissingInputs and effMissingQty == preferredMissingQty then
             local depRoute = route
             if requiredRoute then
                 depRoute = {}
                 for k, v in pairs(route) do depRoute[k] = v end
                 for k, v in pairs(requiredRoute) do depRoute[k] = v end
             end
+            local canShareChain = (depth == 1 or parentMaterials ~= nil)
+                and #group.dependencies == 1 and (partial or group.missingInputs == 1)
+            local ancestorMats
+            if canShareChain then
+                ancestorMats = {}
+                if parentMaterials then
+                    for mat in pairs(parentMaterials) do ancestorMats[mat] = true end
+                end
+                for mat in pairs(group.choice.recipe.materials or {}) do
+                    ancestorMats[mat] = true
+                end
+            end
             for _, dependency in ipairs(group.dependencies) do
                 if partial then dependency.batchNeeds = dependency.units end
                 dependency.recipe = depRoute[dependency.item]
                 dependency.route = depRoute
+                dependency.group = group
+                dependency.partial = partial
+                if ancestorMats then
+                    dependency.ancestorMaterials = ancestorMats
+                end
                 dependencies[#dependencies + 1] = dependency
             end
         elseif rank == 4 then
@@ -395,17 +596,23 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
         end
     end
     if preferredRank >= 3 then
-        local fallbackWaiting = readyWaitingReason
+        local fallbackWaiting, fallbackChoice = readyWaitingReason, nil
         for _, wc in ipairs(waitingChoices) do
             if rankBudget.left <= 0 then break end
             if wc.accessible or not fallbackWaiting then
                 local wcRank = recipeRank(state, wc.choice, 1, depth, visiting, available, rankBudget, {}, {})
                 if wcRank < 3 then
                     if wc.accessible then
+                        if depth == 1 then
+                            local wcBatches = math.min(state.maxBatch, math.ceil(needed / wc.choice.recipe.count))
+                            state.lastPlanReserve = collectChoiceReserve(state, wc.choice, wcBatches)
+                        end
                         visiting[item] = nil
                         return nil, wc.diag
                     end
-                    fallbackWaiting = fallbackWaiting or wc.diag
+                    if not fallbackWaiting then
+                        fallbackWaiting, fallbackChoice = wc.diag, wc.choice
+                    end
                 end
             end
         end
@@ -420,7 +627,7 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
     end
 
     local checked, distinct = {}, {}
-    local firstBlock
+    local firstBlock, firstBlockReserve
     for _, dependency in ipairs(dependencies) do
         local key = dependency.camp .. "/" .. dependency.item .. "/" .. tostring(dependency.batchNeeds)
             .. "/" .. (dependency.recipe or "")
@@ -444,11 +651,21 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
             if bestSource then
                 if journal.holdsStock(state.snapshot, dependency.item, dependency.camp) then
                     local diag = orderStatus(state.snapshot, dependency.item)
-                    if diag.code == "queue" or diag.code == "delivery" then diag.phase = "prerequisite" end
+                    if diag.code == "queue" or diag.code == "delivery" then
+                        diag.phase = "prerequisite"
+                        if depth == 1 and not firstBlock then
+                            local effBatches = dependency.partial and 1 or dependency.group.batches
+                            firstBlockReserve = collectChoiceReserve(state, dependency.group.choice, effBatches, dependency.item)
+                        end
+                    end
                     firstBlock = firstBlock or diag
                 elseif state.onlyCamp and dependency.camp ~= state.onlyCamp then
                     firstBlock = firstBlock or block("access", "进入目标据点后可调拨原料", dependency.item, dependency.camp)
                 else
+                    if depth == 1 then
+                        local effBatches = dependency.partial and 1 or dependency.group.batches
+                        state.lastPlanReserve = collectChoiceReserve(state, dependency.group.choice, effBatches, dependency.item)
+                    end
                     visiting[item] = nil
                     return { kind = "transfer", item = dependency.item, source = bestSource,
                         destination = dependency.camp, amount = bestAmount }
@@ -459,15 +676,43 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
     for _, dependency in ipairs(distinct) do
         local missing = dependency.batchNeeds - dependency.stock.future
         if missing > 0 or dependency.stock.future > dependency.stock.actual then
-            local action, blocked = planItem(state, dependency.item, missing, dependency.camp, depth + 1, visiting, dependency.route)
-            if action then visiting[item] = nil; return action end
+            local action, blocked = planItem(state, dependency.item, missing, dependency.camp,
+                depth + 1, visiting, dependency.route, dependency.ancestorMaterials)
+            if action then
+                if dependency.ancestorMaterials and action.kind == "produce" and action.item == dependency.item
+                    and action.station.camp == dependency.camp
+                    and ((state.snapshot.pending or {})[dependency.item] or 0) == 0 then
+                    -- Extra prerequisite batches must leave every ancestor recipe's other inputs available.
+                    local usesParentMaterial = false
+                    for material in pairs(action.recipe.materials or {}) do
+                        if dependency.ancestorMaterials[material] then
+                            usesParentMaterial = true
+                            break
+                        end
+                    end
+                    if not usesParentMaterial then action.sharedDemand = dependency.batchNeeds end
+                end
+                if depth == 1 then
+                    local effBatches = dependency.partial and 1 or dependency.group.batches
+                    state.lastPlanReserve = collectChoiceReserve(state, dependency.group.choice, effBatches, dependency.item, action.item)
+                end
+                visiting[item] = nil
+                return action
+            end
             if blocked.code == "queue" or blocked.code == "delivery" then
                 local diag = block(blocked.code, blocked.message, blocked.item, blocked.camp, blocked.station, blocked.suitability)
                 diag.phase = "prerequisite"
                 blocked = diag
+                if depth == 1 and not firstBlock then
+                    local effBatches = dependency.partial and 1 or dependency.group.batches
+                    firstBlockReserve = collectChoiceReserve(state, dependency.group.choice, effBatches, dependency.item, blocked.item)
+                end
             end
             firstBlock = firstBlock or blocked
         end
+    end
+    if depth == 1 and firstBlockReserve then
+        state.lastPlanReserve = firstBlockReserve
     end
     visiting[item] = nil
     return nil, firstBlock or reason or block("material", "依赖材料尚未就绪", item)
@@ -518,8 +763,10 @@ function M.next(snapshot, goals, rejected, onlyCamp, options)
         maxBatch = maxBatch,
         unlimitedBatch = unlimited,
         campRoles = options.campRoles,
+        campSuitabilityPower = options.campSuitabilityPower,
         disabledStations = options.disabledStations,
         adaptiveBatches = options.adaptiveBatches,
+        sourceOptions = options,
     }
     local priorityBonus = options.priorityBonus or {}
     local shortage = {}
@@ -552,7 +799,11 @@ function M.next(snapshot, goals, rejected, onlyCamp, options)
     if reason then return nil, reason end
     if next(snapshot.awaiting) then return nil, orderStatus(snapshot, sortedKeys(snapshot.awaiting)[1]) end
     for item, target in pairs(goals) do
-        if (snapshot.stock[item] or 0) < target then return nil, block("queue", "剩余缺口已有排队或待搬产物", item) end
+        if (snapshot.stock[item] or 0) < target then
+            local stall = findOutputStallForItem(snapshot, "*", item)
+            if stall then return nil, stall end
+            return nil, block("queue", "剩余缺口已有排队或待搬产物", item)
+        end
     end
     return nil, block("covered", "目标已达标")
 end
@@ -592,6 +843,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
     local unlimited = options.unlimitedBatch == true or options.maxBatch == 0
     local defaultHyst = type(options.hysteresisPct) == "number" and options.hysteresisPct > 0 and options.hysteresisPct or 0
     local runtime = options.runtime
+    local readySkips = runtime and runtime.readySkips
     local priorityBonus = options.priorityBonus or {}
     local goalDiags = type(options.goalDiagnostics) == "table" and options.goalDiagnostics or nil
 
@@ -608,6 +860,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                     campId = campId,
                     itemId = goal.itemId,
                     target = goal.target,
+                    priority = goal.priority or 0,
                     hysteresisPct = goal.hysteresisPct,
                     baseStock = goal.baseStock,
                     batchCount = goal.batchCount,
@@ -641,8 +894,12 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
         maxBatch = maxBatch,
         unlimitedBatch = unlimited,
         campRoles = options.campRoles,
+        campSuitabilityPower = options.campSuitabilityPower,
+        crossScopeBatch = options.crossScopeBatch == true,
         disabledStations = options.disabledStations,
         adaptiveBatches = options.adaptiveBatches,
+        sourceOptions = options,
+        softReserve = {},
         supply = {},
     }
 
@@ -667,15 +924,33 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
             end
             if active then
                 local score = (needed / goal.target) + (priorityBonus[goal.itemId] or 0)
+                local skipped = (readySkips and readySkips[goal.id]) or 0
                 shortage[#shortage + 1] = {
                     id = goal.id,
                     campId = goal.campId,
                     item = goal.itemId,
                     needed = needed,
+                    priority = goal.priority,
                     fraction = score,
+                    overdue = skipped >= readySkipLimit and skipped or 0,
                 }
             elseif goalDiags then
-                goalDiags[goal.id] = nil
+                local stall = current < goal.target and findOutputStallForItem(snapshot, goal.campId, goal.itemId) or nil
+                if stall then
+                    goalDiags[goal.id] = {
+                        code = stall.code,
+                        message = stall.message,
+                        item = stall.item,
+                        camp = stall.camp,
+                        station = stall.station,
+                        goal = goal.itemId,
+                        goalId = goal.id,
+                        targetCamp = goal.campId,
+                        suitability = stall.suitability,
+                    }
+                else
+                    goalDiags[goal.id] = nil
+                end
             end
         elseif goalDiags then
             goalDiags[goal.id] = nil
@@ -683,12 +958,32 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
     end
 
     table.sort(shortage, function(a, b)
+        if a.overdue ~= b.overdue then return a.overdue > b.overdue end
+        if a.priority ~= b.priority then return a.priority > b.priority end
         return a.fraction > b.fraction or (a.fraction == b.fraction and a.id < b.id)
     end)
 
-    local chosenAction = nil
+    local function commitSoftReserve(entries, tier)
+        if not entries then return end
+        for i = 1, #entries do
+            local r = entries[i]
+            if r.camp and r.item and r.amount and r.amount > 0 then
+                local list = state.softReserve[r.item]
+                if not list then
+                    list = {}
+                    state.softReserve[r.item] = list
+                end
+                list[#list + 1] = { camp = r.camp, amount = r.amount, tier = tier }
+            end
+        end
+    end
+
+    local chosenAction, sharedGoals, sharedItems, sharedGlobalItems
     local reason = nil
     for _, entry in ipairs(shortage) do
+        local tier = (entry.overdue and entry.overdue > 0) and (1000 + entry.overdue) or (entry.priority or 0)
+        state.currentTier = tier
+        state.lastPlanReserve = nil
         local transferBlocked
         local transferableSurplus, incomingSurplus = 0, 0
         local entryAction = nil
@@ -758,6 +1053,35 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
         end
 
         if entryAction then
+            if entryAction.item ~= entry.item and state.lastPlanReserve then
+                commitSoftReserve(state.lastPlanReserve, tier)
+            end
+            if not chosenAction then
+                chosenAction = entryAction
+                if chosenAction.sharedDemand then
+                    sharedGoals = { [entry.id] = true }
+                    sharedItems = { [entry.item] = true }
+                    sharedGlobalItems = entry.campId == "*" and { [entry.item] = true } or {}
+                    chosenAction.sharedGoalIds = sharedGoals
+                end
+            elseif sharedGoals and entryAction.sharedDemand and not sharedGoals[entry.id]
+                and not (sharedItems[entry.item] and (entry.campId == "*" or sharedGlobalItems[entry.item]))
+                and (entryAction.targetCamp == chosenAction.targetCamp
+                    or entryAction.targetCamp == "*"
+                    or chosenAction.targetCamp == "*"
+                    or state.crossScopeBatch == true)
+                and entryAction.item == chosenAction.item
+                and entryAction.station == chosenAction.station and entryAction.recipe == chosenAction.recipe
+                and chosenAction.batches < chosenAction.batchCapacity then
+                sharedGoals[entry.id] = true
+                sharedItems[entry.item] = true
+                if entry.campId == "*" then sharedGlobalItems[entry.item] = true end
+                -- Both goals draw from the same supply. Deduct it only once before rounding.
+                chosenAction.sharedDemand = chosenAction.sharedDemand + entryAction.sharedDemand
+                local missing = chosenAction.sharedDemand - supply(state, chosenAction.item).future
+                chosenAction.batches = math.min(chosenAction.batchCapacity,
+                    math.ceil(missing / chosenAction.recipe.count))
+            end
             if goalDiags then
                 if entryAction.item ~= entry.item then
                     goalDiags[entry.id] = {
@@ -784,15 +1108,16 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                         targetCamp = entry.campId,
                     }
                 end
-                if not chosenAction then
-                    chosenAction = entryAction
-                end
-            else
-                return entryAction
+            elseif not sharedGoals or chosenAction.batches >= chosenAction.batchCapacity then
+                return chosenAction
             end
         else
             local diag = blocked or transferBlocked
             if diag then
+                if state.lastPlanReserve
+                    and (diag.phase == "prerequisite" or diag.code == "queue" or diag.code == "delivery") then
+                    commitSoftReserve(state.lastPlanReserve, tier)
+                end
                 local entryDiag = {
                     code = diag.code,
                     message = diag.message,
@@ -833,6 +1158,20 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                 current = (camp and camp.stock and camp.stock[goal.itemId]) or 0
             end
             if current < goal.target then
+                local stall = findOutputStallForItem(snapshot, goal.campId, goal.itemId)
+                if stall then
+                    return nil, {
+                        code = stall.code,
+                        message = stall.message,
+                        item = stall.item,
+                        camp = stall.camp,
+                        station = stall.station,
+                        goal = goal.itemId,
+                        goalId = goal.id,
+                        targetCamp = goal.campId,
+                        suitability = stall.suitability,
+                    }
+                end
                 return nil, block("queue", "剩余缺口已有排队或待搬产物", goal.itemId, goal.campId ~= "*" and goal.campId or nil)
             end
         end
@@ -888,7 +1227,7 @@ function M.collectMissingMaterials(snapshot, goalList, options)
     local pendingMap = snapshot.pending or {}
     local state = { snapshot = snapshot, campReserve = {}, globalReserve = {}, supply = {},
         byOutput = byOutput, disabledStations = options.disabledStations, onlyCamp = options.onlyCamp,
-        rejected = options.rejected }
+        rejected = options.rejected, sourceOptions = options }
     local entries = {}
     if #goalList > 0 then
         for _, goal in ipairs(goalList) do
@@ -948,7 +1287,7 @@ function M.collectMissingMaterials(snapshot, goalList, options)
         local choices = byOutput[item]
         if not choices then
             local availability = snapshot.recipeAvailability and snapshot.recipeAvailability[item]
-            if availability and availability.hasRecipe and not gathererFor(snapshot, item, options.disabledStations) then return false end
+            if availability and availability.hasRecipe and not gathererFor(snapshot, item, options.disabledStations, options) then return false end
             setValue(missing, item, (missing[item] or 0) + math.ceil(needed))
             return true
         end

@@ -11,6 +11,7 @@ function M.defaults()
         language = "zh-CN",
         goalHysteresisPct = 10,
         palAutoDispatch = true,
+        remoteDispatch = true,
         experimentalRemoteDispatch = false,
         experimentalPalAutoAssign = false,
         experimentalAutoExpedition = false,
@@ -61,6 +62,8 @@ function M.read(path)
                 end
             elseif key == "palAutoDispatch" then
                 cfg.palAutoDispatch = parseBool(value, true)
+            elseif key == "remoteDispatch" then
+                cfg.remoteDispatch = parseBool(value, true)
             elseif key == "experimentalRemoteDispatch" then
                 cfg.experimentalRemoteDispatch = parseBool(value, false)
             elseif key == "experimentalPalAutoAssign" then
@@ -90,6 +93,7 @@ function M.write(path, cfg)
         "language\t" .. tostring(cfg.language or "zh-CN"),
         "goalHysteresisPct\t" .. tostring(math.max(0, math.min(50, math.floor(tonumber(cfg.goalHysteresisPct) or 10)))),
         "palAutoDispatch\t" .. (cfg.palAutoDispatch ~= false and "1" or "0"),
+        "remoteDispatch\t" .. (cfg.remoteDispatch ~= false and "1" or "0"),
         "experimentalRemoteDispatch\t" .. (cfg.experimentalRemoteDispatch == true and "1" or "0"),
         "experimentalPalAutoAssign\t" .. (cfg.experimentalPalAutoAssign == true and "1" or "0"),
         "experimentalAutoExpedition\t" .. (cfg.experimentalAutoExpedition == true and "1" or "0"),

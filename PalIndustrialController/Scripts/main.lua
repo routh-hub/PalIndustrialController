@@ -21,6 +21,8 @@ local lastLiveSearchText = ""
 local activeExceptions, selectedException = {}, nil
 local reviewModalOpen = false
 local orderProgressTrack = {}
+local stationCollectCooldown = {}
+local stationCollectBlocked = {}
 local lastManualRefreshClock = nil
 local lastToggleClock = nil
 local lastWorkforceScanAt = 0
@@ -31,6 +33,7 @@ local cfg = configLoaded and configMod.defaults() or {
     language = "zh-CN",
     goalHysteresisPct = 10,
     palAutoDispatch = true,
+    remoteDispatch = true,
     experimentalRemoteDispatch = false,
     experimentalPalAutoAssign = false,
     experimentalAutoExpedition = false,
@@ -53,6 +56,7 @@ local rejected, deliveries = {}, {}
 local journalPath, configPath, goalsPath, journalError, goalError
 local blocked
 local lastTickMessage
+local lastPlanIdleLogKey
 local refreshing = false
 local previewScan
 local sessionGen = 0
@@ -198,13 +202,15 @@ local function syncLegacyGoalsFromList()
     end
 end
 
-local function persistGoalList(profile)
+local function persistGoalList(profile, priorityOnly)
     if goalLoaded and goalsPath then
         local ok, reason = goalMod.write(goalsPath, goalList, journal.replace)
         if not ok then error(reason or "无法保存目标配置") end
     end
-    syncLegacyGoalsFromList()
-    saveGoals(profile)
+    if not priorityOnly then
+        syncLegacyGoalsFromList()
+        saveGoals(profile)
+    end
     goalListVersion = goalListVersion + 1
     planDirty = true
 end
@@ -263,14 +269,52 @@ local function cloneGoalList(list)
     for i, g in ipairs(list or {}) do
         copy[i] = {
             id = g.id, campId = g.campId, itemId = g.itemId,
-            target = g.target, enabled = g.enabled, hysteresisPct = g.hysteresisPct,
+            target = g.target, enabled = g.enabled, hysteresisPct = g.hysteresisPct, priority = g.priority,
             baseStock = g.baseStock, batchCount = g.batchCount, completed = g.completed,
         }
     end
     return copy
 end
 
-local function planningInputs()
+local function isRemoteDispatchEnabled()
+    if cfg.remoteDispatch ~= nil then return cfg.remoteDispatch == true end
+    return cfg.experimentalRemoteDispatch ~= false
+end
+
+local function enrichPlanOptions(options, snap)
+    if type(options) ~= "table" then return options end
+    if isRemoteDispatchEnabled() then
+        options.crossScopeBatch = true
+    end
+    if workforceLoaded and workforce.campSuitabilityPower and workforceSnapshot and workforceSnapshot.readable then
+        local okPow, pow = pcall(workforce.campSuitabilityPower, workforceSnapshot)
+        if okPow and type(pow) == "table" then options.campSuitabilityPower = pow end
+    end
+    if workforceLoaded and workforce.ranchSupplyItems and snap then
+        local staffWf = (cfg.palAutoDispatch ~= false and #detectedConflicts == 0) and workforceSnapshot or nil
+        local okRanch, ranchItems = pcall(workforce.ranchSupplyItems, snap, staffWf, cfg.disabledStations)
+        if okRanch and type(ranchItems) == "table" and next(ranchItems) ~= nil then
+            options.ranchSupplyItems = ranchItems
+        end
+    end
+    if cfg.experimentalAutoExpedition == true and snap and type(snap.expeditions) == "table" then
+        local expItems = nil
+        for _, exp in ipairs(snap.expeditions) do
+            for _, m in ipairs(exp.missions or {}) do
+                if m.enabled ~= false then
+                    for _, rid in ipairs(m.rewardList or {}) do
+                        expItems = expItems or {}
+                        expItems[rid] = true
+                    end
+                end
+            end
+        end
+        if expItems then options.expeditionSupplyItems = expItems end
+    end
+    return options
+end
+
+local function planningInputs(snap)
     local hyst = cfg.goalHysteresisPct or 10
     local options = {
         maxBatch = 9999,
@@ -281,6 +325,7 @@ local function planningInputs()
         campRoles = cfg.campRoles,
         disabledStations = cfg.disabledStations,
     }
+    enrichPlanOptions(options, snap or snapshot)
     return goals, options
 end
 
@@ -411,7 +456,7 @@ local function ensureSnapshotOutputIndex(snap)
     return byStation, byGatherer
 end
 
-local function candidateStatus(item, availableMaterial, required, campId, currentCamp)
+local function candidateStatus(item, availableMaterial, required, campId, currentCamp, ranchSupply)
     if not snapshot or snapshot.incomplete then return "blocked", t("goal_state_syncing") end
     local en = cfg.language == "en-US"
     if blocked or snapshot.manualReview[item] or snapshot.unknownPending[item] then
@@ -421,7 +466,47 @@ local function candidateStatus(item, availableMaterial, required, campId, curren
     local scopeCamp = campId or goalCampId
     local pending = goalLoaded and goalMod.campPending(snapshot, scopeCamp, item)
         or (snapshot.pending and snapshot.pending[item]) or 0
-    if pending > 0 then return "producing" end
+    if pending > 0 then
+        local hasActiveQueueOrTransit = false
+        if scopeCamp == "*" then
+            hasActiveQueueOrTransit = ((snapshot.queued and snapshot.queued[item]) or 0) > 0
+                or ((snapshot.inTransit and snapshot.inTransit[item]) or 0) > 0
+        else
+            for _, st in ipairs(snapshot.stations or {}) do
+                if st.camp == scopeCamp and st.queueItem == item and ((st.queueCount or 0) > 0 or st.queueUnknown) then
+                    hasActiveQueueOrTransit = true
+                    break
+                end
+            end
+            if not hasActiveQueueOrTransit and snapshot.inTransitByCamp and snapshot.inTransitByCamp[scopeCamp]
+                and (snapshot.inTransitByCamp[scopeCamp][item] or 0) > 0 then
+                hasActiveQueueOrTransit = true
+            end
+        end
+        if not hasActiveQueueOrTransit then
+            local hasUnblockedOutput, blockedReason = false, nil
+            for _, st in ipairs(snapshot.stations or {}) do
+                if (scopeCamp == "*" or st.camp == scopeCamp)
+                    and st.outputItem == item and (st.outputCount or 0) > 0
+                    and (st.queueCount or 0) == 0 and not st.queueUnknown then
+                    if st.collectBlockedReason then
+                        blockedReason = blockedReason or st.collectBlockedReason
+                    elseif st.canTransportOut == false
+                        and not (snapshot.awaiting and snapshot.awaiting[item] == st.id) then
+                        blockedReason = blockedReason or (en and "Manual output (transport off)" or "残留未开启搬运的成品")
+                    else
+                        hasUnblockedOutput = true
+                    end
+                end
+            end
+            if blockedReason and not hasUnblockedOutput then
+                return "blocked", en
+                    and ("Station output blocked: " .. tostring(blockedReason))
+                    or ("设备产出槽无法入箱：" .. tostring(blockedReason))
+            end
+        end
+        return "producing"
+    end
     if availability and not availability.unlocked then
         return "blocked", en and "Recipe technology is locked" or "配方科技未解锁"
     end
@@ -437,13 +522,18 @@ local function candidateStatus(item, availableMaterial, required, campId, curren
             local disabled = cfg.disabledStations and cfg.disabledStations[station.id]
             if disabled then
                 disabledStationFound = true
-            elseif cfg.experimentalRemoteDispatch ~= true and station.camp ~= currentCamp then
+            elseif not isRemoteDispatchEnabled() and station.camp ~= currentCamp then
                 unavailableStationReason = unavailableStationReason or
                     (en and "Enter a base with a compatible facility" or "请进入有兼容设施的据点")
             elseif station.energyRequired and station.energyWaiting then
                 unavailableStationReason = en and "Compatible facility lacks power" or "兼容生产设施缺电"
             elseif station.cannotApproach then
                 unavailableStationReason = en and "Pals cannot reach the facility" or "帕鲁无法接近生产设施"
+            elseif (station.outputCount or 0) > 0 and (station.queueCount or 0) == 0
+                and not station.queueUnknown and station.collectBlockedReason then
+                unavailableStationReason = en
+                    and ("Station output blocked: " .. tostring(station.collectBlockedReason))
+                    or ("设备产出槽无法入箱：" .. tostring(station.collectBlockedReason))
             else
                 found = true
                 local batches = math.max(1, math.ceil((required or recipe.count) / recipe.count))
@@ -470,7 +560,9 @@ local function candidateStatus(item, availableMaterial, required, campId, curren
             local disabled = cfg.disabledStations and cfg.disabledStations[gatherer.id]
             local noEnergy = gatherer.energyRequired and gatherer.energyWaiting
             local noPath = gatherer.cannotApproach
-            local unworkable = gatherer.isWorkable == false
+            local isFarmGrowup = gatherer.kind == "farm" and gatherer.cropState == 3
+            local isFarmNoSelect = gatherer.kind == "farm" and gatherer.cropState == 1
+            local unworkable = not isFarmGrowup and (isFarmNoSelect or gatherer.isWorkable == false)
             if not disabled and not noEnergy and not noPath and not unworkable then
                 return "materials"
             end
@@ -481,11 +573,31 @@ local function candidateStatus(item, availableMaterial, required, campId, curren
                 rank, reason = 1, en and "Gathering facility lacks power" or "采集设施缺电，等待供电恢复"
             elseif noPath then
                 rank, reason = 2, en and "Pals cannot reach gathering facility" or "帕鲁无法接近采集设施，请检查路径"
+            elseif isFarmNoSelect then
+                rank, reason = 4, en and "Plantation has no crop selected" or "农田尚未选定作物"
             else
                 rank, reason = 4, en and "Gathering facility is not workable" or "采集设施当前不可作业"
             end
             if rank < gathererRank then
                 gathererRank, gathererReason = rank, reason
+            end
+        end
+    end
+    if snapshot and type(snapshot.ranches) == "table" and #snapshot.ranches > 0 then
+        local rItems = ranchSupply
+        if rItems == nil and workforceLoaded and workforce.ranchSupplyItems then
+            local staffWf = (cfg.palAutoDispatch ~= false and #detectedConflicts == 0) and workforceSnapshot or nil
+            local okR, computed = pcall(workforce.ranchSupplyItems, snapshot, staffWf, cfg.disabledStations)
+            if okR and type(computed) == "table" then rItems = computed end
+        end
+        if type(rItems) == "table" and rItems[item] then
+            return "materials"
+        end
+        for _, ranch in ipairs(snapshot.ranches) do
+            local disabled = cfg.disabledStations and cfg.disabledStations[ranch.id]
+            if not disabled and not ranch.cannotApproach and not (ranch.energyRequired and ranch.energyWaiting)
+                and ranch.producedItems and ranch.producedItems[item] then
+                return "materials"
             end
         end
     end
@@ -498,7 +610,7 @@ local function candidateStatus(item, availableMaterial, required, campId, curren
     return "blocked", en and "No automatic supply known" or "暂无自动获取途径"
 end
 
-local function findGoalCandidates(context, needle, page, rowByItem, availableMaterial)
+local function findGoalCandidates(context, needle, page, rowByItem, availableMaterial, ranchSupply)
     local rawQuery = tostring(needle or "")
     local lang = cfg.language or "zh-CN"
     local matches
@@ -594,7 +706,7 @@ local function findGoalCandidates(context, needle, page, rowByItem, availableMat
         local item = m.id
         local pend = goalLoaded and goalMod.campPending(snapshot, goalCampId, item)
             or ((snapshot and snapshot.pending and snapshot.pending[item]) or 0)
-        local status, reason = candidateStatus(item, matStock, nil, nil, context.currentCamp)
+        local status, reason = candidateStatus(item, matStock, nil, nil, context.currentCamp, ranchSupply)
         local matchedRow = rowByItem and rowByItem[item]
         if matchedRow and matchedRow.productionStatus then
             status = matchedRow.productionStatus
@@ -703,13 +815,19 @@ local function buildDispatchedPals(context, en)
             end
         end
     end
+    local function kindActiveLabel(kind)
+        if kind == "gather" then return en and "Gathering" or "采集中" end
+        if kind == "farm" then return en and "Farming" or "农作中" end
+        if kind == "ranch" then return en and "Ranching" or "牧场中" end
+        return en and "Working" or "工作中"
+    end
     local function stateStr(pal, kind)
-        if not pal then return kind == "gather" and (en and "Gathering" or "采集中") or (en and "Working" or "工作中") end
+        if not pal then return kindActiveLabel(kind) end
         if pal.dead then return en and "Incap" or "濒死" end
         if pal.sick == true or (type(pal.sickType) == "number" and pal.sickType > 0) then return en and "Sick" or "生病" end
         if pal.sanity and pal.sanity < 50 then return en and "Low SAN" or "低SAN" end
         if pal.sleeping and not pal.nocturnal then return en and "Sleeping" or "睡眠中" end
-        return kind == "gather" and (en and "Gathering" or "采集中") or (en and "Working" or "工作中")
+        return kindActiveLabel(kind)
     end
     local managedKeys = {}
     for k in pairs(modManagedPals) do managedKeys[#managedKeys + 1] = k end
@@ -721,11 +839,17 @@ local function buildDispatchedPals(context, en)
         local rank = (pal and pal.suitabilities and entry.suit and pal.suitabilities[entry.suit]) or entry.rank or 1
         local sName = suitabilityLabel(entry.suit, en) or (en and "Work" or "作业")
         local targetText
-        if entry.kind == "gather" then
+        if entry.kind == "gather" or entry.kind == "farm" or entry.kind == "ranch" then
             local matLabel = entry.productItem and itemLabel(context, entry.productItem)
                 or (entry.stationMasterId and game.stationLabel and game.stationLabel(context, entry.stationMasterId))
-                or entry.stationMasterId or (en and "Gathering Pit" or "采集点")
-            targetText = (en and "Gather · %s" or "采集 · %s"):format(matLabel)
+                or entry.stationMasterId
+                or (entry.kind == "farm" and (en and "Plantation" or "农田")
+                    or (entry.kind == "ranch" and (en and "Ranch" or "牧场")
+                    or (en and "Gathering Pit" or "采集点")))
+            local prefix = entry.kind == "farm" and (en and "Farm · %s" or "农作 · %s")
+                or (entry.kind == "ranch" and (en and "Ranch · %s" or "牧场 · %s")
+                or (en and "Gather · %s" or "采集 · %s"))
+            targetText = prefix:format(matLabel)
         else
             local st = entry.stationId and snapshot and snapshot.stationIds and snapshot.stationIds[entry.stationId]
             local queueItem = st and st.queueItem
@@ -862,7 +986,14 @@ local function describeResourceSupport(context, itemId, en)
         if g.productItem == itemId then
             pits = pits + 1
             if not pitSuitId and g.workSuitability then pitSuitId = g.workSuitability end
-            if (g.assignedWorkers or 0) > 0 then activePits = activePits + 1 end
+            if (g.assignedWorkers or 0) > 0 or (g.kind == "farm" and g.cropState == 3) then activePits = activePits + 1 end
+        end
+    end
+    for _, r in ipairs((snapshot and snapshot.ranches) or {}) do
+        if r.producedItems and r.producedItems[itemId] then
+            pits = pits + 1
+            if not pitSuitId then pitSuitId = 13 end
+            if (r.assignedWorkers or 0) > 0 then activePits = activePits + 1 end
         end
     end
     local pitText
@@ -1036,6 +1167,17 @@ local function buildTraceForCode(context, code, itemId, campId, rawMsg, row, en,
                 or "补充库存或领取远征奖励后，点击「立即重规划并重试」。",
         }
         return orderSummary, cause, steps, (not hasPit and expStepHint) or step1
+    elseif code == "delivery_stall" then
+        local detailSuffix = (type(rawMsg) == "string" and rawMsg ~= "") and ("（" .. rawMsg .. "）") or ""
+        local detailSuffixEn = (type(rawMsg) == "string" and rawMsg ~= "") and (" (" .. rawMsg .. ")") or ""
+        local cause = en
+            and ("The finished item is still in the production station and has not reached base storage" .. detailSuffixEn .. ".")
+            or ("成品仍留在生产设备，尚未进入对应据点的箱子" .. detailSuffix .. "。")
+        local step = (en and "At %s, check that a chest accepts the item and has free slots (or a Pal can carry it)."
+            or "检查 %s 是否有空余且允许收纳该物品的箱子，或搬运帕鲁是否可到达。"):format(campStr)
+        local manual = en and "To take over, move the output from the station to a chest in the same base."
+            or "需要接管时，将该设备的成品取出并放入同一据点的箱子。"
+        return orderSummary, cause, { step, manual }, step
     elseif code == "stall" then
         local hint = suitabilityHint(suitId, en)
         local cause = (en and "Active order made zero progress for over 90 seconds (%s). Usually caused by no matching Pal stationed, blocked pathing, low SAN/hungry Pal, or unpowered electric station."
@@ -1135,6 +1277,7 @@ end
 
 local function alertCategoryPrefix(code, en)
     if code == "blocked" then return en and "Review · " or "需核验 · "
+    elseif code == "delivery_stall" then return en and "Pickup stalled · " or "待搬运 · "
     elseif code == "stall" then return en and "Stalled · " or "停滞 · "
     elseif code == "energy" then return en and "No Power · " or "缺电 · "
     elseif code == "path" then return en and "Path · " or "路径 · "
@@ -1166,7 +1309,7 @@ local function classifyAlertSeverity(code, phase, pending, isAutomation)
         if isAutomation ~= true or (pending or 0) > 0 then return nil end
         return "warn"
     end
-    if code == "blocked" or code == "stall" or code == "energy" or code == "path"
+    if code == "blocked" or code == "stall" or code == "delivery_stall" or code == "energy" or code == "path"
         or code == "technology" or code == "station" or code == "recipe" or code == "fail" then
         return "error"
     end
@@ -1234,15 +1377,16 @@ local function buildGoalExceptions(context, evalRows, en)
         table.sort(stallKeys)
         for _, item in ipairs(stallKeys) do
             local stDiag = goalRuntime.stallDiagnostics[item]
+            local code = stDiag.code
             local itemStr = itemLabel(context, item)
             local campStr = stDiag.camp and safeCampLabel(snapshot, stDiag.camp) or ""
-            local detail = stDiag.message or ""
+            local detail = en and stDiag.messageEn or stDiag.message or ""
             if campStr ~= "" then detail = detail .. " (" .. campStr .. ")" end
             local summary, cause, steps, suggestion = buildTraceForCode(
-                context, "stall", item, stDiag.camp, detail, nil, en,
+                context, code, item, stDiag.camp, detail, nil, en,
                 { station = stDiag.station, suitability = stDiag.suitability })
-            addExc("stall:" .. item, "stall", item,
-                alertCategoryPrefix("stall", en) .. itemStr,
+            addExc(code .. ":" .. item, code, item,
+                alertCategoryPrefix(code, en) .. itemStr,
                 detail, false, "error", {
                     orderSummary = summary, cause = cause, steps = steps, suggestion = suggestion,
                     itemId = item, campId = stDiag.camp,
@@ -1358,6 +1502,14 @@ local function reviewReasonCopy(reasonCode, en)
         return en and "Order unconfirmed after 90s" or "订单超 90 秒未在队列或库存中确认",
             en and "Check if the order finished into chests or was canceled, then confirm below."
                 or "核对设备是否已完成入箱或被手动取消，确认无误后点击下方继续。"
+    elseif reasonCode == "request_unconfirmed" then
+        return en and "Production request outcome unknown" or "生产请求结果待核验",
+            en and "Check the station queue and base chests before continuing."
+                or "核对生产设备队列和据点箱子后再继续。"
+    elseif reasonCode == "collect_unconfirmed" then
+        return en and "Station output collection mismatch" or "设备成品入箱数量异常",
+            en and "Check the station output slot and base chests for item count before resuming."
+                or "核对设备产出槽与据点箱子内物品数量，确认无误后点击下方解除锁定。"
     end
     return en and "Unconfirmed record from previous session" or "上次会话遗留的未确认记录",
         en and "Verify current station queue and base stock, then confirm below to continue."
@@ -1512,6 +1664,12 @@ local function draw(context, plan, drawOpts)
         end
     end
     local availableMaterial = planner.materialStock(snapshot, displayGoals, { runtime = displayRuntime })
+    local drawRanchSupply = nil
+    if workforceLoaded and workforce.ranchSupplyItems and snapshot and type(snapshot.ranches) == "table" and #snapshot.ranches > 0 then
+        local staffWf = (cfg.palAutoDispatch ~= false and #detectedConflicts == 0) and workforceSnapshot or nil
+        local okR, rItems = pcall(workforce.ranchSupplyItems, snapshot, staffWf, cfg.disabledStations)
+        if okR and type(rItems) == "table" then drawRanchSupply = rItems end
+    end
     local rowByItem = {}
     for _, row in ipairs(evalRes.rows) do
         row.itemLabel = labelItem(row.itemId)
@@ -1528,7 +1686,7 @@ local function draw(context, plan, drawOpts)
                 row.productionStatus = plan.item == row.itemId and "ready" or "prerequisite"
             else
                 local fallback = candidateStatus(row.itemId, availableMaterial,
-                    math.max(1, row.target - row.current), row.campId, context.currentCamp)
+                    math.max(1, row.target - row.current), row.campId, context.currentCamp, drawRanchSupply)
                 if fallback == "producing" or fallback == "ready" or fallback == "materials" then
                     row.productionStatus = fallback
                 else
@@ -1542,7 +1700,7 @@ local function draw(context, plan, drawOpts)
     end
     local candStart = os.clock()
     local candidates, candPage, candPages, totalCandidates = findGoalCandidates(
-        context, goalQuery, goalCandPage, rowByItem, availableMaterial)
+        context, goalQuery, goalCandPage, rowByItem, availableMaterial, drawRanchSupply)
     local candidatesMs = (os.clock() - candStart) * 1000
     goalCandPage = candPage
     local exceptions, needsReview = buildGoalExceptions(context, evalRes.rows, en)
@@ -1564,7 +1722,7 @@ local function draw(context, plan, drawOpts)
             or ((snapshot and snapshot.pending and snapshot.pending[goalItemId]) or 0)
         local requested = tonumber(goalTargetDraft)
         if requested and requested < 1 then requested = nil end
-        selStatus, selReason = candidateStatus(goalItemId, availableMaterial, requested, nil, context.currentCamp)
+        selStatus, selReason = candidateStatus(goalItemId, availableMaterial, requested, nil, context.currentCamp, drawRanchSupply)
         local matchedRow = rowByItem[goalItemId]
         if matchedRow and matchedRow.productionStatus then
             selStatus = matchedRow.productionStatus
@@ -1676,12 +1834,12 @@ local function draw(context, plan, drawOpts)
     end
 end
 
-local function activeRejections(now)
+local function activeRejections(now, currentCamp)
     now = now or os.time()
     local active = {}
     local earliestExpiry = nil
     for id, entry in pairs(rejected) do
-        if entry.expiry > now then
+        if entry.expiry > now and (not entry.remoteCamp or entry.remoteCamp ~= currentCamp) then
             active[id] = entry
             if not earliestExpiry or entry.expiry < earliestExpiry then
                 earliestExpiry = entry.expiry
@@ -1694,7 +1852,7 @@ end
 local function updatePlan(context, action, why)
     displayedPlan = nil
     if action and action.kind == "produce" then
-        local verb = (cfg.experimentalRemoteDispatch or action.station.camp == context.currentCamp)
+        local verb = (isRemoteDispatchEnabled() or action.station.camp == context.currentCamp)
             and "计划生产" or "到达目标据点后生产"
         displayedPlan = ("%s · %s  ×%d"):format(verb, itemLabel(context, action.item), action.batches * action.recipe.count)
     elseif action and action.kind == "transfer" then
@@ -1785,15 +1943,29 @@ local function reconcileDeliveries(nextSnapshot)
 end
 
 local function execute(context, nextSnapshot, action)
-    local result, reason, code, key
-    local execOpts = { experimentalRemoteDispatch = cfg.experimentalRemoteDispatch == true }
+    local ok, result, reason, code, detail, key, intent
+    local remoteEnabled = isRemoteDispatchEnabled()
+    local execOpts = { remoteDispatch = remoteEnabled, experimentalRemoteDispatch = remoteEnabled }
+    local requestCamp = action.destination or action.station.camp
+    local remote = requestCamp ~= context.currentCamp
+    local function handleRequestError()
+        if not intent then error(result) end
+        intent.manual = true
+        intent.reasonCode = action.kind == "transfer" and "transfer_unconfirmed" or "request_unconfirmed"
+        nextSnapshot.manualReview[action.item] = true
+        blocked = action.kind == "transfer" and "调拨待核验 · 补货已暂停" or ("订单待核验 · " .. action.item)
+        saveJournal()
+        automation = false
+        log(("Native %s outcome unknown camp=%s item=%s: %s"):format(action.kind, requestCamp, action.item, tostring(result)))
+        return blocked
+    end
     if action.kind == "produce" then
         local orderedBatches = action.batches
         local count = orderedBatches * action.recipe.count
         local camp = nextSnapshot.campById[action.station.camp]
         key = action.station.id .. "/" .. action.recipe.id
         local now = os.time()
-        result, reason, code = game.startOrder(context, action.station, action.recipe, action.batches, function(actualBatches)
+        ok, result, reason, code, detail = pcall(game.startOrder, context, action.station, action.recipe, action.batches, function(actualBatches)
             if type(actualBatches) == "number" and actualBatches >= 1 then
                 orderedBatches = actualBatches
                 count = actualBatches * action.recipe.count
@@ -1804,7 +1976,9 @@ local function execute(context, nextSnapshot, action)
                 missingSince = now, startedAt = now, storageKey = camp.storageKey,
             }
             saveJournal()
+            intent = deliveries[action.item]
         end, execOpts)
+        if not ok then return handleRequestError() end
         if result ~= nil then
             justSubmittedOrder = true
             rejected[key] = nil
@@ -1820,6 +1994,11 @@ local function execute(context, nextSnapshot, action)
                     camp.stock[mat] = math.max(0, (camp.stock[mat] or 0) - consumed)
                     nextSnapshot.stock[mat] = math.max(0, (nextSnapshot.stock[mat] or 0) - consumed)
                 end
+            end
+            if remote then
+                log(("Remote order %s: playerCamp=%s productionCamp=%s deliveryCamp=%s station=%s recipe=%s batches=%d")
+                    :format(result and "queue confirmed" or "awaiting queue", tostring(context.currentCamp),
+                        camp.id, tostring(action.targetCamp), action.station.id, action.recipe.id, orderedBatches))
             end
             if result then
                 deliveries[action.item].seen = true
@@ -1838,13 +2017,15 @@ local function execute(context, nextSnapshot, action)
         end
     else
         key = planner.routeKey(action.source, action.destination, action.item)
-        result, reason, code = game.move(context, nextSnapshot, action, function(amount)
+        ok, result, reason, code = pcall(game.move, context, nextSnapshot, action, function(amount)
             deliveries[false] = {
                 kind = "T", item = action.item, first = action.source,
                 second = action.destination, count = amount, baseline = 0,
             }
             saveJournal()
+            intent = deliveries[false]
         end, execOpts)
+        if not ok then return handleRequestError() end
         if result then
             rejected[key] = nil
             if goalLoaded then goalMod.clearFailure(goalRuntime, key) end
@@ -1861,6 +2042,10 @@ local function execute(context, nextSnapshot, action)
                 end
             end
             log(("Automatic transfer confirmed: %s ×%d"):format(action.item, result))
+            if remote then
+                log(("Remote transfer confirmed: playerCamp=%s source=%s destination=%s item=%s count=%d")
+                    :format(tostring(context.currentCamp), action.source, action.destination, action.item, result))
+            end
             return ("已调拨 %s ×%d"):format(itemLabel(context, action.item), result)
         end
         if result == false then
@@ -1886,13 +2071,26 @@ local function execute(context, nextSnapshot, action)
         suitability = action.station and action.station.workSuitability,
     }
     local previous = rejected[key]
+    if previous and previous.remoteCamp == context.currentCamp and previous.remoteCamp ~= nil then
+        previous = nil
+        if goalLoaded then goalMod.clearFailure(goalRuntime, key) end
+    end
     local backoff = goalLoaded and goalMod.recordFailure(goalRuntime, key, diag, now, previous and previous.attempts) or nil
     local attempts = backoff and backoff.attempts or (previous and previous.attempts + 1 or 1)
     rejected[key] = {
         attempts = attempts,
         expiry = backoff and backoff.untilTime or (now + 30),
         diagnostic = diag,
+        remoteCamp = remote and requestCamp or nil,
     }
+    local detailSuffix = (type(detail) == "string" and detail ~= "") and (" detail=" .. detail) or ""
+    if remote then
+        log(("Remote %s declined before request: playerCamp=%s targetCamp=%s route=%s code=%s reason=%s%s")
+            :format(action.kind, tostring(context.currentCamp), requestCamp, key, tostring(code), tostring(reason), detailSuffix))
+    else
+        log(("Local %s declined before request: playerCamp=%s targetCamp=%s route=%s code=%s reason=%s%s")
+            :format(action.kind, tostring(context.currentCamp), requestCamp, key, tostring(code), tostring(reason), detailSuffix))
+    end
     return reason
 end
 
@@ -1915,35 +2113,188 @@ local function releaseAllModManagedPals(context, reasonTag)
     end
 end
 
+local function collectGoalItemDependencies(snap, rootItem, outSet)
+    if not rootItem then return end
+    outSet[rootItem] = true
+    if not snap then return end
+    local byOutput = {}
+    for _, rec in pairs(snap.recipes or {}) do
+        if rec and rec.output then
+            byOutput[rec.output] = byOutput[rec.output] or {}
+            byOutput[rec.output][#byOutput[rec.output] + 1] = rec
+        end
+    end
+    for outItem, list in pairs(snap.recipeCatalogByOutput or {}) do
+        if not byOutput[outItem] then
+            byOutput[outItem] = list
+        end
+    end
+    local queue = { { item = rootItem, depth = 0 } }
+    local head = 1
+    while head <= #queue do
+        local cur = queue[head]
+        head = head + 1
+        if cur.depth < 16 then
+            for _, rec in ipairs(byOutput[cur.item] or {}) do
+                for mat, units in pairs(rec.materials or {}) do
+                    if type(units) == "number" and units > 0 and not outSet[mat] then
+                        outSet[mat] = true
+                        queue[#queue + 1] = { item = mat, depth = cur.depth + 1 }
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function cancelOrphanedOrdersForRemovedGoal(context, removedGoal)
+    if not context or not removedGoal or not removedGoal.itemId or removedGoal.completed == true then return 0 end
+    local removedNeeds = {}
+    collectGoalItemDependencies(snapshot, removedGoal.itemId, removedNeeds)
+    local remainingNeeds = {}
+    for _, g in ipairs(goalList or {}) do
+        if g.enabled ~= false and g.itemId and not (g.batchCount ~= nil and g.completed == true) then
+            local gid = g.id or (goalLoaded and goalMod.makeId(g.campId, g.itemId))
+            if not (goalRuntime and goalRuntime.met and gid and goalRuntime.met[gid] == true) then
+                collectGoalItemDependencies(snapshot, g.itemId, remainingNeeds)
+            end
+        end
+    end
+
+    local toCancel = {}
+    for key, rec in pairs(deliveries) do
+        if key ~= false and type(rec) == "table" and rec.kind == "P" and not rec.manual
+            and rec.item and removedNeeds[rec.item] and not remainingNeeds[rec.item] then
+            toCancel[#toCancel + 1] = { key = key, rec = rec }
+        end
+    end
+    table.sort(toCancel, function(a, b) return tostring(a.rec.item) < tostring(b.rec.item) end)
+
+    local cancelledCount = 0
+    local journalChanged = false
+    for _, entry in ipairs(toCancel) do
+        local rec = entry.rec
+        if type(game.cancelOrder) == "function" then
+            local okC, doneC, noteC = pcall(game.cancelOrder, context, rec.first, rec.recipe, rec.second)
+            local canDropRecord = okC and doneC == true and (noteC == "cancelled" or rec.seen == true)
+            if canDropRecord then
+                if noteC == "cancelled" then
+                    cancelledCount = cancelledCount + 1
+                end
+                deliveries[entry.key] = nil
+                journalChanged = true
+                orderProgressTrack[rec.item] = nil
+                if goalRuntime and goalRuntime.stallDiagnostics then
+                    goalRuntime.stallDiagnostics[rec.item] = nil
+                end
+                if rec.first then
+                    stationCollectCooldown[rec.first] = nil
+                    stationCollectBlocked[rec.first] = nil
+                    for instKey, palEntry in pairs(modManagedPals) do
+                        if palEntry.stationId == rec.first and game.unassignWorker then
+                            local okU, doneU = pcall(game.unassignWorker, context, palEntry.campGuid, palEntry.workGuid, palEntry.palIdTable)
+                            if okU and doneU then
+                                modManagedPals[instKey] = nil
+                                log(("Pal auto-dispatch released %s (goal_cancelled)"):format(tostring(palEntry.palName or instKey)))
+                            end
+                        end
+                    end
+                end
+                if snapshot then
+                    if snapshot.awaiting then snapshot.awaiting[rec.item] = nil end
+                    if snapshot.awaitingCampByItem then snapshot.awaitingCampByItem[rec.item] = nil end
+                    if snapshot.inTransit then snapshot.inTransit[rec.item] = nil end
+                    if snapshot.inTransitByCamp and rec.second and snapshot.inTransitByCamp[rec.second] then
+                        snapshot.inTransitByCamp[rec.second][rec.item] = nil
+                    end
+                    local st = rec.first and snapshot.stationIds and snapshot.stationIds[rec.first]
+                    if st then st.collectBlockedReason = nil end
+                    if st then
+                        st.queueItem = nil
+                        st.queueCount = 0
+                        st.activeRecipe = nil
+                        st.idle = ((st.outputCount or 0) == 0)
+                    end
+                    local remainingQueued = 0
+                    for _, s in ipairs(snapshot.stations or {}) do
+                        if s.queueItem == rec.item and (s.queueCount or 0) > 0 then
+                            remainingQueued = remainingQueued + s.queueCount
+                        end
+                    end
+                    if snapshot.queued then
+                        snapshot.queued[rec.item] = remainingQueued > 0 and remainingQueued or nil
+                    end
+                    countPending(snapshot)
+                end
+                log(("Cancelled native station order on goal removal: station=%s camp=%s recipe=%s item=%s (%s)"):format(
+                    tostring(rec.first), tostring(rec.second), tostring(rec.recipe), tostring(rec.item), tostring(noteC or "cancelled")))
+            else
+                log(("Station order cancel deferred on goal removal: station=%s item=%s (%s)"):format(
+                    tostring(rec.first), tostring(rec.item), tostring(okC and noteC or doneC)))
+            end
+        end
+    end
+
+    -- Also release any MOD-managed gathering/farm/ranch Pals exclusively serving the removed goal
+    if game.unassignWorker then
+        for instKey, palEntry in pairs(modManagedPals) do
+            if (palEntry.kind == "gather" or palEntry.kind == "farm" or palEntry.kind == "ranch")
+                and palEntry.productItem and removedNeeds[palEntry.productItem] and not remainingNeeds[palEntry.productItem] then
+                local okU, doneU = pcall(game.unassignWorker, context, palEntry.campGuid, palEntry.workGuid, palEntry.palIdTable)
+                if okU and doneU then
+                    modManagedPals[instKey] = nil
+                    log(("Pal auto-dispatch released %s (%s goal_cancelled)"):format(
+                        tostring(palEntry.palName or instKey), tostring(palEntry.productItem)))
+                end
+            end
+        end
+    end
+
+    if journalChanged then
+        local okSave, errSave = pcall(saveJournal)
+        if not okSave then
+            blocked = journalError or blocked
+            automation = false
+            log("Failed to save journal after goal cancellation: " .. tostring(errSave))
+        end
+        planDirty = true
+    end
+    return cancelledCount
+end
+
 local function updateOrderStalls(nextSnapshot)
     goalRuntime.stallDiagnostics = goalRuntime.stallDiagnostics or {}
-    if not automation then
+    if not automation or not nextSnapshot or nextSnapshot.incomplete then
         orderProgressTrack = {}
         goalRuntime.stallDiagnostics = {}
         return
     end
-    if not nextSnapshot or nextSnapshot.incomplete then return end
     local now = nextSnapshot.at or os.time()
     local activeItems = {}
     for _, rec in pairs(deliveries) do
         if rec.kind == "P" and not rec.manual and rec.item and rec.first then
             local st = nextSnapshot.stationIds and nextSnapshot.stationIds[rec.first]
-            if st and st.queueItem == rec.item and (st.queueCount or 0) > 0 then
+            local queued = st and st.activeRecipe == rec.recipe and st.queueItem == rec.item and (st.queueCount or 0) or 0
+            local buffered = st and st.outputItem == rec.item and (st.outputCount or 0) or 0
+            local waitingForPickup = st and not st.queueUnknown and (st.queueCount or 0) == 0 and buffered > 0
+            if st and st.camp == rec.second and (queued > 0 or waitingForPickup) then
                 activeItems[rec.item] = true
                 local progBp = math.floor((st.workProgress or 0) * 10000 + 0.5)
-                local sig = ("%s:%d:%d"):format(st.id, st.queueCount, progBp)
+                local sig = ("%s:%d:%d:%d"):format(st.id, queued, buffered, queued > 0 and progBp or 0)
                 local prev = orderProgressTrack[rec.item]
                 if not prev or prev.sig ~= sig then
                     orderProgressTrack[rec.item] = { sig = sig, since = now }
                     goalRuntime.stallDiagnostics[rec.item] = nil
                 elseif (now - prev.since) >= 90 then
                     goalRuntime.stallDiagnostics[rec.item] = {
-                        code = "stall",
-                        message = ("设备停滞超90秒（余 %d），请检查路径/供电/帕鲁"):format(st.queueCount),
+                        code = waitingForPickup and "delivery_stall" or "stall",
+                        message = waitingForPickup and ("成品超 90 秒未入箱（设备内 %d）"):format(buffered)
+                            or ("设备停滞超90秒（余 %d），请检查路径/供电/帕鲁"):format(queued),
+                        messageEn = waitingForPickup and ("Finished item waiting over 90 seconds (%d at station)"):format(buffered) or nil,
                         item = rec.item,
                         camp = st.camp,
                         station = st.id,
-                        suitability = st.workSuitability,
+                        suitability = waitingForPickup and 12 or st.workSuitability,
                         severity = "error",
                     }
                 end
@@ -1994,6 +2345,327 @@ local function backgroundScanInterval()
     return nil
 end
 
+local function syncStationCollectBlocked(nextSnapshot)
+    if not nextSnapshot or not nextSnapshot.stations then return end
+    local now = nextSnapshot.at or os.time()
+    for _, st in ipairs(nextSnapshot.stations) do
+        if (st.outputCount or 0) == 0 then
+            stationCollectBlocked[st.id] = nil
+            stationCollectCooldown[st.id] = nil
+            st.collectBlockedReason = nil
+        else
+            local blk = stationCollectBlocked[st.id]
+            if blk and blk.untilTime and now < blk.untilTime then
+                st.collectBlockedReason = blk.reason
+            else
+                if blk then stationCollectBlocked[st.id] = nil end
+                st.collectBlockedReason = nil
+            end
+        end
+    end
+end
+
+-- Identifies crafting stations needed (directly or via up to 4-hop recipe prerequisites)
+-- by currently enabled, non-completed, unmet goals. Used so collectReadyOutputs can safely
+-- clear a manual canTransportOut==false residual output ONLY when an active goal needs that station.
+local function neededStationsForActiveGoals(nextSnapshot)
+    local needed = {}
+    if not nextSnapshot or not nextSnapshot.stations then return needed end
+    local disabledMap = cfg.disabledStations or {}
+    local activeUnmetGoalIds = {}
+    local queue = {}
+    local visited = {}
+    local function pushItem(itemId, depth)
+        if not itemId or visited[itemId] or depth > 4 then return end
+        visited[itemId] = true
+        queue[#queue + 1] = { item = itemId, depth = depth }
+    end
+    local function markSameOutputStations(campId, itemId)
+        for _, st in ipairs(nextSnapshot.stations) do
+            if not disabledMap[st.id] and st.outputItem == itemId and (st.outputCount or 0) > 0
+                and (campId == "*" or st.camp == campId) then
+                needed[st.id] = true
+            end
+        end
+    end
+    if goalLoaded and type(goalList) == "table" and #goalList > 0 then
+        for _, g in ipairs(goalList) do
+            if g.enabled ~= false and g.itemId and not (g.batchCount ~= nil and g.completed == true) then
+                local gid = g.id or goalMod.makeId(g.campId, g.itemId)
+                local isMet = goalRuntime and goalRuntime.met and gid and goalRuntime.met[gid] == true
+                local cur = goalMod.campStock(nextSnapshot, g.campId, g.itemId)
+                local target = g.target or 0
+                if not isMet and cur < target then
+                    if gid then activeUnmetGoalIds[gid] = true end
+                    markSameOutputStations(g.campId, g.itemId)
+                    local pend = goalMod.campPending(nextSnapshot, g.campId, g.itemId)
+                    if cur + pend < target then
+                        pushItem(g.itemId, 0)
+                    end
+                end
+            end
+        end
+    elseif type(goals) == "table" then
+        for itemId, target in pairs(goals) do
+            local cur = (nextSnapshot.stock and nextSnapshot.stock[itemId]) or 0
+            if type(target) == "number" and cur < target then
+                activeUnmetGoalIds["*:" .. itemId] = true
+                markSameOutputStations("*", itemId)
+                local pend = (nextSnapshot.pending and nextSnapshot.pending[itemId]) or 0
+                if cur + pend < target then
+                    pushItem(itemId, 0)
+                end
+            end
+        end
+    end
+
+    -- Only honor prior-tick delivery diagnostics whose owning goal is still enabled, uncompleted, and unmet.
+    local goalDiags = goalRuntime and goalRuntime.goalDiagnostics
+    if type(goalDiags) == "table" then
+        for gid, diag in pairs(goalDiags) do
+            if activeUnmetGoalIds[gid] and type(diag) == "table" and diag.station
+                and not disabledMap[diag.station]
+                and (diag.code == "delivery" or diag.code == "delivery_stall") then
+                needed[diag.station] = true
+            end
+        end
+    end
+    if #queue == 0 then return needed end
+
+    local stationsByOutput = ensureSnapshotOutputIndex(nextSnapshot)
+    local availMat = nil
+    if planner and planner.materialStock then
+        local okMat, matFn = pcall(planner.materialStock, nextSnapshot, goalList, { runtime = goalRuntime })
+        if okMat and type(matFn) == "function" then availMat = matFn end
+    end
+
+    local head = 1
+    while head <= #queue do
+        local node = queue[head]
+        head = head + 1
+        local entries = stationsByOutput and stationsByOutput[node.item]
+        if entries then
+            for _, entry in ipairs(entries) do
+                if not disabledMap[entry.station.id] then
+                    needed[entry.station.id] = true
+                    if node.depth < 4 then
+                        for mat, units in pairs((entry.recipe and entry.recipe.materials) or {}) do
+                            local needQty = math.max(1, tonumber(units) or 1)
+                            local hasEnough = false
+                            if availMat then
+                                local okA, a = pcall(availMat, entry.station.camp, mat)
+                                if okA and type(a) == "number" and a >= needQty then
+                                    hasEnough = true
+                                end
+                            end
+                            if not hasEnough then
+                                pushItem(mat, node.depth + 1)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return needed
+end
+
+local function collectReadyOutputs(context, nextSnapshot)
+    syncStationCollectBlocked(nextSnapshot)
+    if not automation or blocked or not nextSnapshot or nextSnapshot.incomplete then return false, false end
+    if type(game.collectStationOutput) ~= "function" then return false, false end
+    local now = nextSnapshot.at or os.time()
+    local neededStations = nil
+    local targets = {}
+    for _, st in ipairs(nextSnapshot.stations or {}) do
+        local isTracked = st.outputItem ~= nil and nextSnapshot.awaiting and nextSnapshot.awaiting[st.outputItem] == st.id
+        local stationEnabled = isTracked or not (cfg.disabledStations and cfg.disabledStations[st.id])
+        if st.model ~= nil and (st.queueCount or 0) == 0 and not st.queueUnknown
+            and (st.outputCount or 0) > 0 and st.outputItem ~= nil
+            and stationEnabled then
+            local transportAllowed = isTracked or (st.canTransportOut ~= false)
+            if not transportAllowed then
+                if neededStations == nil then
+                    neededStations = neededStationsForActiveGoals(nextSnapshot)
+                end
+                if neededStations[st.id] == true then
+                    transportAllowed = true
+                end
+            end
+            if transportAllowed then
+                targets[#targets + 1] = st
+            end
+        end
+    end
+    for _, g in ipairs(nextSnapshot.gatherers or {}) do
+        if g.model ~= nil and (g.kind == "gatherer" or g.kind == "multi_product")
+            and (g.outputCount or 0) > 0 and g.outputItem ~= nil
+            and not (cfg.disabledStations and cfg.disabledStations[g.id]) then
+            targets[#targets + 1] = g
+        end
+    end
+    if #targets == 0 then return false, false end
+
+    local collectedAny = false
+    local attempts = 0
+    for _, st in ipairs(targets) do
+        if attempts >= 2 then break end
+        local cooldownUntil = stationCollectCooldown[st.id]
+        local remoteEnabled = isRemoteDispatchEnabled()
+        local allowedCamp = (st.camp == context.currentCamp) or remoteEnabled
+        local heldByOtherOrder = st.outputItem ~= nil
+            and journal.holdsStock(nextSnapshot, st.outputItem, st.camp)
+            and (not nextSnapshot.awaiting or nextSnapshot.awaiting[st.outputItem] ~= st.id)
+        if allowedCamp and not heldByOtherOrder and (not cooldownUntil or now >= cooldownUntil) then
+            attempts = attempts + 1
+            local rpcAttempted = false
+            local execOpts = {
+                remoteDispatch = remoteEnabled,
+                experimentalRemoteDispatch = remoteEnabled,
+                onBeforeRpc = function() rpcAttempted = true end,
+            }
+            local ok, received, movedItemOrReason, failCode = pcall(game.collectStationOutput, context, nextSnapshot, st, execOpts)
+            if not ok then
+                if not rpcAttempted then
+                    stationCollectCooldown[st.id] = now + 60
+                    log(("Station output collect deferred before RPC station=%s camp=%s item=%s: %s"):format(
+                        tostring(st.id), tostring(st.camp), tostring(st.outputItem), tostring(received)))
+                else
+                    automation = false
+                    local item = st.outputItem or "Unknown"
+                    local rec = st.outputItem and deliveries[st.outputItem]
+                    if rec and rec.kind == "P" and rec.first == st.id then
+                        rec.manual = true
+                        rec.reasonCode = "collect_unconfirmed"
+                        nextSnapshot.manualReview[rec.item] = true
+                        blocked = "订单待核验 · " .. rec.item
+                        pcall(saveJournal)
+                    else
+                        if st.outputItem and st.outputItem:match("^[%w_%-]+$") and not deliveries[false] then
+                            deliveries[false] = {
+                                kind = "T", item = st.outputItem, first = st.camp, second = st.camp,
+                                count = math.max(1, tonumber(st.outputCount) or 1), baseline = 0,
+                                manual = true, reasonCode = "collect_unconfirmed",
+                            }
+                            pcall(saveJournal)
+                        end
+                        nextSnapshot.manualReview[item] = true
+                        blocked = "设备入箱待核验 · " .. tostring(item)
+                    end
+                    log(("Station output collect conservation error station=%s camp=%s item=%s: %s"):format(
+                        tostring(st.id), tostring(st.camp), tostring(item), tostring(received)))
+                    return collectedAny, true
+                end
+            elseif type(received) == "number" and received > 0 then
+                stationCollectCooldown[st.id] = nil
+                stationCollectBlocked[st.id] = nil
+                st.collectBlockedReason = nil
+                local item = type(movedItemOrReason) == "string" and movedItemOrReason or st.outputItem
+                if item then
+                    local camp = nextSnapshot.campById and nextSnapshot.campById[st.camp]
+                    if camp and camp.stock then
+                        camp.stock[item] = (camp.stock[item] or 0) + received
+                    end
+                    if nextSnapshot.stock then
+                        nextSnapshot.stock[item] = (nextSnapshot.stock[item] or 0) + received
+                    end
+                    if st.outputItem == item then
+                        st.outputCount = math.max(0, (st.outputCount or 0) - received)
+                        if st.outputCount == 0 then st.outputItem = nil end
+                    end
+                    if st.kind == nil and nextSnapshot.buffered and nextSnapshot.buffered[item] then
+                        local remBuf = math.max(0, nextSnapshot.buffered[item] - received)
+                        nextSnapshot.buffered[item] = remBuf > 0 and remBuf or nil
+                    end
+                    if st.kind == nil and (st.outputCount or 0) == 0 and (st.queueCount or 0) == 0 then
+                        if st.activeRecipe and st.model and st.model.GetCurrentRecipeId then
+                            local okRec, liveRec = pcall(function() return game.name(st.model:GetCurrentRecipeId()) end)
+                            if okRec and liveRec == nil then
+                                st.activeRecipe = nil
+                            end
+                        end
+                        if not st.activeRecipe then
+                            st.idle = true
+                        end
+                    end
+                end
+                collectedAny = true
+                log(("Station output collected to chest: station=%s camp=%s item=%s count=%d"):format(
+                    tostring(st.id), tostring(st.camp), tostring(item), received))
+            else
+                local isHardBlock = failCode == "transport"
+                    or movedItemOrReason == "原版未允许直接搬运出设备，等待帕鲁搬运"
+                    or movedItemOrReason == "请在单人或房主模式下使用"
+                if isHardBlock then
+                    stationCollectCooldown[st.id] = now + 120
+                    if st.kind == nil then
+                        local why = (type(movedItemOrReason) == "string" and movedItemOrReason ~= "")
+                            and movedItemOrReason or "仓库已满或无法自动入箱"
+                        stationCollectBlocked[st.id] = { untilTime = now + 120, reason = why }
+                        st.collectBlockedReason = why
+                        log(("Station output collect blocked: station=%s camp=%s item=%s reason=%s"):format(
+                            tostring(st.id), tostring(st.camp), tostring(st.outputItem), why))
+                    end
+                elseif failCode == "access" then
+                    stationCollectCooldown[st.id] = now + 10
+                elseif st.kind ~= nil then
+                    stationCollectCooldown[st.id] = now + 120
+                end
+            end
+        end
+    end
+    return collectedAny, false
+end
+
+local function buildDispatchPriorities(nextSnapshot, missingMaterials)
+    local stationPriorities = {}
+    local materialPriorities = {}
+    local itemWeight = {}
+    local readySkips = goalRuntime and goalRuntime.readySkips or {}
+    local goalDiags = goalRuntime and goalRuntime.goalDiagnostics or {}
+    local stallDiags = goalRuntime and goalRuntime.stallDiagnostics or {}
+    for _, g in ipairs(goalList or {}) do
+        if g.enabled ~= false and g.itemId and not (g.batchCount ~= nil and g.completed == true) then
+            local gid = g.id or (goalLoaded and goalMod.makeId(g.campId, g.itemId))
+            if not (goalRuntime and goalRuntime.met and gid and goalRuntime.met[gid] == true) then
+                local overdue = (gid and (readySkips[gid] or 0) >= 4) and (1000 + (readySkips[gid] or 0) * 10) or 0
+                local prio = (g.priority or 0) * 100
+                local cur = goalLoaded and goalMod.campStock(nextSnapshot, g.campId, g.itemId) or 0
+                local target = math.max(1, tonumber(g.target) or 1)
+                local urgency = math.max(0, math.min(50, math.floor((target - cur) / target * 50)))
+                local w = overdue + prio + urgency + 10
+                if not itemWeight[g.itemId] or w > itemWeight[g.itemId] then
+                    itemWeight[g.itemId] = w
+                end
+                local diag = gid and goalDiags[gid]
+                if diag then
+                    if diag.station and (not stationPriorities[diag.station] or w > stationPriorities[diag.station]) then
+                        stationPriorities[diag.station] = w
+                    end
+                    if diag.item and (not itemWeight[diag.item] or w > itemWeight[diag.item]) then
+                        itemWeight[diag.item] = w
+                    end
+                end
+            end
+        end
+    end
+    for _, st in ipairs((nextSnapshot and nextSnapshot.stations) or {}) do
+        if st.id and st.queueItem then
+            local w = itemWeight[st.queueItem] or 0
+            if stallDiags[st.queueItem] then w = w + 500 end
+            if w > 0 and (not stationPriorities[st.id] or w > stationPriorities[st.id]) then
+                stationPriorities[st.id] = w
+            end
+        end
+    end
+    for mat, qty in pairs(missingMaterials or {}) do
+        if type(qty) == "number" and qty > 0 then
+            materialPriorities[mat] = (itemWeight[mat] or 0) + math.min(50, qty)
+        end
+    end
+    return stationPriorities, materialPriorities
+end
+
 local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
     if not workforceLoaded or not workforce.scanLiveWorkers then return false end
     local hasManaged = next(modManagedPals) ~= nil
@@ -2011,9 +2683,9 @@ local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
         if computedMissing then return missingMaterials end
         computedMissing = true
         if goalLoaded and #goalList > 0 and planner.collectMissingMaterials then
-            local _, planOpts = planningInputs()
-            if not cfg.experimentalRemoteDispatch then planOpts.onlyCamp = context.currentCamp end
-            planOpts.rejected = activeRejections()
+            local _, planOpts = planningInputs(nextSnapshot)
+            if not isRemoteDispatchEnabled() then planOpts.onlyCamp = context.currentCamp end
+            planOpts.rejected = activeRejections(nil, context.currentCamp)
             local okMiss, miss = pcall(planner.collectMissingMaterials, nextSnapshot, goalList, planOpts)
             if okMiss and type(miss) == "table" then missingMaterials = miss end
         end
@@ -2021,15 +2693,28 @@ local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
     end
     if not hasManaged and not hasActiveQueue then
         local needsGathering = false
-        if allow and hasActiveUnmetGoal() and #(nextSnapshot.gatherers or {}) > 0 then
+        local hasRawFacilities = #(nextSnapshot.gatherers or {}) > 0 or #(nextSnapshot.ranches or {}) > 0
+        if allow and hasActiveUnmetGoal() and hasRawFacilities then
             local miss = loadMissingMaterials()
             if miss and next(miss) ~= nil then
                 for _, g in ipairs(nextSnapshot.gatherers or {}) do
                     if g.productItem and (miss[g.productItem] or 0) > 0
                         and not (cfg.disabledStations and cfg.disabledStations[g.id])
-                        and g.isWorkable ~= false and not g.cannotApproach and not g.energyWaiting then
+                        and (not workforceOptLoaded or not workforceOpt.canStaffGatherer or workforceOpt.canStaffGatherer(g)) then
                         needsGathering = true
                         break
+                    end
+                end
+                if not needsGathering then
+                    for _, r in ipairs(nextSnapshot.ranches or {}) do
+                        if not (cfg.disabledStations and cfg.disabledStations[r.id])
+                            and r.isWorkable ~= false
+                            and (r.workState == nil or r.workState == 1)
+                            and not r.cannotApproach and not r.energyWaiting
+                            and (r.assignedWorkers or 0) < math.max(1, r.maxWorkers or 1) then
+                            needsGathering = true
+                            break
+                        end
                     end
                 end
             end
@@ -2045,11 +2730,14 @@ local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
     if not allowAssign and not hasManaged then return true end
     local now = nextSnapshot.at or os.time()
     loadMissingMaterials()
+    local stationPriorities, materialPriorities = buildDispatchPriorities(nextSnapshot, missingMaterials)
     local okPlan, dPlan = pcall(workforceOpt.dispatchPlan, nextSnapshot, workforceSnapshot, modManagedPals, workforceOptState, {
         conflicts = detectedConflicts,
         palAutoDispatch = allow,
         disabledStations = cfg.disabledStations,
         missingMaterials = missingMaterials,
+        stationPriorities = stationPriorities,
+        materialPriorities = materialPriorities,
         requirePalIdTable = true,
         deferDwell = true,
         now = now,
@@ -2107,14 +2795,15 @@ local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
                     assignedAt = now,
                 }
                 local suitName = suitabilityLabel(a.suit, false) or tostring(a.suit)
-                if a.kind == "gather" and a.productItem then
-                    lastPalDispatchNote = ("已派 %s 采集 %s (%sLv.%d)"):format(
-                        tostring(dispName), itemLabel(context, a.productItem), suitName, a.rank or 1)
+                if (a.kind == "gather" or a.kind == "farm" or a.kind == "ranch") and a.productItem then
+                    local verb = a.kind == "farm" and "农作" or (a.kind == "ranch" and "牧场产出" or "采集")
+                    lastPalDispatchNote = ("已派 %s %s %s (%sLv.%d)"):format(
+                        tostring(dispName), verb, itemLabel(context, a.productItem), suitName, a.rank or 1)
                 else
                     lastPalDispatchNote = ("已指派 %s → %s (Lv.%d)"):format(tostring(dispName), suitName, a.rank or 1)
                 end
-                log(("Pal auto-dispatch assigned (%s) %s -> station=%s suit=%s Lv.%d spd=%s"):format(
-                    tostring(a.kind or "craft"), tostring(dispName), tostring(a.stationId), suitName, a.rank or 1, tostring(a.speed or 0)))
+                log(("Pal auto-dispatch assigned (%s) %s -> camp=%s station=%s suit=%s Lv.%d spd=%s"):format(
+                    tostring(a.kind or "craft"), tostring(dispName), tostring(a.campKey), tostring(a.stationId), suitName, a.rank or 1, tostring(a.speed or 0)))
             else
                 log("Pal auto-dispatch assign skipped: " .. tostring(okA and errA or doneA))
             end
@@ -2137,9 +2826,19 @@ local function runExpeditionCycle(context, nextSnapshot, missingMaterials, force
         and #detectedConflicts == 0 and workforceOptLoaded and workforceOpt.canStaffGatherer
     for _, g in ipairs(nextSnapshot.gatherers or {}) do
         if g.productItem and not (cfg.disabledStations and cfg.disabledStations[g.id])
-            and g.isWorkable ~= false and not g.cannotApproach and not g.energyWaiting then
-            if (g.assignedWorkers or 0) > 0 or (canAssign and workforceOpt.canStaffGatherer(g)) then
+            and not g.cannotApproach and not g.energyWaiting then
+            local farmGrowing = g.kind == "farm" and g.cropState == 3
+            if farmGrowing or (g.isWorkable ~= false and ((g.assignedWorkers or 0) > 0 or (canAssign and workforceOpt.canStaffGatherer(g)))) then
                 gatherableSet[g.productItem] = true
+            end
+        end
+    end
+    if workforceLoaded and workforce.ranchSupplyItems then
+        local staffWf = (cfg.palAutoDispatch ~= false and #detectedConflicts == 0) and workforceSnapshot or nil
+        local okR, rItems = pcall(workforce.ranchSupplyItems, nextSnapshot, staffWf, cfg.disabledStations)
+        if okR and type(rItems) == "table" then
+            for itemId in pairs(rItems) do
+                gatherableSet[itemId] = true
             end
         end
     end
@@ -2209,6 +2908,7 @@ end
 local function discardNativeSnapshotRefs(nextSnapshot)
     for _, station in ipairs(nextSnapshot.stations) do station.model = nil end
     for _, gatherer in ipairs(nextSnapshot.gatherers or {}) do gatherer.model = nil end
+    for _, ranch in ipairs(nextSnapshot.ranches or {}) do ranch.model = nil end
     for _, exp in ipairs(nextSnapshot.expeditions or {}) do exp.model = nil; exp.uiModel = nil end
     for _, camp in ipairs(nextSnapshot.camps) do camp.containers = nil end
 end
@@ -2254,6 +2954,14 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
     local wasAutomation = automation
     local recStart = os.clock()
     local awaitingSubmission = reconcileDeliveries(nextSnapshot)
+    if automation and scheduled and not blocked and not nextSnapshot.incomplete then
+        local collectedAny, collectFailed = collectReadyOutputs(context, nextSnapshot)
+        if collectedAny and not collectFailed then
+            awaitingSubmission = reconcileDeliveries(nextSnapshot)
+        end
+    else
+        syncStationCollectBlocked(nextSnapshot)
+    end
     updateOrderStalls(nextSnapshot)
     if goalLoaded then
         goalMod.pruneFailures(goalRuntime, nextSnapshot.at)
@@ -2282,28 +2990,42 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
     if automation and scheduled then
         local planStart = os.clock()
         local onlyCamp
-        if not cfg.experimentalRemoteDispatch then onlyCamp = context.currentCamp end
+        if not isRemoteDispatchEnabled() then onlyCamp = context.currentCamp end
         if awaitingSubmission then
             lastTickMessage = "原版订单待确认 · 暂缓新请求"
-        elseif not onlyCamp and not cfg.experimentalRemoteDispatch then
+        elseif not onlyCamp and not isRemoteDispatchEnabled() then
             lastTickMessage = "等待进入生产据点"
         else
-            local activeGoals, planOpts = planningInputs()
-            local activeRej, nextExpiry = activeRejections(nextSnapshot.at)
+            local activeGoals, planOpts = planningInputs(nextSnapshot)
+            local activeRej, nextExpiry = activeRejections(nextSnapshot.at, context.currentCamp)
             goalRuntime.goalDiagnostics = {}
             planOpts.goalDiagnostics = goalRuntime.goalDiagnostics
             local action, why
             if goalLoaded and #goalList > 0 and planner.nextForGoals then
                 action, why = planner.nextForGoals(nextSnapshot, goalList, activeRej, onlyCamp, planOpts)
+                if not nextSnapshot.incomplete then
+                    goalMod.recordArbitration(goalRuntime, action and action.goalId, goalRuntime.goalDiagnostics, action and action.sharedGoalIds)
+                end
             else
                 action, why = planner.next(nextSnapshot, activeGoals, activeRej, onlyCamp, planOpts)
             end
             if action then
+                lastPlanIdleLogKey = nil
                 lastTickMessage = execute(context, nextSnapshot, action)
             else
                 lastTickMessage = why.message
                 plannedInRefresh = true
                 refreshPlan, refreshWhy, refreshNextExpiry = nil, why, nextExpiry
+                local idleKey = ("%s|%s|%s|%s|%s"):format(
+                    tostring(context.currentCamp), tostring(isRemoteDispatchEnabled()),
+                    tostring(why and why.item), tostring(why and why.code), tostring(why and why.message))
+                if manual or idleKey ~= lastPlanIdleLogKey then
+                    lastPlanIdleLogKey = idleKey
+                    log(("Plan idle: playerCamp=%s remote=%s item=%s goal=%s code=%s reason=%s"):format(
+                        tostring(context.currentCamp), tostring(isRemoteDispatchEnabled()),
+                        tostring(why and why.item), tostring(why and why.goal),
+                        tostring(why and why.code), tostring(why and why.message)))
+                end
             end
         end
         planMs = (os.clock() - planStart) * 1000
@@ -2337,9 +3059,9 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
         local expStart = os.clock()
         local missingMaterials = nil
         if goalLoaded and #goalList > 0 and planner.collectMissingMaterials then
-            local _, planOpts = planningInputs()
-            if not cfg.experimentalRemoteDispatch then planOpts.onlyCamp = context.currentCamp end
-            planOpts.rejected = activeRejections()
+            local _, planOpts = planningInputs(nextSnapshot)
+            if not isRemoteDispatchEnabled() then planOpts.onlyCamp = context.currentCamp end
+            planOpts.rejected = activeRejections(nil, context.currentCamp)
             local okMiss, miss = pcall(planner.collectMissingMaterials, nextSnapshot, goalList, planOpts)
             if okMiss and type(miss) == "table" then missingMaterials = miss end
         end
@@ -2554,6 +3276,7 @@ local function advancePreview(job)
         end
     end
     countPending(result)
+    syncStationCollectBlocked(result)
     snapshot = result
     planDirty = true
     if not automation and not hasInFlightDelivery() and next(modManagedPals) == nil then
@@ -2664,13 +3387,15 @@ local function handle(action, step)
         lastManualRefreshClock, lastToggleClock, lastWorkforceScanAt, lastAutoScanAt = nil, nil, 0, 0
         pendingImmediateRefresh, justSubmittedOrder = false, false
         orderProgressTrack = {}
+        stationCollectCooldown = {}
+        stationCollectBlocked = {}
         changedLabels = {}
         displayedPlan = nil
         viewPage, lastDiagnostic = 1, nil
         workforceOptState = {}
         modManagedPals, lastPalDispatchNote = {}, nil
         cachedPlan, cachedWhy, planDirty, planCamp, planRejectedExpiry = nil, nil, true, nil, nil
-        automation, rejected, lastTickMessage = false, {}, nil
+        automation, rejected, lastTickMessage, lastPlanIdleLogKey = false, {}, nil, nil
         journalPath = directory .. "../orders-" .. profile .. ".tsv"
         configPath = directory .. "../config-" .. profile .. ".tsv"
         if configLoaded then cfg = configMod.read(configPath) end
@@ -2801,10 +3526,11 @@ local function handle(action, step)
             if g.id == gid then existing = g; break end
         end
         local baseStock, target, batchCount
-        if existing and existing.enabled ~= false and existing.batchCount ~= nil
+        local continuesBatch = existing and existing.enabled ~= false and existing.batchCount ~= nil
             and existing.completed ~= true
             and not (goalRuntime and goalRuntime.met and goalRuntime.met[existing.id])
-            and curStock < existing.target then
+            and curStock < existing.target
+        if continuesBatch then
             baseStock = existing.baseStock or curStock
             target = math.min(1000000, baseStock + batchQty)
             batchCount = target - baseStock
@@ -2819,6 +3545,7 @@ local function handle(action, step)
                 or "当前库存已达上限（1000000），无法继续追加制造。"
         end
         if goalLoaded then
+            local resetArbitration = not continuesBatch or existing.target ~= target
             local prevList = cloneGoalList(goalList)
             local okUp, errUp = goalMod.upsert(goalList, campId, item, target, {
                 enabled = true,
@@ -2835,6 +3562,9 @@ local function handle(action, step)
                 return false, tostring(errSave)
             end
             if goalRuntime and goalRuntime.met then goalRuntime.met[gid] = nil end
+            if resetArbitration and goalRuntime.readySkips then
+                goalRuntime.readySkips[gid] = nil
+            end
             if goalRuntime and goalRuntime.goalDiagnostics then goalRuntime.goalDiagnostics[gid] = nil end
             if goalRuntime and goalRuntime.lastExceptions then goalRuntime.lastExceptions[gid] = nil end
         else
@@ -2935,6 +3665,8 @@ local function handle(action, step)
         lastExpeditionError = nil
         rejected = {}
         orderProgressTrack = {}
+        stationCollectCooldown = {}
+        stationCollectBlocked = {}
         if workforceOptState then
             workforceOptState.stationFailCount = {}
             workforceOptState.stationFailUntil = {}
@@ -3014,6 +3746,14 @@ local function handle(action, step)
                 end
             end
         end
+    elseif action == "goalCyclePriority" and type(step) == "table" and step.id
+        and panel.isOpen() and goalLoaded and not goalError then
+        local goal, previousPriority = goalMod.cyclePriority(goalList, step.id)
+        if goal then
+            local okSave, errSave = pcall(persistGoalList, profile, true)
+            if not okSave then goal.priority = previousPriority end
+            goalTargetError = not okSave and tostring(errSave) or nil
+        end
     elseif action == "goalToggle" and type(step) == "table" and step.id and goalLoaded then
         local prevList = cloneGoalList(goalList)
         local toggled = goalMod.toggle(goalList, step.id)
@@ -3029,9 +3769,22 @@ local function handle(action, step)
                     goalRuntime.met[step.id] = nil
                 end
                 if goalRuntime and goalRuntime.goalDiagnostics then goalRuntime.goalDiagnostics[step.id] = nil end
+                if goalRuntime.readySkips then goalRuntime.readySkips[step.id] = nil end
             end
         end
     elseif action == "goalRemove" and type(step) == "table" and step.id and goalLoaded then
+        local removedGoal = nil
+        for _, g in ipairs(goalList) do
+            if g.id == step.id then
+                removedGoal = {
+                    id = g.id,
+                    campId = g.campId,
+                    itemId = g.itemId,
+                    completed = (g.batchCount ~= nil and g.completed == true),
+                }
+                break
+            end
+        end
         local prevList = cloneGoalList(goalList)
         if goalMod.remove(goalList, step.id) then
             local okSave, errSave = pcall(persistGoalList, profile)
@@ -3042,6 +3795,13 @@ local function handle(action, step)
             else
                 if goalRuntime and goalRuntime.met then goalRuntime.met[step.id] = nil end
                 if goalRuntime and goalRuntime.goalDiagnostics then goalRuntime.goalDiagnostics[step.id] = nil end
+                if goalRuntime.readySkips then goalRuntime.readySkips[step.id] = nil end
+                local cancelled = cancelOrphanedOrdersForRemovedGoal(context, removedGoal)
+                if cancelled > 0 then
+                    lastTickMessage = (cfg.language == "en-US"
+                        and ("Cancelled %d active station order(s) for removed goal"):format(cancelled)
+                        or ("已取消该目标对应的 %d 笔设备在产订单"):format(cancelled))
+                end
             end
         end
     end
@@ -3106,7 +3866,7 @@ local function handle(action, step)
 
     if panel.isOpen() and (
         action == "goalCycleCamp" or action == "goalPickItem"
-        or action == "goalAddAndStart" or action == "goalToggle" or action == "goalRemove"
+        or action == "goalAddAndStart" or action == "goalCyclePriority" or action == "goalToggle" or action == "goalRemove"
         or action == "goalSearchItem" or action == "acknowledge" or action == "acknowledgeAndResume"
         or action == "goalCandPrev" or action == "goalCandNext"
         or action == "inspectException" or action == "closeExceptionDetail"
@@ -3172,10 +3932,10 @@ local function handle(action, step)
     local rejectionExpired = planRejectedExpiry ~= nil and now >= planRejectedExpiry
     local plan, why
     if planDirty or context.currentCamp ~= planCamp or rejectionExpired then
-        local activeGoals, planOpts = planningInputs()
-        local activeRej, nextExpiry = activeRejections(now)
+        local activeGoals, planOpts = planningInputs(snapshot)
+        local activeRej, nextExpiry = activeRejections(now, context.currentCamp)
         local onlyCamp
-        if not cfg.experimentalRemoteDispatch then onlyCamp = context.currentCamp end
+        if not isRemoteDispatchEnabled() then onlyCamp = context.currentCamp end
         if goalLoaded and #goalList > 0 and planner.nextForGoals then
             goalRuntime.goalDiagnostics = {}
             planOpts.goalDiagnostics = goalRuntime.goalDiagnostics
@@ -3184,7 +3944,7 @@ local function handle(action, step)
             if goalRuntime then goalRuntime.goalDiagnostics = {} end
             plan, why = planner.next(snapshot, activeGoals, activeRej, onlyCamp, planOpts)
         end
-        if not onlyCamp and not cfg.experimentalRemoteDispatch and plan then
+        if not onlyCamp and not isRemoteDispatchEnabled() and plan then
             why = {
                 code = "access",
                 message = "等待进入生产据点",
@@ -3633,6 +4393,7 @@ RegisterLoadMapPreHook(function()
     lastManualRefreshClock, lastToggleClock, lastWorkforceScanAt, lastAutoScanAt = nil, nil, 0, 0
     pendingImmediateRefresh, justSubmittedOrder = false, false
     orderProgressTrack = {}
+    stationCollectCooldown = {}
     goalRuntime = goalLoaded and goalMod.newRuntimeState()
         or { met = {}, failures = {}, lastExceptions = {}, goalDiagnostics = {}, stallDiagnostics = {} }
     automation, rejected, deliveries, lastTickMessage, blocked = false, {}, {}, nil, nil

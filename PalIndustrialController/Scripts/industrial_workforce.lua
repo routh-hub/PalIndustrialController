@@ -68,6 +68,189 @@ function M.baselineCatalog()
     return baselineSpecies
 end
 
+-- Pure-Lua read-only catalog of vanilla Palworld ranch Pal CharacterIDs -> dropped StaticItemIds.
+-- Avoids runtime MonsterParameterDataTable:ForEachRow traversal.
+M.ranchDrops = {
+    CowPal = { "Milk" },
+    ChickenPal = { "Egg" },
+    BeeKnight = { "Honey" },
+    CuteButterfly = { "Honey" },
+    SheepBall = { "Wool" },
+    Alpaca = { "Wool" },
+    WoolFox = { "Wool" },
+    SweetsSheep = { "CottonCandy" },
+    BerryGoat = { "Berries" },
+    Kelpie = { "PalFluid" },
+    Kelpie_Fire = { "FlameOrgan" },
+    LazyCatfish = { "HighQualityPalOil" },
+    LavaGirl = { "FlameOrgan" },
+    GhostBeast = { "Bone" },
+    GhostCandle = { "Bone" },
+    WhiteMoth = { "HighQualityCloth" },
+}
+
+local function stripSpeciesPrefix(characterId)
+    local s = characterId
+    while true do
+        local upper = s:upper()
+        if upper:sub(1, 5) == "BOSS_" then
+            s = s:sub(6)
+        elseif upper:sub(1, 9) == "PREDATOR_" then
+            s = s:sub(10)
+        elseif upper:sub(1, 4) == "GYM_" then
+            s = s:sub(5)
+        else
+            break
+        end
+    end
+    return s
+end
+
+function M.ranchDropsFor(characterId)
+    if type(characterId) ~= "string" or characterId == "" then return nil end
+    local direct = M.ranchDrops[characterId]
+    if direct then return direct end
+    local stripped = stripSpeciesPrefix(characterId)
+    local matched = M.ranchDrops[stripped]
+    if matched then return matched end
+    local lower = stripped:lower()
+    for k, drops in pairs(M.ranchDrops) do
+        if type(k) == "string" and k:lower() == lower then
+            return drops
+        end
+    end
+    return nil
+end
+
+local function isPalSick(pal)
+    if type(pal.sickType) == "number" and pal.sickType > 0 then return true end
+    if type(pal.sick) == "number" then return pal.sick > 0 end
+    return pal.sick == true
+end
+
+local function isPalUnhealthy(pal)
+    return pal.dead == true or isPalSick(pal) or (pal.sanity and pal.sanity < 40)
+        or (pal.stomachRate and pal.stomachRate < 0.25)
+end
+
+local function hasPalPassive(pal, skillName)
+    local list = pal.passives or pal.passiveSkills
+    if type(list) ~= "table" then return false end
+    if list[skillName] then return true end
+    for _, v in ipairs(list) do
+        if v == skillName then return true end
+    end
+    return false
+end
+
+local function isPalNocturnal(pal)
+    return pal.nocturnal == true or hasPalPassive(pal, "Nocturnal")
+end
+
+-- Returns { [itemId] = campId } for items actively produced by a workable non-disabled ranch
+-- in snapshot.ranches, or producible by an available healthy awake unfixed suit-13 Pal in a
+-- camp with a workable non-disabled ranch that has open worker slots.
+function M.ranchSupplyItems(snapshot, workforce, disabledStations)
+    local items = {}
+    if type(snapshot) ~= "table" or type(snapshot.ranches) ~= "table" then
+        return items
+    end
+    disabledStations = type(disabledStations) == "table" and disabledStations or nil
+
+    local ranches = {}
+    for _, r in ipairs(snapshot.ranches) do
+        if type(r) == "table" then
+            ranches[#ranches + 1] = r
+        end
+    end
+    table.sort(ranches, function(a, b)
+        local ca, cb = a.camp or "", b.camp or ""
+        if ca ~= cb then return ca < cb end
+        return (a.id or "") < (b.id or "")
+    end)
+
+    local campHasOpenRanch = {}
+    for _, r in ipairs(ranches) do
+        local usable = r.camp ~= nil
+            and not (disabledStations and disabledStations[r.id])
+            and r.isWorkable ~= false
+            and (r.workState == nil or r.workState == 1)
+            and not r.cannotApproach
+            and not r.energyWaiting
+        if usable then
+            if type(r.producedItems) == "table" then
+                for k, v in pairs(r.producedItems) do
+                    if type(k) == "number" and type(v) == "string" and v ~= "" then
+                        if not items[v] then items[v] = r.camp end
+                    elseif type(k) == "string" and k ~= "" and v and v ~= false and v ~= 0 then
+                        if not items[k] then items[k] = r.camp end
+                    end
+                end
+            end
+            local maxWorkers = math.max(1, r.maxWorkers or 1)
+            local fixedType = r.assignableFixedType
+            local fixedOk = (fixedType == nil or fixedType == 0 or fixedType == 2)
+            if fixedOk and (r.assignedWorkers or 0) < maxWorkers and (r.fixedWorkers or 0) < maxWorkers then
+                campHasOpenRanch[r.camp] = true
+            end
+        end
+    end
+
+    if type(workforce) == "table" and workforce.readable ~= false and type(workforce.camps) == "table" then
+        local campKeys = {}
+        for campId in pairs(campHasOpenRanch) do
+            campKeys[#campKeys + 1] = campId
+        end
+        table.sort(campKeys)
+        for _, campId in ipairs(campKeys) do
+            for _, pal in ipairs(workforce.camps[campId] or {}) do
+                local rank = pal.suitabilities and pal.suitabilities[13] or 0
+                if rank > 0
+                    and not (pal.disabled and pal.disabled[13])
+                    and not pal.isFixed
+                    and not isPalUnhealthy(pal)
+                    and (not pal.sleeping or isPalNocturnal(pal)) then
+                    local drops = M.ranchDropsFor(pal.characterId)
+                    if type(drops) == "table" then
+                        for _, itemId in ipairs(drops) do
+                            if type(itemId) == "string" and itemId ~= "" and not items[itemId] then
+                                items[itemId] = campId
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return items
+end
+
+-- Returns { [campId] = { [suit] = totalScore } } summing (rank * 100 + craftSpeed)
+-- of healthy, awake/nocturnal, non-disabled workers in each camp.
+function M.campSuitabilityPower(workforce)
+    local power = {}
+    if type(workforce) ~= "table" or workforce.readable == false or type(workforce.camps) ~= "table" then
+        return power
+    end
+    for campId, workers in pairs(workforce.camps) do
+        local campPower = {}
+        for _, pal in ipairs(workers or {}) do
+            if not isPalUnhealthy(pal) and (not pal.sleeping or isPalNocturnal(pal)) then
+                for suit, rank in pairs(pal.suitabilities or {}) do
+                    if type(rank) == "number" and rank > 0 and not (pal.disabled and pal.disabled[suit]) then
+                        local spd = (pal.craftSpeeds and type(pal.craftSpeeds[suit]) == "number")
+                            and pal.craftSpeeds[suit] or 0
+                        campPower[suit] = (campPower[suit] or 0) + (rank * 100 + spd)
+                    end
+                end
+            end
+        end
+        power[campId] = campPower
+    end
+    return power
+end
+
 function M.detectConflicts(modsParentDir, extraMods)
     local found = {}
     if not modsParentDir then return found end
