@@ -2,6 +2,254 @@ local i18n = require("industrial_i18n")
 
 local M = {}
 
+local MAX_TELEMETRY_ENTRIES = 256
+local TELEMETRY_EMA_ALPHA = 0.3
+
+local function nonEmptyKey(v)
+    if type(v) == "string" then
+        return v ~= "" and v or nil
+    elseif type(v) == "number" and v == v then
+        return tostring(v)
+    end
+    return nil
+end
+
+local function evictIfFull(map, maxEntries)
+    local limit = maxEntries or MAX_TELEMETRY_ENTRIES
+    local count = 0
+    for _ in pairs(map) do
+        count = count + 1
+    end
+    while count >= limit do
+        local oldestKey, oldestAt = nil, nil
+        for k, entry in pairs(map) do
+            local at = (type(entry) == "table" and tonumber(entry.lastAt)) or 0
+            if oldestKey == nil or at < oldestAt or (at == oldestAt and tostring(k) < tostring(oldestKey)) then
+                oldestKey = k
+                oldestAt = at
+            end
+        end
+        if oldestKey == nil then break end
+        map[oldestKey] = nil
+        count = count - 1
+    end
+end
+
+local function recomputeEntry(e)
+    local total = (e.completeCount or 0) + (e.stallCount or 0) + (e.declineCount or 0)
+    e.failRate = total > 0 and (((e.stallCount or 0) + (e.declineCount or 0)) / total) or 0
+    e.unitsPerMin = (e.emaSecPerUnit and e.emaSecPerUnit > 0) and (60 / e.emaSecPerUnit) or nil
+end
+
+local function ensureTelemetryMap(telemetry, field)
+    local map = telemetry[field]
+    if type(map) ~= "table" then
+        map = {}
+        telemetry[field] = map
+    end
+    return map
+end
+
+local function getOrCreateTelemetryEntry(map, key, maxEntries)
+    local e = map[key]
+    if type(e) ~= "table" then
+        evictIfFull(map, maxEntries or MAX_TELEMETRY_ENTRIES)
+        e = {
+            samples = 0,
+            emaSecPerUnit = nil,
+            avgCompletionSec = nil,
+            unitsPerMin = nil,
+            completeCount = 0,
+            stallCount = 0,
+            declineCount = 0,
+            failRate = 0,
+            lastAt = 0,
+        }
+        map[key] = e
+    end
+    return e
+end
+
+local function forEachTelemetryTarget(telemetry, stationId, recipeId, itemId, updater)
+    local sKey = nonEmptyKey(stationId)
+    local rKey = nonEmptyKey(recipeId)
+    local iKey = nonEmptyKey(itemId)
+    if sKey and rKey then
+        local map = ensureTelemetryMap(telemetry, "byStationRecipe")
+        updater(getOrCreateTelemetryEntry(map, sKey .. "|" .. rKey, MAX_TELEMETRY_ENTRIES))
+    end
+    if rKey then
+        local map = ensureTelemetryMap(telemetry, "byRecipe")
+        updater(getOrCreateTelemetryEntry(map, rKey, MAX_TELEMETRY_ENTRIES))
+    end
+    if iKey then
+        local map = ensureTelemetryMap(telemetry, "byItem")
+        updater(getOrCreateTelemetryEntry(map, iKey, MAX_TELEMETRY_ENTRIES))
+    end
+end
+
+function M.newTelemetryState()
+    return {
+        byStationRecipe = {},
+        byRecipe = {},
+        byItem = {},
+    }
+end
+
+function M.recordOrderComplete(telemetry, stationId, recipeId, itemId, units, durationSec, now)
+    if type(telemetry) ~= "table" then return end
+    local n = tonumber(now)
+    local nowNum = (n and n == n) and n or 0
+    local validEma = (type(units) == "number" and units > 0 and units == units and units < math.huge
+        and type(durationSec) == "number" and durationSec == durationSec
+        and durationSec >= 1 and durationSec <= 7200)
+    local secPerUnit = validEma and (durationSec / units) or nil
+    forEachTelemetryTarget(telemetry, stationId, recipeId, itemId, function(e)
+        e.completeCount = (e.completeCount or 0) + 1
+        e.lastAt = nowNum
+        if validEma then
+            if (e.samples or 0) == 0 or not e.emaSecPerUnit then
+                e.emaSecPerUnit = secPerUnit
+                e.avgCompletionSec = durationSec
+            else
+                e.emaSecPerUnit = TELEMETRY_EMA_ALPHA * secPerUnit + (1 - TELEMETRY_EMA_ALPHA) * e.emaSecPerUnit
+                e.avgCompletionSec = TELEMETRY_EMA_ALPHA * durationSec + (1 - TELEMETRY_EMA_ALPHA) * (e.avgCompletionSec or durationSec)
+            end
+            e.samples = (e.samples or 0) + 1
+        end
+        recomputeEntry(e)
+    end)
+end
+
+function M.recordOrderStall(telemetry, stationId, recipeId, itemId, now)
+    if type(telemetry) ~= "table" then return end
+    local n = tonumber(now)
+    local nowNum = (n and n == n) and n or 0
+    forEachTelemetryTarget(telemetry, stationId, recipeId, itemId, function(e)
+        e.stallCount = (e.stallCount or 0) + 1
+        e.lastAt = nowNum
+        recomputeEntry(e)
+    end)
+end
+
+function M.recordOrderDecline(telemetry, stationId, recipeId, itemId, now)
+    if type(telemetry) ~= "table" then return end
+    local n = tonumber(now)
+    local nowNum = (n and n == n) and n or 0
+    forEachTelemetryTarget(telemetry, stationId, recipeId, itemId, function(e)
+        e.declineCount = (e.declineCount or 0) + 1
+        e.lastAt = nowNum
+        recomputeEntry(e)
+    end)
+end
+
+function M.getThroughput(telemetry, stationId, recipeId, itemId)
+    if type(telemetry) ~= "table" then return nil end
+    local sKey = nonEmptyKey(stationId)
+    local rKey = nonEmptyKey(recipeId)
+    local iKey = nonEmptyKey(itemId)
+    if sKey and rKey and type(telemetry.byStationRecipe) == "table" then
+        local e = telemetry.byStationRecipe[sKey .. "|" .. rKey]
+        if type(e) == "table" and (e.samples or 0) > 0 then
+            return e
+        end
+    end
+    if rKey and type(telemetry.byRecipe) == "table" then
+        local e = telemetry.byRecipe[rKey]
+        if type(e) == "table" and (e.samples or 0) > 0 then
+            return e
+        end
+    end
+    if iKey and type(telemetry.byItem) == "table" then
+        local e = telemetry.byItem[iKey]
+        if type(e) == "table" and (e.samples or 0) > 0 then
+            return e
+        end
+    end
+    return nil
+end
+
+function M.stationThroughputScore(telemetry, stationId, recipeId)
+    if type(telemetry) ~= "table" or type(telemetry.byStationRecipe) ~= "table" then return 0 end
+    local sKey = nonEmptyKey(stationId)
+    local rKey = nonEmptyKey(recipeId)
+    if not sKey or not rKey then return 0 end
+    local e = telemetry.byStationRecipe[sKey .. "|" .. rKey]
+    if type(e) ~= "table" then return 0 end
+    if (e.samples or 0) == 0 and (e.stallCount or 0) == 0 and (e.declineCount or 0) == 0 then
+        return 0
+    end
+    local speedBonus = (e.unitsPerMin and e.unitsPerMin > 0) and math.min(60, math.floor(e.unitsPerMin * 2)) or 0
+    local failPenalty = math.floor((e.failRate or 0) * 50)
+    local stallPenalty = math.min(20, (e.stallCount or 0) * 5)
+    local score = speedBonus - failPenalty - stallPenalty
+    if score < -50 then
+        return -50
+    elseif score > 60 then
+        return 60
+    end
+    return score
+end
+
+local function formatEtaDuration(sec)
+    local rounded = math.max(1, math.floor(sec + 0.5))
+    if rounded < 60 then
+        return ("%ds"):format(rounded)
+    elseif rounded < 3600 then
+        local mins = math.max(1, math.floor(rounded / 60 + 0.5))
+        if mins >= 60 then
+            return "1.0h"
+        end
+        return ("%dm"):format(mins)
+    end
+    return ("%.1fh"):format(rounded / 3600)
+end
+
+local function formatEtaBottleneck(kind, en)
+    if kind == "external_conflict" then
+        return en and "Station in external use" or "设备外部占用中"
+    elseif kind == "raw_material" then
+        return en and "Raw material short" or "缺基础原料"
+    elseif kind == "missing_station" then
+        return en and "No compatible station" or "缺兼容设备"
+    elseif kind == "energy" then
+        return en and "Waiting for power" or "等待供电"
+    end
+    return ""
+end
+
+function M.formatEtaHint(simResult, throughputEntry, lang)
+    if type(simResult) ~= "table" then return "" end
+    local en = (lang == "en-US")
+    local etaSec = simResult.etaSec
+    local validEta = (type(etaSec) == "number" and etaSec == etaSec and etaSec < math.huge)
+    if (not validEta) or simResult.etaConfidence == "unknown" then
+        if type(simResult.bottlenecks) == "table" and #simResult.bottlenecks > 0 then
+            local first = simResult.bottlenecks[1]
+            local kind = type(first) == "table" and first.kind or nil
+            return formatEtaBottleneck(kind, en)
+        end
+        return ""
+    end
+    if etaSec <= 0 then
+        return ""
+    end
+    local dur = formatEtaDuration(etaSec)
+    local rate = nil
+    if type(throughputEntry) == "table" then
+        local upm = throughputEntry.unitsPerMin
+        if type(upm) == "number" and upm > 0 and upm == upm and upm < math.huge then
+            local rateNum = upm >= 10 and ("%d"):format(math.floor(upm + 0.5)) or ("%.1f"):format(upm)
+            rate = rateNum .. (en and "/min" or "/分")
+        end
+    end
+    local isEstimated = (simResult.etaConfidence == "estimated")
+    if en then
+        return "ETA ~" .. dur .. (rate and (" · " .. rate) or "") .. (isEstimated and " (est)" or "")
+    end
+    return "预计 ~" .. dur .. (rate and (" · " .. rate) or "") .. (isEstimated and " (估)" or "")
+end
+
 local function isGenericCampName(name, id)
     if type(name) ~= "string" then return true end
     local trimmed = name:match("^%s*(.-)%s*$")
@@ -164,6 +412,7 @@ function M.goalConsole(snapshot, goalRows, state)
         if type(raw) == "table" then
             local entry = {}
             for k, v in pairs(raw) do entry[k] = v end
+            entry.etaHint = type(raw.etaHint) == "string" and raw.etaHint or ""
             local isBatch = (entry.mode ~= "maintain") and ((entry.isBatch == true) or (entry.baseStock ~= nil and entry.batchCount ~= nil))
             if isBatch then
                 entry.isBatch = true
@@ -208,6 +457,12 @@ function M.goalConsole(snapshot, goalRows, state)
     if type(state.exceptions) == "table" then
         for i = 1, math.min(4, #state.exceptions) do
             local exc = state.exceptions[i]
+            if type(exc) == "table" and exc.code == "external_conflict" and exc.canReview ~= true and exc.severity ~= "warn" then
+                local copy = {}
+                for k, v in pairs(exc) do copy[k] = v end
+                copy.severity = "warn"
+                exc = copy
+            end
             exceptions[i] = exc
             if exc and exc.canReview == true then
                 hasReviewException = true
@@ -259,6 +514,12 @@ function M.goalConsole(snapshot, goalRows, state)
 
     local excDetail = type(state.exceptionDetail) == "table" and state.exceptionDetail
         or (type(state.selectedException) == "table" and state.selectedException or nil)
+    if type(excDetail) == "table" and excDetail.code == "external_conflict" and excDetail.canReview ~= true and excDetail.severity ~= "warn" then
+        local copy = {}
+        for k, v in pairs(excDetail) do copy[k] = v end
+        copy.severity = "warn"
+        excDetail = copy
+    end
     local reviewModal = type(state.reviewModal) == "table" and state.reviewModal or nil
     local reviewCount = tonumber(state.reviewCount)
     if reviewCount == nil and reviewModal and type(reviewModal.items) == "table" then

@@ -118,7 +118,12 @@ function M.observe(record, snapshot, now)
         progressed = (queued > 0 or buffered > 0) and not record.seen
     end
     local received = math.max(0, (camp.stock[record.item] or 0) - record.baseline)
-    if station and station.camp == record.second and station.idle and record.seen and received >= record.count then
+    local stationSwitchedRecipe = station ~= nil
+        and type(station.activeRecipe) == "string"
+        and station.activeRecipe ~= ""
+        and station.activeRecipe ~= record.recipe
+        and outstanding == 0
+    if station and station.camp == record.second and (station.idle or stationSwitchedRecipe) and record.seen and received >= record.count then
         return "received", 0
     end
     if station == nil and record.seen == true and camp ~= nil and camp.storageKey == record.storageKey and received >= record.count then
@@ -135,6 +140,177 @@ function M.observe(record, snapshot, now)
         return "uncertain"
     end
     return progressed and "seen" or "waiting", missing
+end
+
+-- Runtime-only shared station & order ownership conflict detection.
+-- Never mutates snapshot or deliveries and never cancels any order.
+function M.newOwnershipState()
+    return {
+        prevStations = {},
+        externalUntil = {},
+        conflicts = {},
+    }
+end
+
+function M.observeStationOwnership(ownershipState, snapshot, deliveries, now, cooldownSec)
+    if type(ownershipState) ~= "table" then
+        ownershipState = M.newOwnershipState()
+    end
+    ownershipState.prevStations = type(ownershipState.prevStations) == "table" and ownershipState.prevStations or {}
+    ownershipState.externalUntil = type(ownershipState.externalUntil) == "table" and ownershipState.externalUntil or {}
+    ownershipState.conflicts = type(ownershipState.conflicts) == "table" and ownershipState.conflicts or {}
+
+    now = tonumber(now) or 0
+    cooldownSec = tonumber(cooldownSec) or 180
+    local takeoverCooldown = math.min(60, cooldownSec)
+
+    snapshot = type(snapshot) == "table" and snapshot or {}
+    deliveries = type(deliveries) == "table" and deliveries or {}
+
+    local trackedByStation = {}
+    local trackedItemByStation = {}
+    for itemKey, rec in pairs(deliveries) do
+        if type(rec) == "table" and rec.kind ~= "T" then
+            local stId = rec.station or rec.first
+            if type(stId) == "string" and stId ~= "" and not trackedByStation[stId] then
+                trackedByStation[stId] = rec
+                trackedItemByStation[stId] = rec.item or (type(itemKey) == "string" and itemKey or nil)
+            end
+        end
+    end
+
+    local awaitingStations = {}
+    if type(snapshot.awaiting) == "table" then
+        for _, stId in pairs(snapshot.awaiting) do
+            if type(stId) == "string" and stId ~= "" then
+                awaitingStations[stId] = true
+            end
+        end
+    end
+
+    local newConflicts = {}
+    local interferedItems = {}
+    local liveStations = {}
+
+    for _, st in ipairs(snapshot.stations or {}) do
+        if type(st) == "table" and type(st.id) == "string" and st.id ~= "" then
+            local stId = st.id
+            liveStations[stId] = st
+            local prev = ownershipState.prevStations[stId]
+            local rec = trackedByStation[stId]
+            local recItem = trackedItemByStation[stId]
+            local hasActiveRecipe = type(st.activeRecipe) == "string" and st.activeRecipe ~= ""
+            local qCount = (type(st.queueCount) == "number") and st.queueCount or 0
+            local prevQCount = (prev and type(prev.queueCount) == "number") and prev.queueCount or 0
+
+            if rec ~= nil and rec.seen == true and hasActiveRecipe and st.activeRecipe ~= rec.recipe then
+                local prevConflict = ownershipState.conflicts[stId]
+                local isNewEpisode = not (prevConflict and prevConflict.kind == "recipe_changed"
+                    and prevConflict.expectedRecipe == rec.recipe
+                    and prevConflict.actualRecipe == st.activeRecipe)
+                if isNewEpisode then
+                    ownershipState.externalUntil[stId] = math.max(ownershipState.externalUntil[stId] or 0, now + cooldownSec)
+                    local conflict = {
+                        at = now,
+                        kind = "recipe_changed",
+                        station = stId,
+                        camp = st.camp,
+                        item = recItem,
+                        expectedRecipe = rec.recipe,
+                        actualRecipe = st.activeRecipe,
+                    }
+                    ownershipState.conflicts[stId] = conflict
+                    newConflicts[#newConflicts + 1] = conflict
+                else
+                    ownershipState.externalUntil[stId] = math.max(ownershipState.externalUntil[stId] or 0, now + takeoverCooldown)
+                end
+                if recItem then
+                    interferedItems[recItem] = {
+                        kind = "recipe_changed",
+                        station = stId,
+                        camp = st.camp,
+                        expectedRecipe = rec.recipe,
+                        actualRecipe = st.activeRecipe,
+                    }
+                end
+            elseif rec ~= nil and hasActiveRecipe and st.activeRecipe == rec.recipe
+                and ((prev and prev.activeRecipe == rec.recipe and qCount > prevQCount)
+                    or (type(rec.count) == "number" and qCount > rec.count)) then
+                local prevConflict = ownershipState.conflicts[stId]
+                local isNewIncrease = prev ~= nil and prev.activeRecipe == rec.recipe and qCount > prevQCount
+                local isNewEpisode = isNewIncrease
+                    or not (prevConflict and prevConflict.kind == "count_jumped" and prevConflict.item == recItem)
+                if isNewEpisode then
+                    ownershipState.externalUntil[stId] = math.max(ownershipState.externalUntil[stId] or 0, now + cooldownSec)
+                    local conflict = {
+                        at = now,
+                        kind = "count_jumped",
+                        station = stId,
+                        camp = st.camp,
+                        item = recItem,
+                        expectedCount = rec.count,
+                        actualCount = st.queueCount,
+                    }
+                    ownershipState.conflicts[stId] = conflict
+                    newConflicts[#newConflicts + 1] = conflict
+                else
+                    ownershipState.externalUntil[stId] = math.max(ownershipState.externalUntil[stId] or 0, now + takeoverCooldown)
+                end
+                if recItem then
+                    interferedItems[recItem] = {
+                        kind = "count_jumped",
+                        station = stId,
+                        camp = st.camp,
+                        expectedCount = rec.count,
+                        actualCount = st.queueCount,
+                    }
+                end
+            elseif rec == nil and not awaitingStations[stId] and hasActiveRecipe and not st.idle then
+                if prev == nil or prev.idle == true or prev.activeRecipe ~= st.activeRecipe then
+                    local conflict = {
+                        at = now,
+                        kind = "external_takeover",
+                        station = stId,
+                        camp = st.camp,
+                        actualRecipe = st.activeRecipe,
+                    }
+                    ownershipState.conflicts[stId] = conflict
+                    newConflicts[#newConflicts + 1] = conflict
+                end
+                ownershipState.externalUntil[stId] = math.max(ownershipState.externalUntil[stId] or 0, now + takeoverCooldown)
+            end
+
+            ownershipState.prevStations[stId] = {
+                idle = st.idle == true,
+                activeRecipe = st.activeRecipe,
+                queueCount = qCount,
+                outputCount = (type(st.outputCount) == "number") and st.outputCount or 0,
+            }
+        end
+    end
+
+    for stId in pairs(ownershipState.prevStations) do
+        if not liveStations[stId] then
+            ownershipState.prevStations[stId] = nil
+        end
+    end
+
+    local externalOccupiedMap = {}
+    for stId, untilAt in pairs(ownershipState.externalUntil) do
+        local st = (type(snapshot.stationIds) == "table" and snapshot.stationIds[stId]) or liveStations[stId]
+        local stillExternallyBusy = st ~= nil and not st.idle and trackedByStation[stId] == nil and not awaitingStations[stId]
+        if stillExternallyBusy or now < untilAt then
+            externalOccupiedMap[stId] = {
+                untilAt = untilAt,
+                conflict = ownershipState.conflicts[stId],
+            }
+        else
+            ownershipState.externalUntil[stId] = nil
+            ownershipState.conflicts[stId] = nil
+        end
+    end
+
+    return externalOccupiedMap, newConflicts, interferedItems
 end
 
 return M

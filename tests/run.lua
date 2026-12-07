@@ -15000,6 +15000,1579 @@ test("P1.4 workforce.buildCapacityRecommendations: ranch drop, missing generator
     end
 end)
 
+-- =============================================================================
+-- P2 Regression Tests (P2.1 Telemetry, P2.2 Simulation & ETA, P2.3 Mod Resilience, P2.4 Ownership Conflict)
+-- =============================================================================
+
+local function deepCopyVal(v, seen)
+    if type(v) ~= "table" then return v end
+    seen = seen or {}
+    if seen[v] then return seen[v] end
+    local copy = {}
+    seen[v] = copy
+    for k, val in pairs(v) do
+        copy[deepCopyVal(k, seen)] = deepCopyVal(val, seen)
+    end
+    return copy
+end
+
+local function deepEqualVal(a, b, path)
+    path = path or "root"
+    if a == b then return true end
+    if type(a) ~= type(b) then
+        return false, ("%s: type %s vs %s"):format(path, type(a), type(b))
+    end
+    if type(a) ~= "table" then
+        if a ~= a and b ~= b then return true end -- NaN == NaN
+        return false, ("%s: %s ~= %s"):format(path, tostring(a), tostring(b))
+    end
+    for k, v in pairs(a) do
+        local ok, reason = deepEqualVal(v, b[k], path .. "." .. tostring(k))
+        if not ok then return false, reason end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then
+            return false, ("%s: extra key %s"):format(path, tostring(k))
+        end
+    end
+    return true
+end
+
+test("P2.1 dashboard telemetry: EMA convergence, outlier clamping, 256-entry oldest-lastAt eviction, hierarchical getThroughput & stationThroughputScore bounds [-50, +60]", function()
+    local tel = dashboard.newTelemetryState()
+    assert(type(tel.byStationRecipe) == "table" and type(tel.byRecipe) == "table" and type(tel.byItem) == "table")
+    equal(dashboard.getThroughput(tel, "st1", "r1", "Ingot"), nil)
+    equal(dashboard.stationThroughputScore(tel, "st1", "r1"), 0)
+
+    -- 1. EMA convergence (alpha = 0.3)
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, 20, 1000) -- secPerUnit = 2.0
+    local e1 = assert(dashboard.getThroughput(tel, "st1", "r1", "Ingot"))
+    equal(e1.samples, 1)
+    equal(e1.completeCount, 1)
+    assert(math.abs(e1.emaSecPerUnit - 2.0) < 1e-9)
+    assert(math.abs(e1.unitsPerMin - 30.0) < 1e-9)
+    equal(e1.failRate, 0)
+
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, 40, 1040) -- secPerUnit = 4.0 -> 0.3*4 + 0.7*2 = 2.6
+    equal(e1.samples, 2)
+    equal(e1.completeCount, 2)
+    assert(math.abs(e1.emaSecPerUnit - 2.6) < 1e-9)
+    assert(math.abs(e1.unitsPerMin - (60 / 2.6)) < 1e-6)
+    equal(e1.lastAt, 1040)
+
+    -- Converge toward 4.0 sec/unit over repeated samples
+    for i = 1, 20 do
+        dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, 40, 1040 + i * 10)
+    end
+    assert(math.abs(e1.emaSecPerUnit - 4.0) < 0.01, "EMA should converge toward 4.0, got " .. tostring(e1.emaSecPerUnit))
+
+    -- 2. Outlier durations & invalid units: increment completeCount & lastAt, NEVER touch samples or emaSecPerUnit
+    local prevSamples, prevEma, prevComplete = e1.samples, e1.emaSecPerUnit, e1.completeCount
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, 0, 2000)
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, -5, 2001)
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, 0.5, 2002)
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, 7201, 2003)
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, 0 / 0, 2004)
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 10, math.huge, 2005)
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 0, 30, 2006)
+    dashboard.recordOrderComplete(tel, "st1", "r1", "Ingot", 0 / 0, 30, 2007)
+    equal(e1.samples, prevSamples)
+    equal(e1.emaSecPerUnit, prevEma)
+    equal(e1.completeCount, prevComplete + 8)
+    equal(e1.lastAt, 2007)
+
+    -- Boundary valid durations [1, 7200] MUST be accepted for EMA
+    dashboard.recordOrderComplete(tel, "stBound", "rBound1", "BoundItem", 1, 1, 2010)
+    local b1 = assert(dashboard.getThroughput(tel, "stBound", "rBound1", "BoundItem"))
+    equal(b1.samples, 1)
+    equal(b1.emaSecPerUnit, 1)
+    dashboard.recordOrderComplete(tel, "stBound", "rBound2", "BoundItem", 1, 7200, 2011)
+    local b2 = assert(dashboard.getThroughput(tel, "stBound", "rBound2", "BoundItem"))
+    equal(b2.samples, 1)
+    equal(b2.emaSecPerUnit, 7200)
+
+    -- Station with ONLY outlier completeCount (samples=0, stall=0, decline=0) -> score 0
+    dashboard.recordOrderComplete(tel, "stOutlier", "rOutlier", "OutlierItem", 5, 0, 2012)
+    equal(dashboard.getThroughput(tel, "stOutlier", "rOutlier", "OutlierItem"), nil)
+    equal(dashboard.stationThroughputScore(tel, "stOutlier", "rOutlier"), 0)
+
+    -- 3. Hierarchical getThroughput: station|recipe -> recipe -> item (requiring samples > 0)
+    dashboard.recordOrderComplete(tel, "stFast", "rShared", "SharedItem", 10, 10, 2100) -- spu=1.0
+    dashboard.recordOrderComplete(tel, "stSlow", "rShared", "SharedItem", 10, 50, 2101) -- spu=5.0
+    -- Station-specific hit
+    local tpFast = assert(dashboard.getThroughput(tel, "stFast", "rShared", "SharedItem"))
+    assert(math.abs(tpFast.emaSecPerUnit - 1.0) < 1e-9)
+    -- Station with only stalls (samples=0) falls back to byRecipe
+    dashboard.recordOrderStall(tel, "stStallOnly", "rShared", "SharedItem", 2102)
+    local tpRecFallback = assert(dashboard.getThroughput(tel, "stStallOnly", "rShared", "SharedItem"))
+    equal(tpRecFallback, tel.byRecipe["rShared"])
+    -- Unknown recipe falls back to byItem
+    local tpItemFallback = assert(dashboard.getThroughput(tel, "stUnknown", "rUnknown", "SharedItem"))
+    equal(tpItemFallback, tel.byItem["SharedItem"])
+    -- Unknown everything returns nil
+    equal(dashboard.getThroughput(tel, "stX", "rX", "ItemX"), nil)
+
+    -- 4. stationThroughputScore bounds [-50, +60] and penalty computation
+    -- Very fast station -> capped at +60
+    dashboard.recordOrderComplete(tel, "stTurbo", "rTurbo", "Turbo", 100, 1, 2200) -- 6000/min -> cap +60
+    equal(dashboard.stationThroughputScore(tel, "stTurbo", "rTurbo"), 60)
+    -- Heavy stall + decline -> clamped at -50
+    for i = 1, 10 do
+        dashboard.recordOrderStall(tel, "stBad", "rBad", "Bad", 2200 + i)
+        dashboard.recordOrderDecline(tel, "stBad", "rBad", "Bad", 2250 + i)
+    end
+    equal(dashboard.stationThroughputScore(tel, "stBad", "rBad"), -50)
+    -- Mixed score check: 1 complete (10 units / 60s = 10/min -> speedBonus=20), 1 stall -> failRate=0.5 -> failPenalty=25, stallPenalty=5 => 20-25-5 = -10
+    dashboard.recordOrderComplete(tel, "stMix", "rMix", "Mix", 10, 60, 2300)
+    dashboard.recordOrderStall(tel, "stMix", "rMix", "Mix", 2310)
+    equal(dashboard.stationThroughputScore(tel, "stMix", "rMix"), -10)
+
+    -- 5. 256-entry oldest-lastAt eviction cap
+    local telCap = dashboard.newTelemetryState()
+    for i = 1, 256 do
+        dashboard.recordOrderComplete(telCap, "s" .. i, "r" .. i, "i" .. i, 2, 10, 1000 + i)
+    end
+    -- Refresh entry #1 to newest lastAt=9000 so #2..#5 are the oldest!
+    dashboard.recordOrderComplete(telCap, "s1", "r1", "i1", 2, 10, 9000)
+    for i = 257, 260 do
+        dashboard.recordOrderComplete(telCap, "s" .. i, "r" .. i, "i" .. i, 2, 10, 1000 + i)
+    end
+    local function mapCount(m)
+        local n = 0
+        for _ in pairs(m) do n = n + 1 end
+        return n
+    end
+    equal(mapCount(telCap.byStationRecipe), 256)
+    equal(mapCount(telCap.byRecipe), 256)
+    equal(mapCount(telCap.byItem), 256)
+    assert(telCap.byStationRecipe["s1|r1"] ~= nil, "refreshed s1|r1 must survive eviction")
+    assert(telCap.byStationRecipe["s260|r260"] ~= nil, "newest s260|r260 must exist")
+    for evicted = 2, 5 do
+        equal(telCap.byStationRecipe["s" .. evicted .. "|r" .. evicted], nil)
+        equal(telCap.byRecipe["r" .. evicted], nil)
+        equal(telCap.byItem["i" .. evicted], nil)
+    end
+end)
+
+test("P2.1 Planner tie-break: stationPerfScoreFn flaky avoidance (< -20), perfScore preference, & locScore/runnable/suitPower precedence", function()
+    local function mkTwoStationSnap(campA, campB)
+        local ca = { id = campA, stock = { Ore = 40 } }
+        local cb = campB ~= campA and { id = campB, stock = { Ore = 40 } } or ca
+        local camps = campB ~= campA and { ca, cb } or { ca }
+        local campById = campB ~= campA and { [campA] = ca, [campB] = cb } or { [campA] = ca }
+        local stA = { id = "stA", camp = campA, recipes = { refine = true }, idle = true, outputCount = 0, workSuitability = 1 }
+        local stB = { id = "stB", camp = campB, recipes = { refine = true }, idle = true, outputCount = 0, workSuitability = 1 }
+        return {
+            camps = camps, campById = campById,
+            stock = { Ore = campB ~= campA and 80 or 40 },
+            storage = {},
+            stations = { stA, stB },
+            stationIds = { stA = stA, stB = stB },
+            recipes = { refine = { id = "refine", output = "Ingot", count = 1, materials = { Ore = 2 } } },
+            pending = {}, queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {},
+        }
+    end
+
+    local goalList = { { id = "a:Ingot", campId = "a", itemId = "Ingot", target = 5, enabled = true } }
+    local goalsMap = { Ingot = 5 }
+
+    -- 1. Non-flaky (-20) beats flaky (-25) on same camp
+    local scores1 = { stA = -25, stB = -20 }
+    local act1 = assert(planner.nextForGoals(mkTwoStationSnap("a", "a"), goalList, nil, nil, {
+        stationPerfScoreFn = function(stId) return scores1[stId] or 0 end,
+    }))
+    equal(act1.station.id, "stB")
+    local act1Next = assert(planner.next(mkTwoStationSnap("a", "a"), goalsMap, nil, nil, {
+        stationPerfScoreFn = function(stId) return scores1[stId] or 0 end,
+    }))
+    equal(act1Next.station.id, "stB")
+
+    -- 2. Non-flaky beats higher suitPower (flaky check precedes suitPower!)
+    local scores2 = { stA = -21, stB = 0 }
+    local act2 = assert(planner.nextForGoals(mkTwoStationSnap("a", "b"), { { id = "*:Ingot", campId = "*", itemId = "Ingot", target = 5, enabled = true } }, nil, nil, {
+        campSuitabilityPower = { a = { [1] = 600 }, b = { [1] = 100 } },
+        stationPerfScoreFn = function(stId) return scores2[stId] or 0 end,
+    }))
+    equal(act2.station.id, "stB")
+
+    -- 3. Higher suitPower beats higher perfScore when BOTH are non-flaky
+    local scores3 = { stA = 5, stB = 55 }
+    local act3 = assert(planner.nextForGoals(mkTwoStationSnap("a", "b"), { { id = "*:Ingot", campId = "*", itemId = "Ingot", target = 5, enabled = true } }, nil, nil, {
+        campSuitabilityPower = { a = { [1] = 400 }, b = { [1] = 200 } },
+        stationPerfScoreFn = function(stId) return scores3[stId] or 0 end,
+    }))
+    equal(act3.station.id, "stA")
+
+    -- 4. Equal locScore, runnable, non-flaky, suitPower -> higher perfScore wins
+    local scores4 = { stA = 10, stB = 45 }
+    local act4 = assert(planner.nextForGoals(mkTwoStationSnap("a", "a"), goalList, nil, nil, {
+        campSuitabilityPower = { a = { [1] = 200 } },
+        stationPerfScoreFn = function(stId) return scores4[stId] or 0 end,
+    }))
+    equal(act4.station.id, "stB")
+
+    -- 5. locScore beats non-flaky (local camp station wins over remote camp even if flaky)
+    local scores5 = { stA = -40, stB = 60 }
+    local act5 = assert(planner.nextForGoals(mkTwoStationSnap("a", "b"), goalList, nil, nil, {
+        stationPerfScoreFn = function(stId) return scores5[stId] or 0 end,
+    }))
+    equal(act5.station.id, "stA")
+
+    -- 6. Throwing / NaN-returning stationPerfScoreFn degrades safely to 0 and falls back to station.id
+    local actErr = assert(planner.nextForGoals(mkTwoStationSnap("a", "a"), goalList, nil, nil, {
+        stationPerfScoreFn = function(stId)
+            if stId == "stA" then error("boom") end
+            return 0 / 0
+        end,
+    }))
+    equal(actErr.station.id, "stA") -- "stA" < "stB"
+end)
+
+test("P2.1 Main harness: order completion, single-episode stall, decline telemetry recording & profile/LoadMapPreHook reset", function()
+    local origComplete = dashboard.recordOrderComplete
+    local origStall = dashboard.recordOrderStall
+    local origDecline = dashboard.recordOrderDecline
+    local origNewTel = dashboard.newTelemetryState
+    local origStartOrder = game.startOrder
+
+    local calls = { complete = {}, stall = {}, decline = {}, newTel = 0 }
+    dashboard.newTelemetryState = function(...)
+        calls.newTel = calls.newTel + 1
+        return origNewTel(...)
+    end
+    dashboard.recordOrderComplete = function(tel, stId, recId, itemId, units, dur, now)
+        calls.complete[#calls.complete + 1] = { stId = stId, recId = recId, itemId = itemId, units = units, dur = dur, now = now }
+        return origComplete(tel, stId, recId, itemId, units, dur, now)
+    end
+    dashboard.recordOrderStall = function(tel, stId, recId, itemId, now)
+        calls.stall[#calls.stall + 1] = { stId = stId, recId = recId, itemId = itemId, now = now }
+        return origStall(tel, stId, recId, itemId, now)
+    end
+    dashboard.recordOrderDecline = function(tel, stId, recId, itemId, now)
+        calls.decline[#calls.decline + 1] = { stId = stId, recId = recId, itemId = itemId, now = now }
+        return origDecline(tel, stId, recId, itemId, now)
+    end
+
+    local wallTime = 1700300000
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 80, Ingot = 0 } } },
+        preSeed = function(paths)
+            local config = require("industrial_config")
+            local cfg = config.defaults()
+            cfg.palAutoDispatch = false
+            assert(config.write(paths.configPath, cfg))
+            assert(require("industrial_goal").write(paths.goalsPath, {
+                { campId = paths.world.camps[1].hex, itemId = "Ingot", target = 20, enabled = true },
+            }))
+        end,
+        fixedTime = function() return wallTime end,
+    })
+
+    local ok, err = xpcall(function()
+        local alphaHex = h.world.camps[1].hex
+        local st = h.world.stations[1]
+
+        h.pressKey("F10")
+        h.runAllDelays()
+        h.clickButtonByText("继续运行")
+        h.runAllDelays()
+
+        -- 1. Order decline recording (non-external_conflict) vs external_conflict exclusion
+        local declineMode = "busy"
+        game.startOrder = function()
+            if declineMode == "busy" then
+                return nil, "station rejected", "busy"
+            elseif declineMode == "external_conflict" then
+                return nil, "external conflict", "external_conflict"
+            end
+            return origStartOrder
+        end
+
+        wallTime = wallTime + 10
+        h.advanceClock(10)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(#calls.decline, 1)
+        equal(calls.decline[1].recId, "refine_ingot")
+        equal(calls.decline[1].itemId, "Ingot")
+
+        -- Decline with code == "external_conflict" must NOT record decline telemetry
+        declineMode = "external_conflict"
+        wallTime = wallTime + 125 -- wait past rejection expiry
+        h.advanceClock(125)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(#calls.decline, 1)
+
+        -- 2. Restore real startOrder -> submit order, trigger 90s stall (recorded ONCE per episode), then complete (records complete)
+        game.startOrder = origStartOrder
+        wallTime = wallTime + 125
+        h.advanceClock(125)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(st._currentRecipe, "refine_ingot")
+        local orderedQty = st._remain
+        assert(orderedQty > 0, "expected active Ingot order")
+
+        -- Tick +10s: baseline progress tracking established
+        wallTime = wallTime + 10
+        h.advanceClock(10)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(#calls.stall, 0)
+
+        -- Tick +95s (zero progress): stall triggers and records ONCE, and etaHint is suppressed on stalled row
+        wallTime = wallTime + 95
+        h.advanceClock(10)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(#calls.stall, 1)
+        equal(calls.stall[1].recId, "refine_ingot")
+        equal(calls.stall[1].itemId, "Ingot")
+        equal(h.hasActiveText("预计 ~"), false)
+
+        -- Tick +15s (still stalled in same episode): must NOT double-record stall!
+        wallTime = wallTime + 15
+        h.advanceClock(10)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(#calls.stall, 1)
+
+        -- Complete order: station becomes idle and Ingot arrives in camp stock
+        st._currentRecipe = "None"
+        st._remain = 0
+        h.world.stockByCamp[alphaHex].Ingot = orderedQty
+        wallTime = wallTime + 20
+        h.advanceClock(10)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(#calls.complete, 1)
+        equal(calls.complete[1].recId, "refine_ingot")
+        equal(calls.complete[1].itemId, "Ingot")
+        equal(calls.complete[1].units, orderedQty)
+        assert(calls.complete[1].dur and calls.complete[1].dur >= 100 and calls.complete[1].dur <= 200,
+            "expected measured duration, got " .. tostring(calls.complete[1].dur))
+
+        -- 3. Reset on profile switch (guild changes -> profile changes -> handle calls resetP2State!)
+        local telBeforeSwitch = calls.newTel
+        h.world.guildGuid = { A = 901, B = 0, C = 0, D = 0 }
+        wallTime = wallTime + 25
+        h.advanceClock(25)
+        h.fireLoop()
+        h.runAllDelays()
+        assert(calls.newTel > telBeforeSwitch, "expected telemetry reset on profile switch")
+
+        -- 4. Reset on LoadMapPreHook
+        local telBeforeLoad = calls.newTel
+        h.fireLoadMapPre()
+        equal(calls.newTel, telBeforeLoad + 1)
+    end, debug.traceback)
+
+    dashboard.recordOrderComplete = origComplete
+    dashboard.recordOrderStall = origStall
+    dashboard.recordOrderDecline = origDecline
+    dashboard.newTelemetryState = origNewTel
+    game.startOrder = origStartOrder
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("P2.2 planner.simulateGoal: strict zero-mutation deep-equality, cycle/budget termination, multi-hop transfers, surplus crediting, confidence levels & in-flight pending ETA", function()
+    -- 1. Multi-camp 3-camp chain (C has Ore -> B smelts Ingot x3 -> A crafts Product x2) + strict zero-mutation check
+    local function mkChainSnap()
+        local a = { id = "a", stock = {} }
+        local b = { id = "b", stock = {} }
+        local c = { id = "c", stock = { Ore = 40 } }
+        local stB = { id = "oven", camp = "b", recipes = { refine = true }, idle = true, outputCount = 0, workSuitability = 1 }
+        local stA = { id = "bench", camp = "a", recipes = { craft = true }, idle = true, outputCount = 0, workSuitability = 5 }
+        return {
+            camps = { a, b, c }, campById = { a = a, b = b, c = c },
+            stock = { Ore = 40 },
+            storage = {},
+            stations = { stB, stA },
+            stationIds = { oven = stB, bench = stA },
+            recipes = {
+                refine = { id = "refine", output = "Ingot", count = 3, materials = { Ore = 2 } },
+                craft = { id = "craft", output = "Product", count = 2, materials = { Ingot = 2 } },
+            },
+            pending = {}, queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {},
+        }
+    end
+
+    local snap = mkChainSnap()
+    local goal = { id = "a:Product", campId = "a", itemId = "Product", target = 4 }
+    local opts = {
+        campSuitabilityPower = { a = { [5] = 400 }, b = { [1] = 200 } },
+        defaultBatchSec = 10,
+    }
+    local snapBefore = deepCopyVal(snap)
+    local goalBefore = deepCopyVal(goal)
+    local optsBefore = deepCopyVal(opts)
+
+    local simEst = planner.simulateGoal(snap, goal, opts)
+
+    -- Strict zero-mutation checks on snapshot, goal, opts
+    local okSnap, errSnap = deepEqualVal(snap, snapBefore, "snapshot")
+    assert(okSnap, "simulateGoal mutated snapshot: " .. tostring(errSnap))
+    local okGoal, errGoal = deepEqualVal(goal, goalBefore, "goal")
+    assert(okGoal, "simulateGoal mutated goal: " .. tostring(errGoal))
+    local okOpts, errOpts = deepEqualVal(opts, optsBefore, "opts")
+    assert(okOpts, "simulateGoal mutated opts: " .. tostring(errOpts))
+
+    equal(simEst.totalDeficit, 4)
+    equal(#simEst.steps, 2) -- refine Ingot (2 batches = 6 units), craft Product (2 batches = 4 units)
+    equal(simEst.steps[1].item, "Ingot")
+    equal(simEst.steps[1].batches, 2)
+    equal(simEst.steps[1].units, 6)
+    equal(simEst.steps[2].item, "Product")
+    equal(simEst.steps[2].batches, 2)
+    equal(simEst.steps[2].units, 4)
+    -- Multi-hop transfers: Ore c->b (4 units), Ingot b->a (4 units)
+    equal(#simEst.transfers, 2)
+    equal(simEst.transfers[1].item, "Ore")
+    equal(simEst.transfers[1].source, "c")
+    equal(simEst.transfers[1].destination, "b")
+    equal(simEst.transfers[1].amount, 4)
+    equal(simEst.transfers[2].item, "Ingot")
+    equal(simEst.transfers[2].source, "b")
+    equal(simEst.transfers[2].destination, "a")
+    equal(simEst.transfers[2].amount, 4)
+    equal(#simEst.bottlenecks, 0)
+    equal(simEst.etaConfidence, "estimated")
+    -- Step 1 (power=200 -> factor=0.8): ceil(2*10*0.8)=16; Step 2 (power=400 -> factor=0.6): ceil(2*10*0.6)=12 => 28s
+    equal(simEst.etaSec, 28)
+
+    -- 2. Confidence levels: partial vs measured vs unknown
+    local simPartial = planner.simulateGoal(snap, goal, {
+        defaultBatchSec = 10,
+        campSuitabilityPower = { a = { [5] = 400 }, b = { [1] = 200 } },
+        getThroughputFn = function(stId)
+            if stId == "oven" then return { emaSecPerUnit = 2.0, samples = 3 } end
+            return nil
+        end,
+    })
+    equal(simPartial.etaConfidence, "partial")
+    equal(simPartial.steps[1].etaSource, "measured") -- 6 * 2.0 = 12s
+    equal(simPartial.steps[2].etaSource, "estimated") -- 12s
+    equal(simPartial.etaSec, 24)
+
+    local simMeasured = planner.simulateGoal(snap, goal, {
+        getThroughputFn = function(stId)
+            if stId == "oven" then return { emaSecPerUnit = 2.0, samples = 3 } end
+            if stId == "bench" then return { emaSecPerUnit = 3.0, samples = 2 } end
+            return nil
+        end,
+    })
+    equal(simMeasured.etaConfidence, "measured")
+    equal(simMeasured.etaSec, 24) -- 6*2 + 4*3
+
+    -- 3. Surplus crediting across sibling sub-trees:
+    -- Final item "Widget" needs 1 PartA + 1 PartB; both PartA and PartB need 2 Ingot each (4 total).
+    -- Refine makes 3 Ingot per batch: PartA crafts 1 batch (3 Ingot, uses 2, credits 1 surplus);
+    -- PartB consumes the 1 surplus and only needs 1 more Ingot (1 batch instead of 2)! Total Ingot batches = 2 (6 units), not 3!
+    local aS = { id = "a", stock = { Ore = 20 } }
+    local stS = { id = "st1", camp = "a", recipes = { r_ing = true, r_pa = true, r_pb = true, r_w = true }, idle = true, outputCount = 0 }
+    local snapSurplus = {
+        camps = { aS }, campById = { a = aS }, stock = { Ore = 20 }, storage = {},
+        stations = { stS }, stationIds = { st1 = stS },
+        recipes = {
+            r_ing = { id = "r_ing", output = "Ingot", count = 3, materials = { Ore = 1 } },
+            r_pa = { id = "r_pa", output = "PartA", count = 1, materials = { Ingot = 2 } },
+            r_pb = { id = "r_pb", output = "PartB", count = 1, materials = { Ingot = 2 } },
+            r_w = { id = "r_w", output = "Widget", count = 1, materials = { PartA = 1, PartB = 1 } },
+        },
+        pending = {}, queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {},
+    }
+    local simSurplus = planner.simulateGoal(snapSurplus, { campId = "a", itemId = "Widget", target = 1 })
+    local ingotBatchesTotal = 0
+    for _, step in ipairs(simSurplus.steps) do
+        if step.item == "Ingot" then ingotBatchesTotal = ingotBatchesTotal + step.batches end
+    end
+    equal(ingotBatchesTotal, 2) -- 1 batch for PartA (credits 1 surplus) + 1 batch for PartB (needs 2-1=1)
+
+    -- 4. In-flight pending ETA (totalDeficit == 0, current < target) & met goal (current >= target)
+    local snapPending = mkChainSnap()
+    snapPending.campById.a.stock.Product = 4
+    snapPending.stock.Product = 4
+    snapPending.queued.Product = 6
+    snapPending.pending.Product = 6
+    snapPending.stations[2].queueItem = "Product"
+    snapPending.stations[2].queueCount = 6
+    snapPending.stations[2].idle = false
+    local simInFlightMeas = planner.simulateGoal(snapPending, { campId = "a", itemId = "Product", target = 10 }, {
+        getThroughputFn = function(_, _, itemId)
+            if itemId == "Product" then return { emaSecPerUnit = 2.5, samples = 2 } end
+        end,
+    })
+    equal(simInFlightMeas.totalDeficit, 0)
+    equal(simInFlightMeas.etaConfidence, "measured")
+    equal(simInFlightMeas.etaSec, 15) -- ceil(6 * 2.5)
+    local simInFlightEst = planner.simulateGoal(snapPending, { campId = "a", itemId = "Product", target = 10 }, { defaultBatchSec = 10 })
+    equal(simInFlightEst.etaConfidence, "estimated")
+    equal(simInFlightEst.etaSec, 30) -- ceil(6 * (10 / 2))
+    local simMet = planner.simulateGoal(snapPending, { campId = "a", itemId = "Product", target = 4 })
+    equal(simMet.etaSec, 0)
+    equal(simMet.etaConfidence, "measured")
+
+    -- 5. Cyclic recipe termination (A -> B -> A)
+    local cCyc = { id = "a", stock = {} }
+    local stCyc = { id = "st1", camp = "a", recipes = { rA = true, rB = true }, idle = true, outputCount = 0 }
+    local snapCyc = {
+        camps = { cCyc }, campById = { a = cCyc }, stock = {}, storage = {},
+        stations = { stCyc }, stationIds = { st1 = stCyc },
+        recipes = {
+            rA = { id = "rA", output = "ItemA", count = 1, materials = { ItemB = 1 } },
+            rB = { id = "rB", output = "ItemB", count = 1, materials = { ItemA = 1 } },
+        },
+        pending = {}, queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {},
+    }
+    local simCyc = planner.simulateGoal(snapCyc, { campId = "a", itemId = "ItemA", target = 1 })
+    equal(simCyc.etaSec, nil)
+    equal(simCyc.etaConfidence, "unknown")
+    assert(#simCyc.bottlenecks >= 1 and simCyc.bottlenecks[1].kind == "cycle",
+        "expected cycle bottleneck, got " .. tostring(simCyc.bottlenecks[1] and simCyc.bottlenecks[1].kind))
+
+    -- 6. nodeBudget termination
+    local simBudget = planner.simulateGoal(snap, goal, { nodeBudget = 2 })
+    equal(simBudget.etaSec, nil)
+    equal(simBudget.etaConfidence, "unknown")
+    assert(#simBudget.bottlenecks >= 1 and simBudget.bottlenecks[1].kind == "budget",
+        "expected budget bottleneck, got " .. tostring(simBudget.bottlenecks[1] and simBudget.bottlenecks[1].kind))
+
+    -- 7. Blocking bottlenecks (external_conflict, energy, raw_material, syncing)
+    local simExt = planner.simulateGoal(snap, goal, { externalOccupied = { bench = true } })
+    equal(simExt.etaSec, nil)
+    equal(simExt.etaConfidence, "unknown")
+    equal(simExt.bottlenecks[1].kind, "external_conflict")
+
+    local snapNoOre = mkChainSnap()
+    snapNoOre.campById.c.stock.Ore = 0
+    snapNoOre.stock.Ore = 0
+    local simRaw = planner.simulateGoal(snapNoOre, goal)
+    equal(simRaw.etaSec, nil)
+    equal(simRaw.etaConfidence, "unknown")
+    equal(simRaw.bottlenecks[1].kind, "raw_material")
+    equal(simRaw.bottlenecks[1].item, "Ore")
+end)
+
+test("P2.2 dashboard.formatEtaHint (zh-CN & en-US) & Main harness draw(): visible-page-only simulation (<=7 rows), etaHint zero-overlap, 0 steady-state rebuilds, & trace top bottleneck", function()
+    -- 1. Unit tests for formatEtaHint
+    equal(dashboard.formatEtaHint({ etaSec = 45, etaConfidence = "measured" }, { unitsPerMin = 12.4 }, "zh-CN"), "预计 ~45s · 12/分")
+    equal(dashboard.formatEtaHint({ etaSec = 45, etaConfidence = "measured" }, { unitsPerMin = 12.4 }, "en-US"), "ETA ~45s · 12/min")
+    equal(dashboard.formatEtaHint({ etaSec = 125, etaConfidence = "estimated" }, { unitsPerMin = 3.5 }, "zh-CN"), "预计 ~2m · 3.5/分 (估)")
+    equal(dashboard.formatEtaHint({ etaSec = 125, etaConfidence = "estimated" }, { unitsPerMin = 3.5 }, "en-US"), "ETA ~2m · 3.5/min (est)")
+    equal(dashboard.formatEtaHint({ etaSec = 5400, etaConfidence = "partial" }, nil, "zh-CN"), "预计 ~1.5h")
+    equal(dashboard.formatEtaHint({ etaSec = 5400, etaConfidence = "partial" }, nil, "en-US"), "ETA ~1.5h")
+    equal(dashboard.formatEtaHint({ etaSec = 0, etaConfidence = "measured" }, nil, "zh-CN"), "")
+    equal(dashboard.formatEtaHint({ etaSec = nil, etaConfidence = "unknown", bottlenecks = { { kind = "raw_material" } } }, nil, "zh-CN"), "缺基础原料")
+    equal(dashboard.formatEtaHint({ etaSec = nil, etaConfidence = "unknown", bottlenecks = { { kind = "raw_material" } } }, nil, "en-US"), "Raw material short")
+    equal(dashboard.formatEtaHint({ etaSec = nil, etaConfidence = "unknown", bottlenecks = { { kind = "external_conflict" } } }, nil, "zh-CN"), "设备外部占用中")
+    equal(dashboard.formatEtaHint({ etaSec = nil, etaConfidence = "unknown", bottlenecks = { { kind = "external_conflict" } } }, nil, "en-US"), "Station in external use")
+    equal(dashboard.formatEtaHint({ etaSec = nil, etaConfidence = "unknown", bottlenecks = { { kind = "energy" } } }, nil, "zh-CN"), "等待供电")
+    equal(dashboard.formatEtaHint({ etaSec = nil, etaConfidence = "unknown", bottlenecks = { { kind = "missing_station" } } }, nil, "en-US"), "No compatible station")
+
+    -- 2. Main harness integration: 9 goals (> 7 per page), simulateGoal bounded to visible page rows,
+    --    etaHint slot at x=66, y=ry+35, w=668, h=16 with zero overlap & 0 steady-state rebuilds, plus trace top bottleneck
+    local origSim = planner.simulateGoal
+    local simCallsInDraw = 0
+    local simGoalItems = {}
+    planner.simulateGoal = function(snap, g, o)
+        simCallsInDraw = simCallsInDraw + 1
+        simGoalItems[#simGoalItems + 1] = g and (g.itemId or g.item) or "?"
+        return origSim(snap, g, o)
+    end
+
+    local nineRecipes = {}
+    local nineUnlocked = {}
+    local nineNames = { Ore = "金属矿石", MissingOre = "稀有矿石" }
+    local nineStationRecs = {}
+    for i = 1, 9 do
+        local item = "Item" .. i
+        local rec = "rec_" .. i
+        -- Item1 needs MissingOre (blocked -> bottleneck trace), Item2..Item9 need Ore (craftable -> ETA!)
+        nineRecipes[rec] = {
+            Product_Id = item, Product_Count = 1,
+            Material1_Id = (i == 1) and "MissingOre" or "Ore", Material1_Count = 2,
+        }
+        nineUnlocked[rec] = true
+        nineNames[item] = "制品" .. i
+        nineStationRecs[#nineStationRecs + 1] = rec
+    end
+
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 500 } } },
+        recipes = nineRecipes,
+        unlocked = nineUnlocked,
+        itemNames = nineNames,
+        stations = false,
+        preSeed = function(paths)
+            local gs = {}
+            for i = 1, 9 do
+                gs[#gs + 1] = { campId = "*", itemId = "Item" .. i, target = 10, enabled = true }
+            end
+            assert(require("industrial_goal").write(paths.goalsPath, gs))
+        end,
+        fixedTime = 1700310000,
+    })
+
+    local ok, err = xpcall(function()
+        -- Add station 1 capable of rec_2..rec_9 and dedicated station 2 for rec_1 (so rec_1 stays material-blocked even while st1 crafts!)
+        local valid = function() return true end
+        local asName = function(v) return { ToString = function() return tostring(v) end } end
+        local stGuid = { A = 351, B = 0, C = 0, D = 0 }
+        local stGuid2 = { A = 352, B = 0, C = 0, D = 0 }
+        local rFNames = {}
+        for i = 2, #nineStationRecs do rFNames[#rFNames + 1] = asName(nineStationRecs[i]) end
+        h.world.stations[1] = {
+            _valid = true, _idA = 351, _campGuid = h.world.camps[1].guid,
+            _currentRecipe = "None", _remain = 0,
+            IsValid = valid,
+            GetBaseCampIdBelongTo = function() return h.world.camps[1].guid end,
+            GetInstanceId = function() return stGuid end,
+            GetModelInstanceId = function() return stGuid end,
+            RecipeIds = rFNames,
+            GetCurrentRecipeId = function(self) return asName(self._currentRecipe) end,
+            GetRemainCreateNum = function(self) return self._remain end,
+            GetProductSlot = function() return { IsValid = valid, StackCount = 0 } end,
+            IsTransportToStorage = function() return true end,
+        }
+        h.world.stations[2] = {
+            _valid = true, _idA = 352, _campGuid = h.world.camps[1].guid,
+            _currentRecipe = "None", _remain = 0,
+            IsValid = valid,
+            GetBaseCampIdBelongTo = function() return h.world.camps[1].guid end,
+            GetInstanceId = function() return stGuid2 end,
+            GetModelInstanceId = function() return stGuid2 end,
+            RecipeIds = { asName(nineStationRecs[1]) },
+            GetCurrentRecipeId = function(self) return asName(self._currentRecipe) end,
+            GetRemainCreateNum = function(self) return self._remain end,
+            GetProductSlot = function() return { IsValid = valid, StackCount = 0 } end,
+            IsTransportToStorage = function() return true end,
+        }
+
+        -- Open panel -> initial preview + draw
+        h.pressKey("F10")
+        h.runAllDelays()
+        equal(h.panel.isOpen(), true)
+
+        -- Reset counter & trigger a single steady draw via page/mode toggle or click
+        simCallsInDraw = 0
+        simGoalItems = {}
+        h.ph.resetCounts()
+        h.clickButtonByText("单次制造") -- redraws current page without changing goals (only 1 draw!)
+        -- Must simulate ONLY the 7 visible rows on page 1 (plus at most 1 for the 1 blocked exception trace, NEVER all 9 rows!)
+        local uniqueItems = {}
+        for _, it in ipairs(simGoalItems) do uniqueItems[it] = true end
+        local uniqueCount = 0
+        for _ in pairs(uniqueItems) do uniqueCount = uniqueCount + 1 end
+        assert(uniqueCount <= 7, "draw() must simulate only visible page rows (<=7), simulated " .. tostring(uniqueCount) .. " distinct items")
+        equal(h.ph.counts.clearChildren, 0)
+        equal(h.ph.counts.staticConstruct, 0)
+
+        -- Verify etaHint rendered in zh-CN at exact slot geometry (x=66, w=668, h=16) and zero overlap
+        local function rectsOverlap(a, b)
+            return a.x < (b.x + b.w) and (a.x + a.w) > b.x
+                and a.y < (b.y + b.h) and (a.y + a.h) > b.y
+        end
+        local etaSlots = {}
+        local rowTextEls = {}
+        for _, s in ipairs(h.ph.activeWidgets()) do
+            local cls = s._widget._cls
+            if cls:find("TextBlock", 1, true) and s.x == 66 and s.w == 668 and s.h == 16 then
+                etaSlots[#etaSlots + 1] = s
+            end
+            if cls:find("TextBlock", 1, true) and s.y >= 260 and s.y <= 900 and s.x >= 66 and s.x < 900 then
+                rowTextEls[#rowTextEls + 1] = s
+            end
+        end
+        assert(#etaSlots >= 6, "expected >= 6 active etaHint slots on page 1, got " .. tostring(#etaSlots))
+        equal(h.hasActiveText("预计 ~"), true)
+        equal(h.hasActiveText("缺基础原料"), true)
+        for i = 1, #rowTextEls do
+            for j = i + 1, #rowTextEls do
+                assert(not rectsOverlap(rowTextEls[i], rowTextEls[j]),
+                    ("Goal row text overlap: (%d,%d,%d,%d '%s') vs (%d,%d,%d,%d '%s')"):format(
+                        rowTextEls[i].x, rowTextEls[i].y, rowTextEls[i].w, rowTextEls[i].h, tostring(rowTextEls[i]._widget._text),
+                        rowTextEls[j].x, rowTextEls[j].y, rowTextEls[j].w, rowTextEls[j].h, tostring(rowTextEls[j]._widget._text)))
+            end
+        end
+
+        -- Switch to en-US and verify ETA ~ & Raw material short & 0 steady-state rebuilds
+        h.ph.resetCounts()
+        h.clickButtonByText("EN")
+        h.runAllDelays()
+        equal(h.hasActiveText("ETA ~"), true)
+        equal(h.hasActiveText("Raw material short"), true)
+        equal(h.ph.counts.clearChildren, 0)
+        equal(h.ph.counts.staticConstruct, 0)
+
+        -- Verify transition from non-empty etaHint to empty (when a visible goal becomes met) stays 0 rebuilds!
+        h.world.stockByCamp[h.world.camps[1].hex].Item2 = 10
+        h.advanceClock(10)
+        h.fireLoop()
+        h.runAllDelays()
+        h.ph.resetCounts()
+        h.clickButtonByText("Maintain")
+        h.clickButtonByText("One-shot")
+        equal(h.ph.counts.clearChildren, 0)
+        equal(h.ph.counts.staticConstruct, 0)
+
+        -- Verify exception detail trace surfaces Top bottleneck for blocked Item1
+        -- Ensure automation tick produced material diagnostic for Item1, then open exception detail
+        h.clickButtonByText("Resume")
+        h.runAllDelays()
+        h.advanceClock(10)
+        h.fireLoop()
+        h.runAllDelays()
+        assert(h.hasActiveText("Material · "), "expected Material · alert for blocked Item1")
+        h.clickButtonByText("Material · ")
+        h.runAllDelays()
+        equal(h.hasActiveText("Top bottleneck:"), true)
+        equal(h.hasActiveText("Raw material short"), true)
+    end, debug.traceback)
+
+    planner.simulateGoal = origSim
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("P2.3 game.snapshot & createPreviewStepper: modded recipe validation, BP_FindRow throw retry, throwing station/generator isolation (skippedStations), unknown suitability 99, & label sanitization/cache cap", function()
+    game.resetCaches()
+    local oldFindAll, oldStaticFind, oldName, oldTime = FindAllOf, StaticFindObject, FName, os.time
+    local fakeNow = 1700400000
+    os.time = function() return fakeNow end
+
+    local ok, err = xpcall(function()
+        local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+        local function valid() return true end
+        FName = function(s) return { ToString = function() return tostring(s) end } end
+
+        local camp, guild = guid(1), guid(2)
+        local base = { IsValid = valid, IsAvailable = valid, GetGroupIdBelongTo = function() return guild end }
+
+        -- 1. Modded recipe rows: fractional valid, NaN/0/neg/Inf invalid, and transient BP_FindRow throw
+        local transientFail = true
+        local rows = {
+            r_frac = { Product_Id = FName("FracOut"), Product_Count = 2.9, Material1_Id = FName("Ore"), Material1_Count = 3.7 },
+            r_zero = { Product_Id = FName("ZeroOut"), Product_Count = 0, Material1_Id = FName("Ore"), Material1_Count = 1 },
+            r_neg = { Product_Id = FName("NegOut"), Product_Count = -2, Material1_Id = FName("Ore"), Material1_Count = 1 },
+            r_nan = { Product_Id = FName("NanOut"), Product_Count = 0 / 0, Material1_Id = FName("Ore"), Material1_Count = 1 },
+            r_inf = { Product_Id = FName("InfOut"), Product_Count = math.huge, Material1_Id = FName("Ore"), Material1_Count = 1 },
+            r_badmat = { Product_Id = FName("BadMatOut"), Product_Count = 1, Material1_Id = FName("Ore"), Material1_Count = -3 },
+            r_nanmat = { Product_Id = FName("NanMatOut"), Product_Count = 1, Material1_Id = FName("Ore"), Material1_Count = 0 / 0 },
+            r_trans = { Product_Id = FName("TransOut"), Product_Count = 2, Material1_Id = FName("Ore"), Material1_Count = 1 },
+        }
+        local rowOrder = { FName("r_frac"), FName("r_zero"), FName("r_neg"), FName("r_nan"), FName("r_inf"), FName("r_badmat"), FName("r_nanmat"), FName("r_trans") }
+        local access = {
+            IsValid = valid,
+            GetRowNames = function() return rowOrder end,
+            BP_FindRow = function(_, fn)
+                local key = fn:ToString()
+                if key == "r_trans" and transientFail then
+                    error("transient datatable fault")
+                end
+                return rows[key]
+            end,
+        }
+        local technology = {
+            IsValid = valid,
+            IsUnlockCraftRecipe = function() return true end,
+            IsDeniedRecipe = function() return false end,
+        }
+
+        -- 2. Stations: one throwing custom station, one valid station with unknown suitability enum 99
+        local stThrowId, stGoodId = guid(301), guid(302)
+        local stThrow = {
+            IsValid = valid,
+            GetBaseCampIdBelongTo = function() return camp end,
+            GetInstanceId = function() return stThrowId end,
+            GetModelInstanceId = function() return stThrowId end,
+            RecipeIds = { FName("r_frac") },
+            GetCurrentRecipeId = function() error("modded station crash") end,
+            GetRemainCreateNum = function() return 0 end,
+            GetProductSlot = function() return nil end,
+        }
+        local stGood = {
+            IsValid = valid,
+            GetBaseCampIdBelongTo = function() return camp end,
+            GetInstanceId = function() return stGoodId end,
+            GetModelInstanceId = function() return stGoodId end,
+            RecipeIds = { FName("r_frac"), FName("r_zero"), FName("r_nan"), FName("r_badmat"), FName("r_trans") },
+            GetCurrentRecipeId = function() return FName("None") end,
+            GetRemainCreateNum = function() return 0 end,
+            GetProductSlot = function() return nil end,
+            GetWorkeeModule = function()
+                return {
+                    IsValid = valid,
+                    GetWork = function()
+                        return {
+                            IsValid = valid,
+                            GetWorkSuitability = function() return 99 end, -- unknown modded enum
+                            AssignLocations = { 1 },
+                            AssignRepInfoArray = {
+                                Items = {
+                                    {
+                                        WorkAssign = {
+                                            IsValid = valid,
+                                            GetWorkSuitability = function() return 99 end,
+                                            IsAssigned = function() return false end,
+                                        },
+                                    },
+                                },
+                            },
+                        }
+                    end,
+                }
+            end,
+        }
+
+        -- 3. Generators: one throwing custom generator, one valid generator with negative energy clamped to 0
+        local genThrowId, genGoodId = guid(401), guid(402)
+        local genThrow = {
+            IsValid = valid,
+            GetBaseCampIdBelongTo = function() return camp end,
+            GetInstanceId = function() return genThrowId end,
+            GetModelInstanceId = function() return genThrowId end,
+            GetStoredEnergyAmount = function() error("modded generator crash") end,
+        }
+        local genGood = {
+            IsValid = valid,
+            GetBaseCampIdBelongTo = function() return camp end,
+            GetInstanceId = function() return genGoodId end,
+            GetModelInstanceId = function() return genGoodId end,
+            GetStoredEnergyAmount = function() return -50 end,
+            GetMaxEnergyStorage = function() return 500 end,
+        }
+
+        local reg = { [301] = stThrow, [302] = stGood, [401] = genThrow, [402] = genGood }
+        local context = {
+            guild = game.guid(guild),
+            pc = { IsValid = valid },
+            playerState = { GuildBelongTo = { BaseCampIds = { camp } }, GetTechnologyData = function() return technology end },
+            baseManager = { TryGetModel = function(_, _, res) res.OutModel = base; return true end },
+            mapManager = {
+                FindConcreteModel = function(_, id) return reg[id.A] end,
+                FindModel = function() return base end,
+            },
+        }
+        FindAllOf = function(cls)
+            if cls == "PalMapObjectConvertItemModel" then return { stThrow, stGood } end
+            if cls == "PalMapObjectGenerateEnergyModel" then return { genThrow, genGood } end
+            return {}
+        end
+        local uiLabels = {
+            CtrlItem = "Iron\r\n\tIngot",
+            PlaceNone = "None",
+            PlaceNameNone = "NAME_None",
+            PlaceEmpty = "Empty",
+            PlaceInvalid = "invalid",
+        }
+        local uiUtil = {
+            IsValid = valid,
+            GetItemName = function(_, _, fn, out)
+                local k = fn:ToString()
+                out.outName = { ToString = function() return uiLabels[k] or ("Item:" .. k) end }
+            end,
+            GetDisplayNickName = function(_, _, fn, _, out)
+                local k = fn:ToString()
+                out.OutNickName = { ToString = function() return uiLabels[k] or ("Pal:" .. k) end }
+            end,
+            GetMapObjectName = function(_, _, fn, out)
+                local k = fn:ToString()
+                out.outName = { ToString = function() return uiLabels[k] or ("Station:" .. k) end }
+            end,
+            GetTeamMissionName = function(_, _, fn, out)
+                local k = fn:ToString()
+                out.OutMissionName = { ToString = function() return uiLabels[k] or ("Mission:" .. k) end }
+            end,
+        }
+        StaticFindObject = function(path)
+            if path == "/Script/Pal.Default__PalMasterDataTablesUtility" then
+                return { IsValid = valid, GetItemRecipeDataTableAccess = function() return access end }
+            end
+            if path == "/Script/Pal.Default__PalUIUtility" then
+                return uiUtil
+            end
+        end
+
+        -- Sync snapshot check
+        local snap = game.snapshot(context)
+        equal(#snap.stations, 1)
+        equal(snap.stations[1].id, game.guid(stGoodId))
+        equal(snap.stations[1].workSuitability, nil) -- 99 sanitized to nil!
+        equal(snap.recipes.r_frac.count, 2) -- 2.9 floored to 2
+        equal(snap.recipes.r_frac.materials.Ore, 3) -- 3.7 floored to 3
+        equal(snap.recipes.r_zero, nil)
+        equal(snap.recipes.r_neg, nil)
+        equal(snap.recipes.r_nan, nil)
+        equal(snap.recipes.r_inf, nil)
+        equal(snap.recipes.r_badmat, nil)
+        equal(snap.recipes.r_nanmat, nil)
+        equal(snap.recipeCatalogByOutput.FracOut[1].count, 2)
+        equal(snap.recipeCatalogByOutput.ZeroOut, nil)
+        equal(snap.recipeCatalogByOutput.NanOut, nil)
+        equal(snap.recipeCatalogByOutput.TransOut, nil) -- failed transiently, catalog did NOT abort!
+        equal(#snap.generators, 1)
+        equal(snap.generators[1].storedEnergy, 0) -- -50 clamped to 0
+        equal(snap.generators[1].energyRatio, 0)
+        assert((snap.skippedStations or 0) >= 2, "expected skippedStations >= 2 (station + generator), got " .. tostring(snap.skippedStations))
+
+        -- Transient BP_FindRow retry succeeds after retry TTL without resetCaches!
+        transientFail = false
+        fakeNow = fakeNow + 60
+        local snapRetry = game.snapshot(context)
+        assert(snapRetry.recipeCatalogByOutput and snapRetry.recipeCatalogByOutput.TransOut ~= nil,
+            "expected transient BP_FindRow recipe to load on retry")
+        equal(snapRetry.recipeCatalogByOutput.TransOut[1].count, 2)
+
+        -- Preview stepper parity check
+        game.resetCaches()
+        local stepper = game.createPreviewStepper(context)
+        local done, pSnap = false, nil
+        for _ = 1, 30 do
+            done, pSnap = stepper:step(context, 0)
+            if done then break end
+        end
+        equal(done, true)
+        equal(#pSnap.stations, 1)
+        equal(pSnap.stations[1].workSuitability, nil)
+        equal(#pSnap.generators, 1)
+        assert((pSnap.skippedStations or 0) >= 2, "preview skippedStations >= 2, got " .. tostring(pSnap.skippedStations))
+
+        -- 4. Label sanitization (control chars, placeholders) & 2048 cache cap safety
+        equal(game.itemLabel(context, "CtrlItem"), "Iron Ingot")
+        equal(game.itemLabel(context, "PlaceNone"), "PlaceNone")
+        equal(game.itemLabel(context, "PlaceNameNone"), "PlaceNameNone")
+        equal(game.itemLabel(context, "PlaceEmpty"), "PlaceEmpty")
+        equal(game.itemLabel(context, "PlaceInvalid"), "PlaceInvalid")
+        equal(game.itemLabel(context, nil), "")
+        equal(game.palLabel(context, "CtrlItem"), "Iron Ingot")
+        equal(game.palLabel(context, "PlaceNameNone"), "PlaceNameNone")
+        equal(game.stationLabel(context, "CtrlItem"), "Iron Ingot")
+        equal(game.stationLabel(context, "PlaceEmpty"), "PlaceEmpty")
+        equal(game.missionLabel(context, "CtrlItem"), "Iron Ingot")
+        equal(game.missionLabel(context, "PlaceInvalid"), "PlaceInvalid")
+
+        -- Exceed MAX_LABEL_CACHE (2048) safely
+        for i = 1, 2100 do
+            local key = "ModStation_" .. i
+            equal(game.stationLabel(context, key), "Station:" .. key)
+        end
+        equal(game.stationLabel(context, "ModStation_2100"), "Station:ModStation_2100")
+    end, debug.traceback)
+
+    FindAllOf, StaticFindObject, FName, os.time = oldFindAll, oldStaticFind, oldName, oldTime
+    game.resetCaches()
+    if not ok then error(err, 0) end
+end)
+
+test("P2.3 workforce: suitabilityName safe fallback & scanLiveWorkers modded ranks (1..10), clamped craftSpeeds/sanity/stomachRate, currentSuitability 0..13, OffWorkSuitabilityList filtering & name control-char stripping", function()
+    -- 1. suitabilityName known + unknown safe fallback
+    equal(workforce.suitabilityName(1, "zh-CN"), "生火")
+    equal(workforce.suitabilityName(1, "en-US"), "Kindling")
+    equal(workforce.suitabilityName(13, "zh-CN"), "牧场")
+    equal(workforce.suitabilityName(13, "en-US"), "Farming")
+    equal(workforce.suitabilityName(99, "zh-CN"), "工种#99")
+    equal(workforce.suitabilityName(99, "en-US"), "Suit #99")
+    equal(workforce.suitabilityName(0, "en-US"), "Suit #0")
+    equal(workforce.suitabilityName(-3, "zh-CN"), "工种#-3")
+    equal(workforce.suitabilityName(1.5, "en-US"), "Suit #1.5")
+    assert(type(workforce.suitabilityName(nil, "zh-CN")) == "string")
+
+    -- 2. scanLiveWorkers modded Pal resilience
+    local oldFindAll = FindAllOf
+    local ok, err = xpcall(function()
+        local function valid() return true end
+        local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+        local campGuid = guid(1)
+        local campHex = game.guid(campGuid)
+        local contGuid = guid(601)
+
+        local pal1 = {
+            IsValid = valid,
+            IndividualId = { InstanceId = guid(501) },
+            SaveParameter = {
+                SlotId = { ContainerId = { ID = contGuid } },
+                CharacterID = { ToString = function() return "Mod\tFlame\nPal" end },
+                NickName = { ToString = function() return "Flame\r\n\tBoss" end },
+                WorkSuitabilityOptionInfo = {
+                    OffWorkSuitabilityList = { 1, 99, -2, 0 / 0, 5.5, 13 },
+                },
+            },
+            GetWorkSuitabilityRankWithCharacterRank = function(_, s)
+                if s == 1 then return 8 end -- modded Lv.8 preserved
+                if s == 5 then return 15 end -- clamped to 10
+                if s == 2 then return 0 / 0 end -- NaN ignored
+                return 0
+            end,
+            GetCraftSpeed_withBuff_WorkSuitability = function(_, s)
+                if s == 1 then return 250000 end -- clamped to 100000
+                if s == 5 then return -50 end -- clamped to 0
+                return 100
+            end,
+            GetSanityValue = function() return 140 end, -- clamped to 100
+            GetFullStomachRate = function() return 2.5 end, -- clamped to 1.0
+            GetWorkerSick = function() return 0 end,
+            GetCurrentWorkSuitability = function() return 99 end, -- out-of-range -> 0
+        }
+        local pal2 = {
+            IsValid = valid,
+            IndividualId = { InstanceId = guid(502) },
+            SaveParameter = {
+                SlotId = { ContainerId = { ID = contGuid } },
+                CharacterID = { ToString = function() return "NAME_None" end },
+                NickName = { ToString = function() return "Low\nPal" end },
+            },
+            GetWorkSuitabilityRankWithCharacterRank = function(_, s) return s == 4 and 3 or 0 end,
+            GetCraftSpeed_withBuff_WorkSuitability = function() return 100 end,
+            GetSanityValue = function() return -10 end, -- clamped to 0
+            GetFullStomachRate = function() return -0.5 end, -- clamped to 0
+            GetWorkerSick = function() return 0 end,
+            GetCurrentWorkSuitability = function() return 4 end,
+        }
+        local director = {
+            IsValid = valid,
+            BaseCampId = campGuid,
+            CharacterContainer = { IsValid = valid, ID = { ID = contGuid } },
+        }
+        local campObj = { id = campHex, guid = campGuid, name = "Alpha" }
+        local snapshot = {
+            camps = { campObj },
+            campById = { [campHex] = campObj },
+            stations = {},
+        }
+        FindAllOf = function(cls)
+            if cls == "PalBaseCampWorkerDirector" then return { director } end
+            if cls == "PalIndividualCharacterParameter" then return { pal1, pal2 } end
+            return {}
+        end
+
+        local wf = workforce.scanLiveWorkers({}, snapshot)
+        equal(wf.readable, true)
+        local list = assert(wf.camps[campHex])
+        equal(#list, 2)
+
+        local p1, p2w
+        for _, w in ipairs(list) do
+            if w.instKey == game.guid(guid(501)) then p1 = w
+            elseif w.instKey == game.guid(guid(502)) then p2w = w end
+        end
+        assert(p1 and p2w)
+        equal(p1.name, "Flame Boss")
+        equal(p1.characterId, "Mod Flame Pal")
+        equal(p1.suitabilities[1], 8)
+        equal(p1.suitabilities[5], 10)
+        equal(p1.suitabilities[2], nil)
+        equal(p1.craftSpeeds[1], 100000)
+        equal(p1.craftSpeeds[5], 0)
+        equal(p1.sanity, 100)
+        equal(p1.stomachRate, 1)
+        equal(p1.currentSuitability, 0)
+        equal(p1.disabled[1], true)
+        equal(p1.disabled[13], true)
+        equal(p1.disabled[99], nil)
+        equal(p1.disabled[5], nil)
+
+        equal(p2w.name, "Low Pal")
+        equal(p2w.characterId, "Unknown") -- NAME_None rejected -> safe Unknown fallback
+        equal(p2w.sanity, 0)
+        equal(p2w.stomachRate, 0)
+        equal(p2w.currentSuitability, 4)
+    end, debug.traceback)
+
+    FindAllOf = oldFindAll
+    if not ok then error(err, 0) end
+end)
+
+test("P2.4 journal.observeStationOwnership: recipe_changed (180s), count_jumped (180s), external_takeover (busy + 60s), immutability, cooldown expiry & removed-station pruning", function()
+    local own = journal.newOwnershipState()
+
+    -- Tick 1 (t=1000): st1 has tracked seen order (refine_ingot, count=5), st2 has tracked order (count=4), st3 is idle untracked
+    local snap1 = {
+        stations = {
+            { id = "st1", camp = "c1", idle = false, activeRecipe = "refine_ingot", queueCount = 5, outputCount = 0 },
+            { id = "st2", camp = "c1", idle = false, activeRecipe = "refine_ingot", queueCount = 4, outputCount = 0 },
+            { id = "st3", camp = "c1", idle = true, activeRecipe = nil, queueCount = 0, outputCount = 0 },
+            { id = "stUnseen", camp = "c1", idle = false, activeRecipe = "other_rec", queueCount = 2, outputCount = 0 },
+        },
+        awaiting = {},
+    }
+    snap1.stationIds = { st1 = snap1.stations[1], st2 = snap1.stations[2], st3 = snap1.stations[3], stUnseen = snap1.stations[4] }
+    local deliveries1 = {
+        Ingot = { kind = "P", item = "Ingot", first = "st1", second = "c1", recipe = "refine_ingot", count = 5, seen = true },
+        Ingot2 = { kind = "P", item = "Ingot2", first = "st2", second = "c1", recipe = "refine_ingot", count = 4, seen = true },
+        PendingItem = { kind = "P", item = "PendingItem", first = "stUnseen", second = "c1", recipe = "refine_ingot", count = 2, seen = false },
+    }
+    local snap1Copy = deepCopyVal(snap1)
+    local deliv1Copy = deepCopyVal(deliveries1)
+
+    local ext1, conf1, inter1 = journal.observeStationOwnership(own, snap1, deliveries1, 1000, 180)
+    assert(deepEqualVal(snap1, snap1Copy))
+    assert(deepEqualVal(deliveries1, deliv1Copy))
+    equal(#conf1, 0)
+    equal(next(ext1), nil) -- unseen delivery does NOT trigger false recipe_changed!
+    equal(next(inter1), nil)
+
+    -- Tick 2 (t=1010): st1 recipe changed externally, st2 queue jumped 4->9, st3 externally taken over!
+    local snap2 = {
+        stations = {
+            { id = "st1", camp = "c1", idle = false, activeRecipe = "craft_nail", queueCount = 3, outputCount = 0 },
+            { id = "st2", camp = "c1", idle = false, activeRecipe = "refine_ingot", queueCount = 9, outputCount = 0 },
+            { id = "st3", camp = "c1", idle = false, activeRecipe = "craft_sphere", queueCount = 6, outputCount = 0 },
+        },
+        awaiting = {},
+    }
+    snap2.stationIds = { st1 = snap2.stations[1], st2 = snap2.stations[2], st3 = snap2.stations[3] }
+    local snap2Copy = deepCopyVal(snap2)
+    local ext2, conf2, inter2 = journal.observeStationOwnership(own, snap2, deliveries1, 1010, 180)
+    assert(deepEqualVal(snap2, snap2Copy))
+    assert(deepEqualVal(deliveries1, deliv1Copy))
+
+    equal(#conf2, 3)
+    equal(ext2.st1.untilAt, 1010 + 180)
+    equal(ext2.st1.conflict.kind, "recipe_changed")
+    equal(inter2.Ingot.kind, "recipe_changed")
+    equal(inter2.Ingot.expectedRecipe, "refine_ingot")
+    equal(inter2.Ingot.actualRecipe, "craft_nail")
+
+    equal(ext2.st2.untilAt, 1010 + 180)
+    equal(ext2.st2.conflict.kind, "count_jumped")
+    equal(inter2.Ingot2.kind, "count_jumped")
+
+    equal(ext2.st3.untilAt, 1010 + 60)
+    equal(ext2.st3.conflict.kind, "external_takeover")
+    -- Removed stUnseen pruned from prevStations immediately
+    equal(own.prevStations.stUnseen, nil)
+
+    -- Tick 2b (t=1020): Episode deduplication check:
+    --   st1 still has same (expectedRecipe="refine_ingot", actualRecipe="craft_nail") -> NO duplicate conflict in newConflicts!
+    --   st2 queue drains 9 -> 7 (still > rec.count=4, but NOT > prevQCount=9) -> NO duplicate conflict in newConflicts!
+    local snap2b = {
+        stations = {
+            { id = "st1", camp = "c1", idle = false, activeRecipe = "craft_nail", queueCount = 2, outputCount = 0 },
+            { id = "st2", camp = "c1", idle = false, activeRecipe = "refine_ingot", queueCount = 7, outputCount = 0 },
+            { id = "st3", camp = "c1", idle = false, activeRecipe = "craft_sphere", queueCount = 5, outputCount = 0 },
+        },
+        awaiting = {},
+    }
+    snap2b.stationIds = { st1 = snap2b.stations[1], st2 = snap2b.stations[2], st3 = snap2b.stations[3] }
+    local ext2b, conf2b, inter2b = journal.observeStationOwnership(own, snap2b, deliveries1, 1020, 180)
+    equal(#conf2b, 0) -- deduplicated! no log spam on steady/draining ticks
+    assert(ext2b.st1 ~= nil and ext2b.st2 ~= nil and ext2b.st3 ~= nil, "all 3 stations stay protected")
+    equal(inter2b.Ingot.kind, "recipe_changed")
+    equal(inter2b.Ingot2.kind, "count_jumped")
+
+    -- Tick 2c (t=1030): Player jumps st2 queue AGAIN (7 -> 11) -> NEW count_jumped conflict emitted!
+    local snap2c = {
+        stations = {
+            { id = "st1", camp = "c1", idle = false, activeRecipe = "craft_nail", queueCount = 2, outputCount = 0 },
+            { id = "st2", camp = "c1", idle = false, activeRecipe = "refine_ingot", queueCount = 11, outputCount = 0 },
+            { id = "st3", camp = "c1", idle = false, activeRecipe = "craft_sphere", queueCount = 4, outputCount = 0 },
+        },
+        awaiting = {},
+    }
+    snap2c.stationIds = { st1 = snap2c.stations[1], st2 = snap2c.stations[2], st3 = snap2c.stations[3] }
+    local ext2c, conf2c = journal.observeStationOwnership(own, snap2c, deliveries1, 1030, 180)
+    equal(#conf2c, 1)
+    equal(conf2c[1].kind, "count_jumped")
+    equal(conf2c[1].station, "st2")
+    equal(ext2c.st2.untilAt, 1030 + 180)
+
+    -- Tick 3 (t=1100): st3 is STILL busy (past 1070 takeover cooldown) -> stays in extMap while busy;
+    -- st1 is removed/dismantled (still inside 180s cooldown until 1190) -> prevStations.st1 pruned
+    local snap3 = {
+        stations = {
+            { id = "st2", camp = "c1", idle = true, activeRecipe = nil, queueCount = 0, outputCount = 0 },
+            { id = "st3", camp = "c1", idle = false, activeRecipe = "craft_sphere", queueCount = 2, outputCount = 0 },
+        },
+        awaiting = {},
+    }
+    snap3.stationIds = { st2 = snap3.stations[1], st3 = snap3.stations[2] }
+    local ext3, conf3 = journal.observeStationOwnership(own, snap3, {}, 1100, 180)
+    equal(#conf3, 0) -- no duplicate conflict while same external recipe continues
+    assert(ext3.st3 ~= nil, "st3 must remain externally occupied while still busy")
+    equal(ext3.st3.untilAt, 1100 + 60)
+    equal(own.prevStations.st1, nil) -- removed station pruned from prevStations
+
+    -- Tick 4 (t=1120): st3 becomes idle -> remains in cooldown until 1160
+    local snap4 = {
+        stations = {
+            { id = "st2", camp = "c1", idle = true, activeRecipe = nil, queueCount = 0, outputCount = 0 },
+            { id = "st3", camp = "c1", idle = true, activeRecipe = nil, queueCount = 0, outputCount = 0 },
+        },
+        awaiting = {},
+    }
+    snap4.stationIds = { st2 = snap4.stations[1], st3 = snap4.stations[2] }
+    local ext4 = journal.observeStationOwnership(own, snap4, {}, 1120, 180)
+    assert(ext4.st3 ~= nil, "st3 must stay protected during 60s post-idle cooldown")
+
+    -- Tick 5 (t=1220): all cooldowns expired (1160, 1190, 1210 <= 1220) -> cleanly pruned!
+    local ext5 = journal.observeStationOwnership(own, snap4, {}, 1220, 180)
+    equal(next(ext5), nil)
+    equal(next(own.externalUntil), nil)
+    equal(next(own.conflicts), nil)
+
+    -- 6. Review fix: journal.observe confirmed-stock reconciliation when player starts a different recipe immediately
+    local recConfirmed = {
+        kind = "P", item = "Ingot", first = "st1", second = "c1",
+        recipe = "refine_ingot", count = 5, baseline = 10, seen = true,
+        storageKey = "chest_sig_1",
+    }
+    local stSwitched = {
+        id = "st1", camp = "c1", idle = false, activeRecipe = "craft_nail",
+        queueItem = "Nail", queueCount = 3, outputItem = nil, outputCount = 0,
+    }
+    local snapConfirmed = {
+        campById = { c1 = { id = "c1", storageKey = "chest_sig_1", stock = { Ingot = 15 } } },
+        stationIds = { st1 = stSwitched },
+        stations = { stSwitched },
+    }
+    local obsState, obsMissing = journal.observe(recConfirmed, snapConfirmed, 1300)
+    equal(obsState, "received")
+    equal(obsMissing, 0)
+
+    -- Unconfirmed stock (received=2 < count=5) with switched recipe MUST NOT falsely reconcile as received!
+    local recUnconfirmed = {
+        kind = "P", item = "Ingot", first = "st1", second = "c1",
+        recipe = "refine_ingot", count = 5, baseline = 10, seen = true,
+        storageKey = "chest_sig_1",
+    }
+    local snapUnconfirmed = {
+        campById = { c1 = { id = "c1", storageKey = "chest_sig_1", stock = { Ingot = 12 } } },
+        stationIds = { st1 = stSwitched },
+        stations = { stSwitched },
+    }
+    local obsState2, obsMissing2 = journal.observe(recUnconfirmed, snapUnconfirmed, 1300)
+    assert(obsState2 ~= "received", "unconfirmed stock with switched recipe must not reconcile as received")
+    equal(obsMissing2, 3)
+end)
+
+test("P2.4 planner & workforceOpt externalOccupied handling: alternate idle routing, external_conflict diagnostic, collectMissingMaterials raw demand preservation, & skipRpc = true", function()
+    local c1 = { id = "c1", stock = { Ore = 40 } }
+    local st1 = { id = "st1", camp = "c1", recipes = { refine = true }, idle = true, outputCount = 0, workSuitability = 1, maxWorkers = 1 }
+    local st2 = { id = "st2", camp = "c1", recipes = { refine = true }, idle = true, outputCount = 0, workSuitability = 1, maxWorkers = 1 }
+    local snap = {
+        camps = { c1 }, campById = { c1 = c1 }, stock = { Ore = 40 }, storage = {},
+        stations = { st1, st2 }, stationIds = { st1 = st1, st2 = st2 },
+        recipes = { refine = { id = "refine", output = "Ingot", count = 1, materials = { Ore = 2 } } },
+        pending = {}, queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {},
+    }
+    local goalList = { { id = "c1:Ingot", campId = "c1", itemId = "Ingot", target = 5, enabled = true } }
+
+    -- 1. Planner routes to alternate idle station st2 when st1 is externally occupied
+    local actAlt = assert(planner.nextForGoals(snap, goalList, nil, nil, {
+        externalOccupied = { st1 = { untilAt = 9999 } },
+    }))
+    equal(actAlt.kind, "produce")
+    equal(actAlt.station.id, "st2")
+
+    -- 2. Planner returns nil + external_conflict diagnostic when ALL stations are externally occupied
+    local actAll, whyAll = planner.nextForGoals(snap, goalList, nil, nil, {
+        externalOccupied = { st1 = true, st2 = true },
+    })
+    equal(actAll, nil)
+    assert(whyAll ~= nil and whyAll.code == "external_conflict", "expected external_conflict, got " .. tostring(whyAll and whyAll.code))
+
+    -- 3. collectMissingMaterials preserves raw material demand even when station is externally occupied
+    c1.stock.Ore = 0
+    snap.stock.Ore = 0
+    local missing = planner.collectMissingMaterials(snap, goalList, {
+        externalOccupied = { st1 = true, st2 = true },
+    })
+    assert((missing.Ore or 0) > 0, "expected Ore raw material demand preserved while stations externally occupied")
+
+    -- 4. workforceOpt.dispatchPlan drops modManaged with skipRpc=true, reason="external_conflict" and skips external stations/generators/gatherers/ranches
+    local wfOpt = require("industrial_workforce_opt")
+    local stActive = {
+        id = "st1", camp = "c1", campGuid = { A = 1 }, workGuid = { A = 701 },
+        idle = false, queueCount = 5, workSuitability = 1, maxWorkers = 1, assignedWorkers = 0, fixedWorkers = 0,
+    }
+    local genExt = {
+        id = "gen1", camp = "c1", campGuid = { A = 1 }, workGuid = { A = 702 },
+        energyRatio = 0.1, workSuitability = 4, maxWorkers = 1, assignedWorkers = 0, fixedWorkers = 0,
+    }
+    local gathExt = {
+        id = "g1", camp = "c1", campGuid = { A = 1 }, workGuid = { A = 703 },
+        kind = "gatherer", productItem = "Ore", isWorkable = true, workSuitability = 8, maxWorkers = 1, assignedWorkers = 0, fixedWorkers = 0,
+    }
+    local ranchExt = {
+        id = "r1", camp = "c1", campGuid = { A = 1 }, workGuid = { A = 704 },
+        kind = "ranch", workSuitability = 13, maxWorkers = 1, assignedWorkers = 0, fixedWorkers = 0,
+    }
+    local snapWf = {
+        camps = { { id = "c1", guid = { A = 1 } } },
+        stations = { stActive },
+        generators = { genExt },
+        gatherers = { gathExt },
+        ranches = { ranchExt },
+    }
+    local wfLive = {
+        readable = true,
+        camps = {
+            c1 = {
+                { instKey = "pal1", name = "FirePal", suitabilities = { [1] = 4, [4] = 4, [8] = 4, [13] = 4 }, craftSpeeds = { [1] = 200 }, palIdTable = { InstanceId = { A = 1 } }, characterId = "CowPal" },
+                { instKey = "pal2", name = "SparePal", suitabilities = { [1] = 3, [4] = 3, [8] = 3, [13] = 3 }, craftSpeeds = { [1] = 150 }, palIdTable = { InstanceId = { A = 2 } }, characterId = "CowPal" },
+            },
+        },
+    }
+    local modManaged = {
+        pal1 = {
+            instKey = "pal1", palName = "FirePal", stationId = "st1",
+            campGuid = { A = 1 }, workGuid = { A = 701 }, palIdTable = { InstanceId = { A = 1 } },
+            assignedAt = 1000,
+        },
+    }
+    local dPlan = wfOpt.dispatchPlan(snapWf, wfLive, modManaged, {}, {
+        now = 1005, -- even inside dwell window, external_conflict immediately drops tracking with skipRpc=true!
+        palAutoDispatch = true,
+        missingMaterials = { Ore = 10, Milk = 5 },
+        externalOccupied = { st1 = true, gen1 = true, g1 = true, r1 = true },
+    })
+    equal(#dPlan.unassigns, 1)
+    equal(dPlan.unassigns[1].instKey, "pal1")
+    equal(dPlan.unassigns[1].skipRpc, true)
+    equal(dPlan.unassigns[1].reason, "external_conflict")
+    equal(#dPlan.assigns, 0) -- NEVER assigns to externally occupied station/generator/gatherer/ranch!
+end)
+
+test("P2.4 Main harness E2E: external recipe_changed fail-closed (manual=true, reasonCode='external_conflict'), ZERO cancelOrder/unassignWorker calls, alternate routing & warn severity + 避让/Yield + palPlanNote", function()
+    local wfMod = require("industrial_workforce")
+    local origScan = wfMod.scanLiveWorkers
+    local origAssign = game.assignWorker
+    local origUnassign = game.unassignWorker
+    local origCancel = game.cancelOrder
+
+    -- Part A: External recipe_changed on tracked order -> manual=true, reasonCode="external_conflict", 0 cancelOrder, 0 unassignWorker, palPlanNote yield count
+    do
+        local wallTime = 1700500000
+        local cancelCalls, unassignCalls, assignCalls = 0, 0, 0
+        local h = newMainHarness({
+            camps = { { name = "Alpha", stock = { Ore = 40, Ingot = 0 } } },
+            preSeed = function(paths)
+                local config = require("industrial_config")
+                local cfg = config.defaults()
+                cfg.palAutoDispatch = true
+                assert(config.write(paths.configPath, cfg))
+                assert(require("industrial_goal").write(paths.goalsPath, {
+                    { campId = paths.world.camps[1].hex, itemId = "Ingot", target = 10, enabled = true },
+                }))
+            end,
+            fixedTime = function() return wallTime end,
+        })
+        local ok, err = xpcall(function()
+            local alphaHex = h.world.camps[1].hex
+            local st1 = h.world.stations[1]
+            local workGuid = { A = 711, B = 0, C = 0, D = 0 }
+            local currentAssignedId = nil
+            st1.GetWorkeeModule = function()
+                return {
+                    IsValid = function() return true end,
+                    CannotApproachByWork = function() return false end,
+                    GetWork = function()
+                        return {
+                            IsValid = function() return true end,
+                            GetId = function() return workGuid end,
+                            CurrentState = 1,
+                            AssignableFixedType = 0,
+                            AssignLocations = { 1 },
+                            AssignRepInfoArray = {
+                                Items = {
+                                    {
+                                        WorkAssign = {
+                                            IsValid = function() return true end,
+                                            GetWorkSuitability = function() return 1 end,
+                                            IsAssigned = function() return currentAssignedId ~= nil end,
+                                            GetAssignedIndividualId = function() return currentAssignedId end,
+                                        },
+                                    },
+                                },
+                            },
+                        }
+                    end,
+                }
+            end
+
+            local palId1 = { A = 11, B = 0, C = 0, D = 0 }
+            wfMod.scanLiveWorkers = function()
+                return {
+                    readable = true,
+                    camps = {
+                        [alphaHex] = {
+                            { instKey = game.guid(palId1), name = "FirePal", suitabilities = { [1] = 4 }, craftSpeeds = { [1] = 200 }, palIdTable = { InstanceId = palId1 } },
+                        },
+                    },
+                }
+            end
+            game.assignWorker = function(_, _, _, palId)
+                assignCalls = assignCalls + 1
+                currentAssignedId = { InstanceId = palId.InstanceId }
+                return true
+            end
+            game.unassignWorker = function()
+                unassignCalls = unassignCalls + 1
+                return true
+            end
+            game.cancelOrder = function(...)
+                cancelCalls = cancelCalls + 1
+                return origCancel(...)
+            end
+
+            h.pressKey("F10")
+            h.runAllDelays()
+            h.clickButtonByText("继续运行")
+            h.runAllDelays()
+
+            -- Tick 1: starts refine_ingot on st1 and dispatches FirePal
+            wallTime = wallTime + 10
+            h.advanceClock(10)
+            h.fireLoop()
+            h.runAllDelays()
+            equal(st1._currentRecipe, "refine_ingot")
+            equal(assignCalls, 1)
+
+            -- Tick 2: order is observed (rec.seen = true)
+            wallTime = wallTime + 10
+            h.advanceClock(10)
+            h.fireLoop()
+            h.runAllDelays()
+            equal(unassignCalls, 0)
+            equal(cancelCalls, 0)
+
+            -- External player overwrites st1's queue with craft_nail (Ingot stock still 0 < ordered count!)
+            st1._currentRecipe = "craft_nail"
+            st1._remain = 4
+
+            -- Tick 3: observeStationOwnership detects recipe_changed -> marks manual=true, reasonCode="external_conflict",
+            -- drops modManaged tracking with skipRpc=true (0 unassignWorker RPCs!), NEVER cancels foreign order!
+            wallTime = wallTime + 10
+            h.advanceClock(10)
+            h.fireLoop()
+            h.runAllDelays()
+
+            equal(cancelCalls, 0)
+            equal(st1._cancelCalls or 0, 0)
+            equal(unassignCalls, 0)
+            equal(st1._currentRecipe, "craft_nail") -- untouched!
+
+            -- Verify persisted journal has manual = true (fail-closed)
+            local persistedOrders = assert(journal.read(h.ordersPath))
+            assert(persistedOrders.Ingot ~= nil, "expected persisted Ingot order in journal")
+            equal(persistedOrders.Ingot.manual, true)
+
+            -- Verify UI review modal displays external_conflict reason copy & palPlanNote displays yield count (zh-CN & en-US)
+            equal(h.hasActiveText("避让 1 台外部设备"), true)
+            h.clickButtonByText("待核验")
+            h.runAllDelays()
+            equal(h.hasActiveText("外部占用避让"), true)
+            equal(h.hasActiveText("设备订单被外部改写"), true)
+
+            -- Close review modal via Escape, switch to EN, verify EN palPlanNote yield count
+            h.pressKey("ESCAPE")
+            h.runAllDelays()
+            h.clickButtonByText("EN")
+            h.runAllDelays()
+            equal(h.hasActiveText("Yielding 1 ext station(s)"), true)
+
+            -- Verify deleting the goal ALSO never cancels or unassigns the externally occupied station!
+            h.clickButtonByText("Del")
+            h.runAllDelays()
+            equal(cancelCalls, 0)
+            equal(st1._cancelCalls or 0, 0)
+            equal(unassignCalls, 0)
+        end, debug.traceback)
+        wfMod.scanLiveWorkers = origScan
+        game.assignWorker = origAssign
+        game.unassignWorker = origUnassign
+        game.cancelOrder = origCancel
+        h.cleanup()
+        if not ok then error("Part A (external recipe_changed): " .. err, 0) end
+    end
+
+    -- Part B: External takeover -> automatic routing to alternate idle station, vs all-occupied warn severity + 避让 · / Yield ·
+    do
+        local wallTime = 1700510000
+        local h = newMainHarness({
+            camps = { { name = "Alpha", stock = { Ore = 40, Ingot = 0 } } },
+            preSeed = function(paths)
+                local config = require("industrial_config")
+                local cfg = config.defaults()
+                cfg.palAutoDispatch = false
+                assert(config.write(paths.configPath, cfg))
+                assert(require("industrial_goal").write(paths.goalsPath, {
+                    { campId = paths.world.camps[1].hex, itemId = "Ingot", target = 5, enabled = true },
+                }))
+            end,
+            fixedTime = function() return wallTime end,
+        })
+        local ok, err = xpcall(function()
+            local valid = function() return true end
+            local asName = function(v) return { ToString = function() return tostring(v) end } end
+            local st1 = h.world.stations[1]
+            -- External player occupies st1 BEFORE mod starts!
+            st1._currentRecipe = "craft_nail"
+            st1._remain = 5
+
+            -- Case B1: ONLY st1 exists (all stations externally occupied) -> warn severity + "避让 · " / "Yield · "
+            h.pressKey("F10")
+            h.runAllDelays()
+            h.clickButtonByText("继续运行")
+            h.runAllDelays()
+
+            wallTime = wallTime + 10
+            h.advanceClock(10)
+            h.fireLoop()
+            h.runAllDelays()
+
+            equal(st1._currentRecipe, "craft_nail") -- never touched!
+            equal(h.hasActiveText("避让 · "), true)
+            equal(h.hasActiveText("避让 1 台外部设备"), true)
+            -- Verify warn severity color (amber palette.warning {0.95, 0.72, 0.25}, NOT danger red {0.95, 0.35, 0.35}) on alert title!
+            local foundWarnTitle = false
+            for _, s in ipairs(h.ph.activeWidgets()) do
+                local w = s._widget
+                if w._cls:find("TextBlock", 1, true) and tostring(w._text or ""):find("避让 · ", 1, true) then
+                    local c = w._color and (w._color.SpecifiedColor or w._color)
+                    assert(c and c.G and c.G > 0.6, "expected amber warn color for external_conflict alert, got G=" .. tostring(c and c.G))
+                    foundWarnTitle = true
+                    break
+                end
+            end
+            assert(foundWarnTitle, "expected warn-colored 避让 · alert title")
+
+            -- Switch to EN and verify "Yield · " & "Yielding 1 ext station(s)"
+            h.clickButtonByText("EN")
+            h.runAllDelays()
+            equal(h.hasActiveText("Yield · "), true)
+            equal(h.hasActiveText("Yielding 1 ext station(s)"), true)
+
+            -- Case B2: Add alternate idle station st2 -> mod automatically routes Ingot order to st2 while yielding st1!
+            local st2Guid = { A = 302, B = 0, C = 0, D = 0 }
+            local st2 = {
+                _valid = true, _idA = 302, _campGuid = h.world.camps[1].guid,
+                _currentRecipe = "None", _remain = 0,
+                IsValid = valid,
+                GetBaseCampIdBelongTo = function() return h.world.camps[1].guid end,
+                GetInstanceId = function() return st2Guid end,
+                GetModelInstanceId = function() return st2Guid end,
+                RecipeIds = { asName("refine_ingot"), asName("craft_nail") },
+                GetCurrentRecipeId = function(self) return asName(self._currentRecipe) end,
+                GetRemainCreateNum = function(self) return self._remain end,
+                GetProductSlot = function() return { IsValid = valid, StackCount = 0 } end,
+                IsTransportToStorage = function() return true end,
+            }
+            h.world.stations[2] = st2
+            wallTime = wallTime + 25
+            h.advanceClock(25)
+            h.fireLoop()
+            h.runAllDelays()
+            equal(st1._currentRecipe, "craft_nail") -- st1 still untouched!
+            equal(st2._currentRecipe, "refine_ingot") -- routed automatically to idle st2!
+        end, debug.traceback)
+        h.cleanup()
+        if not ok then error("Part B (external takeover & alternate routing): " .. err, 0) end
+    end
+end)
+
 assert(loadfile("PalIndustrialController/Scripts/main.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_config.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_dashboard.lua"))

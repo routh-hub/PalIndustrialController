@@ -54,6 +54,24 @@ local function stationRoleMatch(state, station)
         and roleSuitabilityBonus[role][station.workSuitability]) and 1 or 0
 end
 
+local function evalPerfScore(fn, stationId, recipeId)
+    if type(fn) ~= "function" then return 0 end
+    local ok, score = pcall(fn, stationId, recipeId)
+    if not ok or type(score) ~= "number" or score ~= score then
+        return 0
+    end
+    return score
+end
+
+local function stationPerfScore(state, stationId, recipeId)
+    return evalPerfScore(state and state.stationPerfScoreFn, stationId, recipeId)
+end
+
+local function isExternalOccupied(externalOccupied, stationId)
+    return type(externalOccupied) == "table" and stationId ~= nil
+        and externalOccupied[stationId] ~= nil and externalOccupied[stationId] ~= false
+end
+
 local function sortedKeys(map)
     local keys = {}
     for key in pairs(map) do keys[#keys + 1] = key end
@@ -383,7 +401,8 @@ local function recipeRank(state, choice, batches, depth, visiting, available, bu
                     local station, recipeId = alternative.station, alternative.recipe.id
                     local accessible = not state.onlyCamp or station.camp == state.onlyCamp
                     local rejected = state.rejected and state.rejected[station.id .. "/" .. recipeId]
-                    local waiting = rejected or not station.idle or (station.energyRequired and station.energyWaiting)
+                    local extOccupied = isExternalOccupied(state.externalOccupied, station.id)
+                    local waiting = rejected or extOccupied or not station.idle or (station.energyRequired and station.energyWaiting)
                     local key = recipeId .. (accessible and "/local" or "/remote") .. (waiting and "/waiting" or "")
                     if not seen[key] and not (state.disabledStations and state.disabledStations[station.id]) then
                         seen[key] = true
@@ -462,6 +481,9 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
             -- The parent allocated shared inventory to a particular prerequisite recipe.
         elseif state.disabledStations and state.disabledStations[station.id] then
             reason = reason or block("access", "设备已被手动禁用", item, station.camp, station.id, station.workSuitability)
+        elseif isExternalOccupied(state.externalOccupied, station.id) then
+            reason = reason or block("external_conflict", "设备正由玩家或其他 MOD 使用，已避让",
+                item, station.camp, station.id, station.workSuitability)
         elseif not station.idle then
             local full = (station.outputCount or 0) > 0
             if station.energyRequired and station.energyWaiting then
@@ -525,16 +547,31 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
                         suitPower = campPowers[station.workSuitability]
                     end
                 end
+                local perfScore = stationPerfScore(state, station.id, recipe.id)
+                local isFlaky = perfScore < -20
                 local tieBase = batchCap + 1
                 local score = locScore * tieBase + runnable
-                local isBetter = not best
-                    or locScore > best.locScore
-                    or (locScore == best.locScore and runnable > best.batches)
-                    or (locScore == best.locScore and runnable == best.batches and suitPower > best.suitPower)
+                local isBetter = false
+                if not best then
+                    isBetter = true
+                elseif locScore ~= best.locScore then
+                    isBetter = locScore > best.locScore
+                elseif runnable ~= best.batches then
+                    isBetter = runnable > best.batches
+                elseif isFlaky ~= best.isFlaky then
+                    isBetter = not isFlaky
+                elseif suitPower ~= best.suitPower then
+                    isBetter = suitPower > best.suitPower
+                elseif perfScore ~= best.perfScore then
+                    isBetter = perfScore > best.perfScore
+                else
+                    isBetter = tostring(station.id or "") < tostring(best.station.id or "")
+                end
                 if isBetter then
                     best = { kind = "produce", item = item, recipe = recipe, station = station,
                         batches = runnable, score = score, batchCapacity = capacity,
-                        locScore = locScore, suitPower = suitPower }
+                        locScore = locScore, suitPower = suitPower,
+                        perfScore = perfScore, isFlaky = isFlaky }
                 end
             elseif runnable > 0 then
                 local diag = block("access", "等待进入目标据点", item, station.camp, station.id, station.workSuitability)
@@ -799,6 +836,8 @@ function M.next(snapshot, goals, rejected, onlyCamp, options)
         campRoles = options.campRoles,
         campSuitabilityPower = options.campSuitabilityPower,
         disabledStations = options.disabledStations,
+        externalOccupied = options.externalOccupied,
+        stationPerfScoreFn = options.stationPerfScoreFn,
         adaptiveBatches = options.adaptiveBatches,
         sourceOptions = options,
     }
@@ -931,6 +970,8 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
         campSuitabilityPower = options.campSuitabilityPower,
         crossScopeBatch = options.crossScopeBatch == true,
         disabledStations = options.disabledStations,
+        externalOccupied = options.externalOccupied,
+        stationPerfScoreFn = options.stationPerfScoreFn,
         adaptiveBatches = options.adaptiveBatches,
         sourceOptions = options,
         softReserve = {},
@@ -1291,7 +1332,8 @@ function M.collectMissingMaterials(snapshot, goalList, options)
     local stockMap = snapshot.stock or {}
     local pendingMap = snapshot.pending or {}
     local state = { snapshot = snapshot, campReserve = {}, globalReserve = {}, supply = {},
-        byOutput = byOutput, disabledStations = options.disabledStations, onlyCamp = options.onlyCamp,
+        byOutput = byOutput, disabledStations = options.disabledStations,
+        externalOccupied = options.externalOccupied, onlyCamp = options.onlyCamp,
         rejected = options.rejected, sourceOptions = options }
     local entries = {}
     if #goalList > 0 then
@@ -1363,7 +1405,8 @@ function M.collectMissingMaterials(snapshot, goalList, options)
             local station, recipe = choice.station, choice.recipe
             local accessible = not options.onlyCamp or station.camp == options.onlyCamp
             local rejected = options.rejected and options.rejected[station.id .. "/" .. recipe.id]
-            local waiting = rejected or not station.idle or (station.energyRequired and station.energyWaiting)
+            local extOccupied = isExternalOccupied(options.externalOccupied, station.id)
+            local waiting = rejected or extOccupied or not station.idle or (station.energyRequired and station.energyWaiting)
             local key = recipe.id .. (accessible and "/local" or "/remote") .. (waiting and "/waiting" or "")
             if not seen[key] and not (options.disabledStations and options.disabledStations[station.id]) then
                 seen[key] = true
@@ -1600,6 +1643,597 @@ function M.maxCraftable(snapshot, itemId)
     end
 
     return bestUnits
+end
+
+local function findCampStock(snapshot, campId, itemId)
+    if not snapshot or not campId or not itemId then return 0 end
+    local camp = snapshot.campById and snapshot.campById[campId]
+    if not camp and type(snapshot.camps) == "table" then
+        for _, c in ipairs(snapshot.camps) do
+            if c.id == campId then
+                camp = c
+                break
+            end
+        end
+    end
+    return (camp and camp.stock and camp.stock[itemId]) or 0
+end
+
+local function queryThroughputSecPerUnit(getThroughputFn, stationId, recipeId, itemId)
+    if type(getThroughputFn) ~= "function" then return nil end
+    local ok, tp = pcall(getThroughputFn, stationId, recipeId, itemId)
+    if not ok or type(tp) ~= "table" then return nil end
+    local spu = tp.emaSecPerUnit
+    if type(spu) == "number" and spu > 0 and spu == spu and spu < math.huge then
+        return spu
+    end
+    return nil
+end
+
+local function getCampSuitPower(campSuitabilityPower, campId, suit)
+    if type(campSuitabilityPower) == "table" and campId and suit then
+        local campPowers = campSuitabilityPower[campId]
+        if type(campPowers) == "table" and type(campPowers[suit]) == "number" then
+            return campPowers[suit]
+        end
+    end
+    return 0
+end
+
+local function suitPowerEtaFactor(power)
+    if power >= 400 then return 0.6 end
+    if power >= 200 then return 0.8 end
+    if power > 0 then return 1.0 end
+    return 1.5
+end
+
+local function hasRecipeInSnapshot(snapshot, itemId)
+    if not snapshot or not itemId then return false end
+    if type(snapshot.recipes) == "table" then
+        for _, r in pairs(snapshot.recipes) do
+            if type(r) == "table" and r.output == itemId then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local blockingBottleneckKinds = {
+    missing_recipe = true,
+    missing_station = true,
+    raw_material = true,
+    cycle = true,
+    budget = true,
+    external_conflict = true,
+    disabled_station = true,
+    energy = true,
+    syncing = true,
+}
+
+-- Pure read-only production simulation and ETA estimator.
+-- Never mutates snapshot, goal, or opts.
+function M.simulateGoal(snapshot, goal, opts)
+    local itemId = type(goal) == "table" and (goal.itemId or goal.item) or nil
+    local campId = (type(goal) == "table" and goal.campId ~= nil and goal.campId ~= "")
+        and tostring(goal.campId) or "*"
+    local target = math.max(0, tonumber(type(goal) == "table" and goal.target or 0) or 0)
+    opts = type(opts) == "table" and opts or {}
+
+    if type(snapshot) ~= "table" or not itemId then
+        return {
+            craftableNow = 0,
+            totalDeficit = 0,
+            steps = {},
+            transfers = {},
+            bottlenecks = {},
+            etaSec = nil,
+            etaConfidence = "unknown",
+        }
+    end
+
+    local current
+    if campId == "*" then
+        current = (snapshot.stock and snapshot.stock[itemId]) or 0
+    else
+        current = findCampStock(snapshot, campId, itemId)
+    end
+    local pending = campPendingForItem(snapshot, campId, itemId)
+    local totalDeficit = math.max(0, target - current - pending)
+
+    if snapshot.incomplete then
+        return {
+            craftableNow = 0,
+            totalDeficit = totalDeficit,
+            steps = {},
+            transfers = {},
+            bottlenecks = { { kind = "syncing", item = itemId, missing = totalDeficit } },
+            etaSec = nil,
+            etaConfidence = "unknown",
+        }
+    end
+
+    local byOutput = snapshot.recipesByOutput or index(snapshot)
+    local craftableNow = M.maxCraftable(snapshot, itemId, opts) or 0
+    local simMaxDepth = (type(opts.maxDepth) == "number" and opts.maxDepth >= 1)
+        and math.floor(opts.maxDepth) or 12
+    local maxBudget = (type(opts.nodeBudget) == "number" and opts.nodeBudget >= 1)
+        and math.floor(opts.nodeBudget) or 256
+    local defaultBatchSec = (type(opts.defaultBatchSec) == "number" and opts.defaultBatchSec > 0)
+        and opts.defaultBatchSec or 15
+    local getThroughputFn = type(opts.getThroughputFn) == "function" and opts.getThroughputFn or nil
+    local campSuitabilityPower = opts.campSuitabilityPower
+    local campRoles = opts.campRoles
+    local disabledStations = opts.disabledStations
+    local externalOccupied = opts.externalOccupied
+    local onlyCamp = opts.onlyCamp
+    local perfScoreFn = type(opts.stationPerfScoreFn) == "function" and opts.stationPerfScoreFn or nil
+    local simRoleState = campRoles and { campRoles = campRoles } or nil
+
+    local function estimateInFlightEta(unitsNeeded)
+        if unitsNeeded <= 0 then return 0, "measured" end
+        local spu = queryThroughputSecPerUnit(getThroughputFn, nil, nil, itemId)
+        if spu then
+            return math.max(1, math.ceil(unitsNeeded * spu)), "measured"
+        end
+        local choices = byOutput[itemId]
+        local recipeCount = 1
+        if choices and choices[1] and choices[1].recipe then
+            recipeCount = math.max(1, math.floor(tonumber(choices[1].recipe.count) or 1))
+        end
+        return math.max(1, math.ceil(unitsNeeded * (defaultBatchSec / recipeCount))), "estimated"
+    end
+
+    if totalDeficit <= 0 then
+        if current >= target then
+            return {
+                craftableNow = craftableNow,
+                totalDeficit = 0,
+                steps = {},
+                transfers = {},
+                bottlenecks = {},
+                etaSec = 0,
+                etaConfidence = "measured",
+            }
+        end
+        local inFlightEta, inFlightConf = estimateInFlightEta(math.max(0, target - current))
+        return {
+            craftableNow = craftableNow,
+            totalDeficit = 0,
+            steps = {},
+            transfers = {},
+            bottlenecks = {},
+            etaSec = inFlightEta,
+            etaConfidence = inFlightConf,
+        }
+    end
+
+    -- Clone virtual stock (per-camp and global) so snapshot is never mutated.
+    local vStock = { byCamp = {}, total = {}, campOrder = {} }
+    local campSumByItem = {}
+    for _, camp in ipairs(snapshot.camps or {}) do
+        if camp.id then
+            vStock.campOrder[#vStock.campOrder + 1] = camp.id
+            local copy = {}
+            for k, v in pairs(camp.stock or {}) do
+                if type(v) == "number" and v > 0 then
+                    copy[k] = v
+                    campSumByItem[k] = (campSumByItem[k] or 0) + v
+                end
+            end
+            vStock.byCamp[camp.id] = copy
+        end
+    end
+    table.sort(vStock.campOrder)
+    for k, v in pairs(snapshot.stock or {}) do
+        if type(v) == "number" and v > 0 then
+            vStock.total[k] = v
+        end
+    end
+    for k, sum in pairs(campSumByItem) do
+        if (vStock.total[k] or 0) < sum then
+            vStock.total[k] = sum
+        end
+    end
+
+    -- Reserve the goal item's already-counted current stock so deficit is not double-counted.
+    if campId == "*" then
+        vStock.total[itemId] = 0
+        for _, cId in ipairs(vStock.campOrder) do
+            if vStock.byCamp[cId] then
+                vStock.byCamp[cId][itemId] = 0
+            end
+        end
+    elseif current > 0 then
+        if vStock.byCamp[campId] then
+            local loc = vStock.byCamp[campId][itemId] or 0
+            local deduct = math.min(loc, current)
+            vStock.byCamp[campId][itemId] = loc - deduct
+        end
+        vStock.total[itemId] = math.max(0, (vStock.total[itemId] or 0) - current)
+    end
+
+    local steps = {}
+    local transfers = {}
+    local bottlenecks = {}
+    local visiting = {}
+    local budget = { left = maxBudget }
+    local hardBlocked = false
+
+    local function consumeVirtualStock(item, needQty, destCamp)
+        local rem = needQty
+        if rem <= 0 then return 0 end
+        local totalAvail = vStock.total[item] or 0
+        if totalAvail <= 0 then return rem end
+
+        if destCamp and destCamp ~= "*" and vStock.byCamp[destCamp] then
+            local loc = math.min(vStock.byCamp[destCamp][item] or 0, totalAvail)
+            if loc > 0 then
+                local take = math.min(rem, loc)
+                vStock.byCamp[destCamp][item] = (vStock.byCamp[destCamp][item] or 0) - take
+                vStock.total[item] = totalAvail - take
+                totalAvail = vStock.total[item]
+                rem = rem - take
+            end
+        end
+
+        if rem <= 0 or totalAvail <= 0 then return rem end
+
+        local remainingInCamps = 0
+        for _, cId in ipairs(vStock.campOrder) do
+            if cId ~= destCamp then
+                local campMap = vStock.byCamp[cId]
+                local avail = math.min((campMap and campMap[item]) or 0, totalAvail)
+                if rem > 0 and totalAvail > 0 and avail > 0 then
+                    local take = math.min(rem, avail)
+                    campMap[item] = campMap[item] - take
+                    vStock.total[item] = totalAvail - take
+                    totalAvail = vStock.total[item]
+                    rem = rem - take
+                    if destCamp and destCamp ~= "*" then
+                        transfers[#transfers + 1] = {
+                            item = item,
+                            source = cId,
+                            destination = destCamp,
+                            amount = take,
+                        }
+                    end
+                end
+                remainingInCamps = remainingInCamps + ((campMap and campMap[item]) or 0)
+            elseif vStock.byCamp[cId] then
+                remainingInCamps = remainingInCamps + (vStock.byCamp[cId][item] or 0)
+            end
+        end
+
+        -- Fallback for unattributed stock when snapshot.camps omits camp stock tables.
+        if rem > 0 and totalAvail > 0 and remainingInCamps == 0 then
+            local take = math.min(rem, totalAvail)
+            vStock.total[item] = totalAvail - take
+            rem = rem - take
+        end
+
+        return rem
+    end
+
+    local function creditVirtualStock(item, targetCamp, surplus)
+        if surplus <= 0 then return end
+        vStock.total[item] = (vStock.total[item] or 0) + surplus
+        if targetCamp and targetCamp ~= "*" then
+            if not vStock.byCamp[targetCamp] then
+                vStock.byCamp[targetCamp] = {}
+                vStock.campOrder[#vStock.campOrder + 1] = targetCamp
+                table.sort(vStock.campOrder)
+            end
+            vStock.byCamp[targetCamp][item] = (vStock.byCamp[targetCamp][item] or 0) + surplus
+        end
+    end
+
+    local function hasRunnableChoiceFor(item)
+        local choices = byOutput[item]
+        if not choices then return false end
+        for _, ch in ipairs(choices) do
+            local st = ch.station
+            if st
+                and (not onlyCamp or st.camp == onlyCamp)
+                and not (disabledStations and disabledStations[st.id])
+                and not isExternalOccupied(externalOccupied, st.id)
+                and not (st.energyRequired and st.energyWaiting) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function simNeed(item, needQty, destCamp, depth)
+        if needQty <= 0 then return end
+        if budget.left <= 0 then
+            bottlenecks[#bottlenecks + 1] = {
+                kind = "budget",
+                item = item,
+                missing = needQty,
+                camp = destCamp ~= "*" and destCamp or nil,
+            }
+            hardBlocked = true
+            return
+        end
+        budget.left = budget.left - 1
+
+        if depth > simMaxDepth then
+            bottlenecks[#bottlenecks + 1] = {
+                kind = "cycle",
+                item = item,
+                missing = needQty,
+                camp = destCamp ~= "*" and destCamp or nil,
+            }
+            hardBlocked = true
+            return
+        end
+
+        local rem = consumeVirtualStock(item, needQty, destCamp)
+        if rem <= 0 then return end
+
+        if visiting[item] then
+            bottlenecks[#bottlenecks + 1] = {
+                kind = "cycle",
+                item = item,
+                missing = rem,
+                camp = destCamp ~= "*" and destCamp or nil,
+            }
+            hardBlocked = true
+            return
+        end
+
+        local choices = byOutput[item]
+        if not choices or #choices == 0 then
+            local kind
+            local avail = snapshot.recipeAvailability and snapshot.recipeAvailability[item]
+            local gatherer, gathererBlock = gathererFor(snapshot, item, disabledStations, opts)
+            if gatherer or gathererBlock then
+                kind = "raw_material"
+            elseif avail and avail.hasRecipe then
+                kind = avail.unlocked == false and "missing_recipe" or "missing_station"
+            elseif depth > 0 then
+                kind = "raw_material"
+            elseif hasRecipeInSnapshot(snapshot, item) then
+                kind = "missing_station"
+            else
+                kind = "missing_recipe"
+            end
+            bottlenecks[#bottlenecks + 1] = {
+                kind = kind,
+                item = item,
+                missing = rem,
+                camp = destCamp ~= "*" and destCamp or nil,
+            }
+            hardBlocked = true
+            return
+        end
+
+        local runnableChoices = {}
+        local extDiag, energyDiag, disabledDiag
+        for _, choice in ipairs(choices) do
+            local st = choice.station
+            if st then
+                if onlyCamp and st.camp ~= onlyCamp then
+                    -- Outside scoped camp filter
+                elseif disabledStations and disabledStations[st.id] then
+                    disabledDiag = disabledDiag or {
+                        kind = "disabled_station",
+                        item = item,
+                        missing = rem,
+                        camp = st.camp,
+                        station = st.id,
+                        suitability = st.workSuitability,
+                    }
+                elseif isExternalOccupied(externalOccupied, st.id) then
+                    extDiag = extDiag or {
+                        kind = "external_conflict",
+                        item = item,
+                        missing = rem,
+                        camp = st.camp,
+                        station = st.id,
+                        suitability = st.workSuitability,
+                    }
+                elseif st.energyRequired and st.energyWaiting then
+                    energyDiag = energyDiag or {
+                        kind = "energy",
+                        item = item,
+                        missing = rem,
+                        camp = st.camp,
+                        station = st.id,
+                        suitability = 4,
+                    }
+                else
+                    runnableChoices[#runnableChoices + 1] = choice
+                end
+            end
+        end
+
+        if #runnableChoices == 0 then
+            local diag = extDiag or energyDiag or disabledDiag or {
+                kind = "missing_station",
+                item = item,
+                missing = rem,
+                camp = destCamp ~= "*" and destCamp or nil,
+            }
+            bottlenecks[#bottlenecks + 1] = diag
+            hardBlocked = true
+            return
+        end
+
+        local bestCand = nil
+        for _, choice in ipairs(runnableChoices) do
+            local recipe, station = choice.recipe, choice.station
+            local count = math.max(1, math.floor(tonumber(recipe.count) or 1))
+            local batches = math.ceil(rem / count)
+            local unproducible = 0
+            local missingInputs = 0
+            local missingRawUnits = 0
+            for _, mat in ipairs(sortedKeys(recipe.materials or {})) do
+                local units = recipe.materials[mat] or 0
+                if units > 0 then
+                    local req = batches * units
+                    local avail = vStock.total[mat] or 0
+                    if req > avail then
+                        missingInputs = missingInputs + 1
+                        if visiting[mat] or not hasRunnableChoiceFor(mat) then
+                            unproducible = unproducible + 1
+                            missingRawUnits = missingRawUnits + (req - avail)
+                        end
+                    end
+                end
+            end
+            local roleMatch = stationRoleMatch(simRoleState, station)
+            local locScore = (destCamp and destCamp ~= "*" and station.camp == destCamp and 2 or 0) + roleMatch
+            local suitPower = getCampSuitPower(campSuitabilityPower, station.camp, station.workSuitability)
+            local perfScore = evalPerfScore(perfScoreFn, station.id, recipe.id)
+            local isFlaky = perfScore < -20
+
+            local isBetter = false
+            if not bestCand then
+                isBetter = true
+            elseif unproducible ~= bestCand.unproducible then
+                isBetter = unproducible < bestCand.unproducible
+            elseif missingRawUnits ~= bestCand.missingRawUnits then
+                isBetter = missingRawUnits < bestCand.missingRawUnits
+            elseif missingInputs ~= bestCand.missingInputs then
+                isBetter = missingInputs < bestCand.missingInputs
+            elseif locScore ~= bestCand.locScore then
+                isBetter = locScore > bestCand.locScore
+            elseif isFlaky ~= bestCand.isFlaky then
+                isBetter = not isFlaky
+            elseif suitPower ~= bestCand.suitPower then
+                isBetter = suitPower > bestCand.suitPower
+            elseif perfScore ~= bestCand.perfScore then
+                isBetter = perfScore > bestCand.perfScore
+            elseif tostring(station.id or "") ~= tostring(bestCand.station.id or "") then
+                isBetter = tostring(station.id or "") < tostring(bestCand.station.id or "")
+            else
+                isBetter = tostring(recipe.id or "") < tostring(bestCand.recipe.id or "")
+            end
+
+            if isBetter then
+                bestCand = {
+                    choice = choice,
+                    recipe = recipe,
+                    station = station,
+                    count = count,
+                    batches = batches,
+                    unproducible = unproducible,
+                    missingRawUnits = missingRawUnits,
+                    missingInputs = missingInputs,
+                    locScore = locScore,
+                    suitPower = suitPower,
+                    perfScore = perfScore,
+                    isFlaky = isFlaky,
+                }
+            end
+        end
+
+        local recipe = bestCand.recipe
+        local station = bestCand.station
+        local batches = bestCand.batches
+        local stepUnits = batches * bestCand.count
+
+        visiting[item] = true
+        for _, mat in ipairs(sortedKeys(recipe.materials or {})) do
+            local units = recipe.materials[mat] or 0
+            if units > 0 then
+                simNeed(mat, batches * units, station.camp or destCamp, depth + 1)
+            end
+        end
+        visiting[item] = nil
+
+        local spu = queryThroughputSecPerUnit(getThroughputFn, station.id, recipe.id, item)
+        local stepEtaSec, etaSource
+        if spu then
+            stepEtaSec = math.max(1, math.ceil(stepUnits * spu))
+            etaSource = "measured"
+        else
+            local factor = suitPowerEtaFactor(bestCand.suitPower)
+            stepEtaSec = math.max(1, math.ceil(batches * defaultBatchSec * factor))
+            etaSource = "estimated"
+        end
+
+        steps[#steps + 1] = {
+            item = item,
+            recipeId = recipe.id,
+            stationId = station.id,
+            camp = station.camp,
+            batches = batches,
+            units = stepUnits,
+            suitability = station.workSuitability,
+            stepEtaSec = stepEtaSec,
+            etaSource = etaSource,
+        }
+
+        if destCamp and destCamp ~= "*" and station.camp and station.camp ~= destCamp then
+            transfers[#transfers + 1] = {
+                item = item,
+                source = station.camp,
+                destination = destCamp,
+                amount = rem,
+            }
+        end
+
+        creditVirtualStock(item, station.camp, stepUnits - rem)
+    end
+
+    simNeed(itemId, totalDeficit, campId, 0)
+
+    local hasBlockingBottleneck = hardBlocked
+    if not hasBlockingBottleneck then
+        for _, b in ipairs(bottlenecks) do
+            if blockingBottleneckKinds[b.kind] then
+                hasBlockingBottleneck = true
+                break
+            end
+        end
+    end
+
+    local etaSec, etaConfidence
+    if hasBlockingBottleneck then
+        etaSec = nil
+        etaConfidence = "unknown"
+    else
+        local totalSec = 0
+        local measuredCount, estimatedCount = 0, 0
+        for _, step in ipairs(steps) do
+            totalSec = totalSec + (step.stepEtaSec or 0)
+            if step.etaSource == "measured" then
+                measuredCount = measuredCount + 1
+            else
+                estimatedCount = estimatedCount + 1
+            end
+        end
+        if pending > 0 then
+            local inFlightEta, inFlightConf = estimateInFlightEta(pending)
+            totalSec = totalSec + inFlightEta
+            if inFlightConf == "measured" then
+                measuredCount = measuredCount + 1
+            else
+                estimatedCount = estimatedCount + 1
+            end
+        end
+        etaSec = totalSec
+        if measuredCount > 0 and estimatedCount > 0 then
+            etaConfidence = "partial"
+        elseif estimatedCount > 0 then
+            etaConfidence = "estimated"
+        else
+            etaConfidence = "measured"
+        end
+    end
+
+    return {
+        craftableNow = craftableNow,
+        totalDeficit = totalDeficit,
+        steps = steps,
+        transfers = transfers,
+        bottlenecks = bottlenecks,
+        etaSec = etaSec,
+        etaConfidence = etaConfidence,
+    }
 end
 
 return M

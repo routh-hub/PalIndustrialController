@@ -40,6 +40,17 @@ local function newSelfHealState()
 end
 local selfHealLog = {}
 local selfHealState = newSelfHealState()
+local p2
+local function resetP2State()
+    p2 = {
+        telemetry = dashboard.newTelemetryState(),
+        stallLogged = {},
+        ownership = journal.newOwnershipState(),
+        externalOccupied = {},
+        externalConflictCount = 0,
+    }
+end
+resetP2State()
 local lastManualRefreshClock = nil
 local lastToggleClock = nil
 local lastWorkforceScanAt = 0
@@ -340,6 +351,10 @@ local function enrichPlanOptions(options, snap)
         end
         if expItems then options.expeditionSupplyItems = expItems end
     end
+    options.stationPerfScoreFn = function(stId, recId)
+        return dashboard.stationThroughputScore(p2.telemetry, stId, recId)
+    end
+    options.externalOccupied = p2.externalOccupied
     return options
 end
 
@@ -356,6 +371,17 @@ local function planningInputs(snap)
     }
     enrichPlanOptions(options, snap or snapshot)
     return goals, options
+end
+
+local function buildSimOptions(context, snap)
+    local _, simOpts = planningInputs(snap)
+    if not isRemoteDispatchEnabled() and context and context.currentCamp then
+        simOpts.onlyCamp = context.currentCamp
+    end
+    simOpts.getThroughputFn = function(stId, recId, itemId)
+        return dashboard.getThroughput(p2.telemetry, stId, recId, itemId)
+    end
+    return simOpts
 end
 
 local function itemLabel(context, item)
@@ -1201,6 +1227,75 @@ local function buildTraceForCode(context, code, itemId, campId, rawMsg, row, en,
             end
         end
         local finalCause = causeText or ""
+        if snapshot and not snapshot.incomplete and planner.simulateGoal and code ~= "blocked" then
+            local goalObj = nil
+            local targetGoalId = (row and row.id) or (extra and extra.goalId) or nil
+            if targetGoalId and type(goalList) == "table" then
+                for _, g in ipairs(goalList) do
+                    if g.id == targetGoalId then goalObj = g; break end
+                end
+            end
+            if not goalObj and extra and extra.goal and type(goalList) == "table" then
+                for _, g in ipairs(goalList) do
+                    if g.itemId == extra.goal and g.enabled ~= false then goalObj = g; break end
+                end
+            end
+            if not goalObj and row and row.itemId and row.target then
+                goalObj = row
+            end
+            if goalObj then
+                local simOpts = (extra and extra.simOpts) or buildSimOptions(context, snapshot)
+                local okSim, simRes = pcall(planner.simulateGoal, snapshot, goalObj, simOpts)
+                if okSim and type(simRes) == "table" and type(simRes.bottlenecks) == "table" and #simRes.bottlenecks > 0 then
+                    local b = simRes.bottlenecks[1]
+                    if type(b) == "table" and b.kind and b.kind ~= "syncing" then
+                        local bLang = cfg.language or (en and "en-US" or "zh-CN")
+                        local bItem = b.item and itemLabel(context, b.item) or nil
+                        local bSuit = nil
+                        if b.suitability then
+                            if workforceLoaded and workforce.suitabilityName then
+                                bSuit = workforce.suitabilityName(b.suitability, bLang)
+                            else
+                                bSuit = suitabilityLabel(b.suitability, en)
+                            end
+                        end
+                        local bMissing = (type(b.missing) == "number" and b.missing > 0) and math.ceil(b.missing) or nil
+                        local kindText
+                        if b.kind == "raw_material" then
+                            kindText = en and "Raw material short" or "缺基础原料"
+                        elseif b.kind == "external_conflict" then
+                            kindText = en and "Station in external use" or "设备外部占用中"
+                        elseif b.kind == "missing_station" then
+                            kindText = en and "No compatible station" or "缺兼容设备"
+                        elseif b.kind == "missing_recipe" then
+                            kindText = en and "Recipe locked" or "配方未解锁"
+                        elseif b.kind == "disabled_station" then
+                            kindText = en and "Station disabled" or "设备已禁用"
+                        elseif b.kind == "energy" then
+                            kindText = en and "Waiting for power" or "等待供电"
+                        elseif b.kind == "cycle" then
+                            kindText = en and "Recipe cycle" or "配方循环"
+                        elseif b.kind == "budget" then
+                            kindText = en and "Dependency chain too deep" or "配方链过深"
+                        end
+                        if kindText then
+                            local parts = { kindText }
+                            if bItem and bItem ~= "" then
+                                parts[#parts + 1] = bMissing and ("%s ×%d"):format(bItem, bMissing) or bItem
+                            end
+                            if bSuit and bSuit ~= "" then
+                                parts[#parts + 1] = bSuit
+                            end
+                            local bHint = table.concat(parts, " · ")
+                            if not finalCause:find(bHint, 1, true) then
+                                local prefix = en and "\nTop bottleneck: " or "\n首要瓶颈："
+                                finalCause = finalCause .. prefix .. bHint
+                            end
+                        end
+                    end
+                end
+            end
+        end
         if dashboard and dashboard.recentSelfHealSummary and type(selfHealLog) == "table" and #selfHealLog > 0 then
             local okHeal, healSummary = pcall(dashboard.recentSelfHealSummary, selfHealLog, {
                 item = itemId,
@@ -1347,6 +1442,18 @@ local function buildTraceForCode(context, code, itemId, campId, rawMsg, row, en,
                 or "建造完成后点击「立即重规划并重试」刷新配方缓存并重新派单。",
         }
         return finalizeTrace(cause, steps, step1)
+    elseif code == "external_conflict" then
+        local langKey = en and "en-US" or "zh-CN"
+        local cause = i18nLoaded and i18n.t(langKey, "external_conflict_cause")
+            or (en and "Player or another MOD modified or occupied this station; auto-yielding and routing to alternate stations without cancelling external orders."
+                or "检测到玩家或其他 MOD 正在使用或修改该设备队列，总控已自动避让并改派其他空闲设备，绝不取消外部订单。")
+        local step1 = i18nLoaded and i18n.t(langKey, "external_conflict_step1")
+            or (en and "Wait for the external order on this station to finish; control resumes automatically after cooldown."
+                or "等待玩家或其他 MOD 完成当前设备订单后，冷却结束即自动恢复接管。")
+        local step2 = i18nLoaded and i18n.t(langKey, "external_conflict_step2")
+            or (en and "Build an additional compatible station in the base if you want parallel automated production."
+                or "如需加速并行生产，可在据点增建同型空闲工位供自动总控独立调度。")
+        return finalizeTrace(cause, { step1, step2 }, step1)
     elseif code == "blocked" then
         local cause = (en and "An earlier order or transfer was interrupted before confirmation (%s). Automation paused to protect your inventory from duplicate orders."
             or "上一笔订单或据点调拨在确认前中断（%s）。为避免重复下单或物资错账，系统已自动暂停等待核验。"):format(tostring(rawMsg or ""))
@@ -1374,6 +1481,9 @@ end
 
 local function alertCategoryPrefix(code, en)
     if code == "blocked" then return en and "Review · " or "需核验 · "
+    elseif code == "external_conflict" then
+        return i18nLoaded and i18n.t(en and "en-US" or "zh-CN", "alert_prefix_yield")
+            or (en and "Yield · " or "避让 · ")
     elseif code == "delivery_stall" then return en and "Pickup stalled · " or "待搬运 · "
     elseif code == "stall" then return en and "Stalled · " or "停滞 · "
     elseif code == "energy" then return en and "No Power · " or "缺电 · "
@@ -1398,6 +1508,9 @@ local function classifyAlertSeverity(code, phase, pending, isAutomation)
     if phase == "ready" or phase == "prerequisite" or phase == "materials" then
         return nil
     end
+    if code == "external_conflict" then
+        return "warn"
+    end
     if code == "material" then
         if (pending or 0) > 0 then return nil end
         return "warn"
@@ -1414,10 +1527,17 @@ local function classifyAlertSeverity(code, phase, pending, isAutomation)
     return "error"
 end
 
-local function buildGoalExceptions(context, evalRows, en)
+local function buildGoalExceptions(context, evalRows, en, sharedSimOpts)
     local errorList, warnList = {}, {}
     local seen, seenCodeItem = {}, {}
     local needsReview = false
+    local function getSimOpts()
+        if sharedSimOpts ~= nil then return sharedSimOpts end
+        if snapshot and not snapshot.incomplete then
+            sharedSimOpts = buildSimOptions(context, snapshot)
+        end
+        return sharedSimOpts
+    end
     local function addExc(key, dedupCode, dedupItem, title, detail, canReview, severity, trace)
         if seen[key] then return end
         local ciKey = dedupCode and (tostring(dedupCode) .. ":" .. tostring(dedupItem or "")) or nil
@@ -1508,7 +1628,7 @@ local function buildGoalExceptions(context, evalRows, en)
                 if campStr ~= "" then detail = detail .. " (" .. campStr .. ")" end
                 local summary, cause, steps, suggestion = buildTraceForCode(
                     context, code, excItem, exc.camp or row.campId, detail, row, en,
-                    { station = exc.station, suitability = exc.suitability })
+                    { station = exc.station, suitability = exc.suitability, goalId = row.id, goal = row.itemId, simOpts = getSimOpts() })
                 addExc("row:" .. row.id, code, excItem, title, detail, false, sev, {
                     orderSummary = summary, cause = cause, steps = steps, suggestion = suggestion,
                     itemId = excItem, campId = exc.camp or row.campId, goalId = row.id,
@@ -1531,7 +1651,8 @@ local function buildGoalExceptions(context, evalRows, en)
             if not (rowKey and seen[rowKey]) then
                 local summary, cause, steps, suggestion = buildTraceForCode(
                     context, c, dItem, lastDiagnostic.camp, detail, nil, en,
-                    { station = lastDiagnostic.station, suitability = lastDiagnostic.suitability })
+                    { station = lastDiagnostic.station, suitability = lastDiagnostic.suitability,
+                      goalId = lastDiagnostic.goalId, goal = lastDiagnostic.goal, simOpts = getSimOpts() })
                 local titleSuffix = itemStr ~= "" and itemStr or (lastDiagnostic.message or c)
                 addExc("diag:" .. c .. ":" .. tostring(dItem), c, dItem,
                     alertCategoryPrefix(c, en) .. titleSuffix,
@@ -1565,7 +1686,8 @@ local function buildGoalExceptions(context, evalRows, en)
             local detail = (d.message or key) .. (d.item and (" · " .. itemStr) or "")
             local summary, cause, steps, suggestion = buildTraceForCode(
                 context, d.code or "unknown", d.item, d.camp, detail, nil, en,
-                { station = d.station, suitability = d.suitability })
+                { station = d.station, suitability = d.suitability,
+                  goalId = d.goalId, goal = d.goal, simOpts = getSimOpts() })
             addExc("fail:" .. key, "fail", d.item or key,
                 alertCategoryPrefix("fail", en) .. itemStr,
                 detail, false, "error", {
@@ -1611,6 +1733,14 @@ local function reviewReasonCopy(reasonCode, en)
         return en and "Production station missing or dismantled" or "生产设备已拆除或失联",
             en and "Check if finished items entered base chests before the station was removed, then confirm below."
                 or "核对设备拆除前成品是否已进入据点箱子，确认无误后点击下方解除锁定。"
+    elseif reasonCode == "external_conflict" then
+        local langKey = en and "en-US" or "zh-CN"
+        local label = i18nLoaded and i18n.t(langKey, "external_conflict_short")
+            or (en and "Yielding (External)" or "外部占用避让")
+        local hint = i18nLoaded and i18n.t(langKey, "review_reason_external_conflict")
+            or (en and "Station recipe was changed externally; verify station output and chest stock before taking over."
+                or "设备订单被外部改写，请确认该设备当前产出与箱内库存后点击接管。")
+        return label, hint
     end
     return en and "Unconfirmed record from previous session" or "上次会话遗留的未确认记录",
         en and "Verify current station queue and base stock, then confirm below to continue."
@@ -1799,12 +1929,53 @@ local function draw(context, plan, drawOpts)
             rowByItem[row.itemId] = row
         end
     end
+    local sharedSimOpts = nil
+    local goalRows = evalRes.rows or {}
+    if snapshot and not snapshot.incomplete and #goalRows > 0 and planner.simulateGoal and dashboard.formatEtaHint then
+        local pageSize = 7
+        local totalPages = math.max(1, math.ceil(#goalRows / pageSize))
+        local page = math.max(1, math.min(viewPage or 1, totalPages))
+        local pageStart = (page - 1) * pageSize + 1
+        local pageEnd = math.min(#goalRows, pageStart + pageSize - 1)
+        local goalById = {}
+        for _, g in ipairs(displayGoals or {}) do
+            if g.id then goalById[g.id] = g end
+        end
+        for i = pageStart, pageEnd do
+            local row = goalRows[i]
+            if row then
+                if row.state == "met" or row.state == "done" or row.state == "paused" or row.state == "syncing"
+                    or (row.exception and (row.exception.code == "stall" or row.exception.code == "delivery_stall")) then
+                    row.etaHint = ""
+                else
+                    if not sharedSimOpts then
+                        sharedSimOpts = buildSimOptions(context, snapshot)
+                    end
+                    local okSim, simRes = pcall(planner.simulateGoal, snapshot, goalById[row.id] or row, sharedSimOpts)
+                    if okSim and type(simRes) == "table" then
+                        local tpStep = nil
+                        if type(simRes.steps) == "table" and #simRes.steps > 0 then
+                            local lastStep = simRes.steps[#simRes.steps]
+                            tpStep = (lastStep and lastStep.item == row.itemId) and lastStep or simRes.steps[1]
+                        end
+                        local tp = dashboard.getThroughput(
+                            p2.telemetry,
+                            tpStep and tpStep.stationId or nil,
+                            tpStep and tpStep.recipeId or nil,
+                            row.itemId
+                        )
+                        row.etaHint = dashboard.formatEtaHint(simRes, tp, lang)
+                    end
+                end
+            end
+        end
+    end
     local candStart = os.clock()
     local candidates, candPage, candPages, totalCandidates = findGoalCandidates(
         context, goalQuery, goalCandPage, rowByItem, availableMaterial, drawRanchSupply)
     local candidatesMs = (os.clock() - candStart) * 1000
     goalCandPage = candPage
-    local exceptions, needsReview = buildGoalExceptions(context, evalRes.rows, en)
+    local exceptions, needsReview = buildGoalExceptions(context, evalRes.rows, en, sharedSimOpts)
     activeExceptions = exceptions
     if selectedException then
         local matched = nil
@@ -1852,6 +2023,14 @@ local function draw(context, plan, drawOpts)
     else
         palPlanNote = en and "Pal auto-assign ready (activates automatically when running)."
             or "帕鲁自动调度就绪 · 启动自主执行后自动匹配最佳帕鲁。"
+    end
+    if p2.externalConflictCount > 0 then
+        local yieldNote = en
+            and (" · Yielding %d ext station(s)"):format(p2.externalConflictCount)
+            or (" · 避让 %d 台外部设备"):format(p2.externalConflictCount)
+        palPlanNote = (palPlanNote and palPlanNote ~= "") and (palPlanNote .. yieldNote)
+            or (en and ("Yielding %d ext station(s)"):format(p2.externalConflictCount)
+                or ("避让 %d 台外部设备"):format(p2.externalConflictCount))
     end
     local campLabelText = goalCampId == "*" and t("goal_camp_any")
         or (snapshot.campById and snapshot.campById[goalCampId] and safeCampLabel(snapshot, goalCampId) or t("goal_camp_any"))
@@ -2032,6 +2211,13 @@ local function reconcileDeliveries(nextSnapshot)
                 if since ~= record.missingSince or manual ~= (record.manual == true) then changed = true end
                 nextSnapshot.inTransit[record.item] = missing
                 if state == "received" then
+                    local stId = record.station or record.first
+                    local dur = (type(record.startedAt) == "number" and record.startedAt > 0 and now >= record.startedAt)
+                        and (now - record.startedAt) or nil
+                    pcall(dashboard.recordOrderComplete, p2.telemetry, stId, record.recipe, record.item, record.count, dur, now)
+                    if stId then
+                        p2.stallLogged[tostring(stId) .. "|" .. tostring(record.recipe)] = nil
+                    end
                     deliveries[key], nextSnapshot.awaiting[record.item], nextSnapshot.awaitingCampByItem[record.item] = nil, nil, nil
                     changed = true
                     log("Delivery inferred from station and camp stock: " .. record.item)
@@ -2181,6 +2367,10 @@ local function execute(context, nextSnapshot, action)
         end
     end
     local now = os.time()
+    if action.kind == "produce" and code ~= "external_conflict" then
+        pcall(dashboard.recordOrderDecline, p2.telemetry,
+            action.station and action.station.id, action.recipe and action.recipe.id, action.item, now)
+    end
     local diag = {
         code = code or (action.kind == "transfer" and "transport" or "unknown"),
         message = reason,
@@ -2253,14 +2443,19 @@ local function releaseAllModManagedPals(context, reasonTag)
     if not context or not game.unassignWorker then return end
     local released = 0
     for instKey, entry in pairs(modManagedPals) do
-        local ok, done, err = pcall(game.unassignWorker, context, entry.campGuid, entry.workGuid, entry.palIdTable)
-        if ok and done then
+        if entry.stationId and p2.externalOccupied[entry.stationId] then
             modManagedPals[instKey] = nil
-            released = released + 1
-            log(("Pal auto-dispatch released %s (%s)"):format(tostring(entry.palName or instKey), tostring(reasonTag or "reset")))
+            log(("Pal auto-dispatch dropped tracking for %s (external_conflict)"):format(tostring(entry.palName or instKey)))
         else
-            log(("Pal auto-dispatch release deferred for %s: %s"):format(
-                tostring(entry.palName or instKey), tostring(ok and err or done)))
+            local ok, done, err = pcall(game.unassignWorker, context, entry.campGuid, entry.workGuid, entry.palIdTable)
+            if ok and done then
+                modManagedPals[instKey] = nil
+                released = released + 1
+                log(("Pal auto-dispatch released %s (%s)"):format(tostring(entry.palName or instKey), tostring(reasonTag or "reset")))
+            else
+                log(("Pal auto-dispatch release deferred for %s: %s"):format(
+                    tostring(entry.palName or instKey), tostring(ok and err or done)))
+            end
         end
     end
     if released > 0 then
@@ -2319,6 +2514,7 @@ local function cancelOrphanedOrdersForRemovedGoal(context, removedGoal)
     local toCancel = {}
     for key, rec in pairs(deliveries) do
         if key ~= false and type(rec) == "table" and rec.kind == "P" and not rec.manual
+            and not (rec.first and p2.externalOccupied[rec.first])
             and rec.item and removedNeeds[rec.item] and not remainingNeeds[rec.item] then
             toCancel[#toCancel + 1] = { key = key, rec = rec }
         end
@@ -2343,6 +2539,7 @@ local function cancelOrphanedOrdersForRemovedGoal(context, removedGoal)
                     goalRuntime.stallDiagnostics[rec.item] = nil
                 end
                 if rec.first then
+                    p2.stallLogged[tostring(rec.first) .. "|" .. tostring(rec.recipe)] = nil
                     stationCollectCooldown[rec.first] = nil
                     stationCollectBlocked[rec.first] = nil
                     for instKey, palEntry in pairs(modManagedPals) do
@@ -2422,10 +2619,12 @@ local function updateOrderStalls(nextSnapshot)
     if not automation or not nextSnapshot or nextSnapshot.incomplete then
         orderProgressTrack = {}
         goalRuntime.stallDiagnostics = {}
+        p2.stallLogged = {}
         return
     end
     local now = nextSnapshot.at or os.time()
     local activeItems = {}
+    local activeStallEpisodes = {}
     for _, rec in pairs(deliveries) do
         if rec.kind == "P" and not rec.manual and rec.item and rec.first then
             local st = nextSnapshot.stationIds and nextSnapshot.stationIds[rec.first]
@@ -2452,6 +2651,12 @@ local function updateOrderStalls(nextSnapshot)
                         suitability = waitingForPickup and 12 or st.workSuitability,
                         severity = "error",
                     }
+                    local epKey = tostring(st.id) .. "|" .. tostring(rec.recipe)
+                    activeStallEpisodes[epKey] = true
+                    if not p2.stallLogged[epKey] then
+                        p2.stallLogged[epKey] = true
+                        pcall(dashboard.recordOrderStall, p2.telemetry, st.id, rec.recipe, rec.item, now)
+                    end
                 end
             end
         end
@@ -2461,6 +2666,9 @@ local function updateOrderStalls(nextSnapshot)
     end
     for item in pairs(goalRuntime.stallDiagnostics) do
         if not activeItems[item] then goalRuntime.stallDiagnostics[item] = nil end
+    end
+    for epKey in pairs(p2.stallLogged) do
+        if not activeStallEpisodes[epKey] then p2.stallLogged[epKey] = nil end
     end
 end
 
@@ -2494,7 +2702,7 @@ local function runSelfHealing(context, nextSnapshot)
         local stId = stall and stall.station
         if stall and stall.code == "stall" and stId then
             local st = nextSnapshot.stationIds and nextSnapshot.stationIds[stId]
-            if st and not st.energyWaiting and not st.cannotApproach then
+            if st and not st.energyWaiting and not st.cannotApproach and not p2.externalOccupied[stId] then
                 activeStallStations[stId] = true
                 local attempts = selfHealState.stallAttempts[stId] or 0
                 if attempts < 2 then
@@ -2841,7 +3049,8 @@ local function collectReadyOutputs(context, nextSnapshot)
     local targets = {}
     for _, st in ipairs(nextSnapshot.stations or {}) do
         local isTracked = st.outputItem ~= nil and nextSnapshot.awaiting and nextSnapshot.awaiting[st.outputItem] == st.id
-        local stationEnabled = isTracked or not (cfg.disabledStations and cfg.disabledStations[st.id])
+        local stationEnabled = (isTracked or not (cfg.disabledStations and cfg.disabledStations[st.id]))
+            and not p2.externalOccupied[st.id]
         if st.model ~= nil and (st.queueCount or 0) == 0 and not st.queueUnknown
             and (st.outputCount or 0) > 0 and st.outputItem ~= nil
             and stationEnabled then
@@ -3180,6 +3389,7 @@ local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
         conflicts = detectedConflicts,
         palAutoDispatch = allow,
         disabledStations = cfg.disabledStations,
+        externalOccupied = p2.externalOccupied,
         missingMaterials = missingMaterials,
         stationPriorities = stationPriorities,
         materialPriorities = materialPriorities,
@@ -3192,7 +3402,8 @@ local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
     if not okPlan or not dPlan then return true end
     for _, u in ipairs(dPlan.unassigns or {}) do
         if u.skipRpc == true then
-            modManagedPals[u.instKey] = nil
+            local dropKey = u.instKey or u.dwellKey
+            if dropKey then modManagedPals[dropKey] = nil end
             if u.reason == "reallocated_to_power" then
                 recordSelfHeal({
                     at = now,
@@ -3450,6 +3661,49 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
     end
     local wasAutomation = automation
     local recStart = os.clock()
+    if nextSnapshot and not nextSnapshot.incomplete then
+        local nowOwn = nextSnapshot.at or os.time()
+        local okOwn, extMap, newConflicts, interfered = pcall(
+            journal.observeStationOwnership, p2.ownership, nextSnapshot, deliveries, nowOwn, 180)
+        if okOwn then
+            p2.externalOccupied = type(extMap) == "table" and extMap or {}
+            local extCount = 0
+            for _ in pairs(p2.externalOccupied) do extCount = extCount + 1 end
+            p2.externalConflictCount = extCount
+            for _, c in ipairs(newConflicts or {}) do
+                log(("External station ownership conflict: kind=%s camp=%s station=%s item=%s expected=%s actual=%s"):format(
+                    tostring(c.kind), tostring(c.camp), tostring(c.station), tostring(c.item),
+                    tostring(c.expectedRecipe or c.expectedCount or "-"),
+                    tostring(c.actualRecipe or c.actualCount or "-")))
+            end
+            local interferedChanged = false
+            for item, info in pairs(interfered or {}) do
+                if type(info) == "table" and info.kind == "recipe_changed" then
+                    local rec = deliveries[item]
+                    if type(rec) == "table" and rec.kind == "P" and not rec.manual then
+                        local camp = rec.second and nextSnapshot.campById and nextSnapshot.campById[rec.second]
+                        local topologyOk = camp ~= nil and camp.storageKey == rec.storageKey
+                        local campStock = (topologyOk and camp.stock and camp.stock[rec.item or item]) or 0
+                        local received = topologyOk and math.max(0, campStock - (rec.baseline or 0)) or 0
+                        if topologyOk and received < (rec.count or 0) then
+                            rec.manual = true
+                            rec.reasonCode = "external_conflict"
+                            rec.reason = t("review_reason_external_conflict")
+                            interferedChanged = true
+                            log(("Order marked for manual review (external recipe change): item=%s station=%s expected=%s actual=%s"):format(
+                                tostring(item), tostring(info.station), tostring(info.expectedRecipe), tostring(info.actualRecipe)))
+                        end
+                    end
+                end
+            end
+            if interferedChanged then
+                local okSave, errSave = pcall(saveJournal)
+                if not okSave then
+                    log("Failed to save journal after external conflict: " .. tostring(errSave))
+                end
+            end
+        end
+    end
     local awaitingSubmission = reconcileDeliveries(nextSnapshot)
     if automation and scheduled and not blocked and not nextSnapshot.incomplete then
         pcall(probeBlockedStationChests, nextSnapshot)
@@ -3908,6 +4162,7 @@ local function handle(action, step)
         stationCollectBlocked = {}
         selfHealLog = {}
         selfHealState = newSelfHealState()
+        resetP2State()
         changedLabels = {}
         displayedPlan = nil
         viewPage, lastDiagnostic = 1, nil
@@ -4962,6 +5217,7 @@ RegisterLoadMapPreHook(function()
     stationCollectBlocked = {}
     selfHealLog = {}
     selfHealState = newSelfHealState()
+    resetP2State()
     goalRuntime = goalLoaded and goalMod.newRuntimeState()
         or { met = {}, failures = {}, lastExceptions = {}, goalDiagnostics = {}, stallDiagnostics = {} }
     automation, rejected, deliveries, lastTickMessage, blocked = false, {}, {}, nil, nil

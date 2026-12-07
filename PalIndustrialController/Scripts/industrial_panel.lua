@@ -1664,9 +1664,8 @@ local function drawGoalConsole(ui, data, en)
             end
             ui.text(642, ry + 9, 222, 24, qtyText, 14, isBlocked and palette.danger or palette.accent)
 
-            if type(row.etaHint) == "string" and row.etaHint ~= "" then
-                ui.text(66, ry + 35, 668, 16, row.etaHint, 11, palette.muted)
-            end
+            local etaHintText = type(row.etaHint) == "string" and row.etaHint or ""
+            ui.textSlot(66, ry + 35, 668, 16, etaHintText, 11, isBlocked and palette.warning or palette.muted)
 
             drawProgressBar(ui, 66, ry + 54, 668, 8, ratio, barColor)
 
@@ -1944,20 +1943,24 @@ end
 -- Exception Trace & Resolution Modal Overlay (pooled, zero ClearChildren, blocks background clicks)
 local function drawExceptionDetail(ui, exc, en)
     local lang = en and "en-US" or "zh-CN"
+    local isWarn = (exc.severity == "warn")
+    local accentColor = isWarn and palette.warning or palette.danger
+    local summaryBg = isWarn and palette.warnBg or palette.dangerBg
+    local summaryBorder = isWarn and palette.warning or palette.dangerBorder
     if ui.beginModalOverlay then ui.beginModalOverlay() end
     ui.box(0, 0, width, height, color(4, 9, 16, 0.78), 0)
-    ui.card(360, 150, 1000, 640, palette.header, palette.danger)
-    ui.box(360, 150, 1000, 4, palette.danger)
+    ui.card(360, 150, 1000, 640, palette.header, accentColor)
+    ui.box(360, 150, 1000, 4, accentColor)
 
-    ui.text(388, 170, 880, 32, i18n.t(lang, "goal_exc_detail_title"), 20, palette.danger)
+    ui.text(388, 170, 880, 32, i18n.t(lang, "goal_exc_detail_title"), 20, accentColor)
     ui.button(1296, 168, 44, 34, palette.buttonClose, { action = "closeExceptionDetail" },
         "✕", 16, palette.text, palette.borderBright)
     ui.box(384, 214, 952, 1, palette.line)
 
     -- Section 1: Blocked Goal / Order Summary
-    ui.card(384, 228, 952, 112, palette.dangerBg, palette.dangerBorder)
-    ui.box(384, 228, 5, 112, palette.danger)
-    ui.text(404, 240, 912, 28, tostring(exc.title or exc.code or ""), 18, palette.danger)
+    ui.card(384, 228, 952, 112, summaryBg, summaryBorder)
+    ui.box(384, 228, 5, 112, accentColor)
+    ui.text(404, 240, 912, 28, tostring(exc.title or exc.code or ""), 18, accentColor)
     ui.wrap(404, 274, 912, 58, tostring(exc.orderSummary or exc.detail or ""), 14, palette.text)
 
     -- Section 2: Full Root Cause & Diagnostics
@@ -2080,11 +2083,12 @@ function M.show(context, view)
         end
     end
 
-    local function acquireLabel(x, y, w, h, value, size, fill, wrap)
+    local function acquireLabel(x, y, w, h, value, size, fill, wrap, collapseWhenEmpty)
         labelUsed = labelUsed + 1
         zOrder = zOrder + 1
         local wrapBool = (wrap == true)
-        local rawText = tostring(value)
+        local rawText = value ~= nil and tostring(value) or ""
+        local targetVis = (collapseWhenEmpty == true and rawText == "") and 1 or 3 -- 1 = Collapsed, 3 = HitTestInvisible
         local targetOverflow = wrapBool and 0 or 1 -- 0 = Clip, 1 = Ellipsis
         local path = labelPool[labelUsed]
         local widget = path and resolveChild(children, usedFastPass, path) or nil
@@ -2145,9 +2149,9 @@ function M.show(context, view)
             pcall(callSetTextOverflowPolicy, widget, targetOverflow)
             st.overflow = targetOverflow
         end
-        if st.vis ~= 3 then
-            widget:SetVisibility(3) -- HitTestInvisible so clicks reach underlying UButton
-            st.vis = 3
+        if st.vis ~= targetVis then
+            widget:SetVisibility(targetVis)
+            st.vis = targetVis
         end
         return widget
     end
@@ -2281,12 +2285,15 @@ function M.show(context, view)
     function ui.card(x, y, w, h, fill, bc) return acquireCard(x, y, w, h, fill, bc) end
     function ui.text(x, y, w, h, value, size, fill)
         if value ~= nil and value ~= "" then
-            return acquireLabel(x, y, w, h, tostring(value), size, fill or palette.text, false)
+            return acquireLabel(x, y, w, h, tostring(value), size, fill or palette.text, false, false)
         end
+    end
+    function ui.textSlot(x, y, w, h, value, size, fill)
+        return acquireLabel(x, y, w, h, value ~= nil and tostring(value) or "", size, fill or palette.text, false, true)
     end
     function ui.wrap(x, y, w, h, value, size, fill)
         if value ~= nil and value ~= "" then
-            return acquireLabel(x, y, w, h, tostring(value), size, fill or palette.text, true)
+            return acquireLabel(x, y, w, h, tostring(value), size, fill or palette.text, true, false)
         end
     end
     function ui.button(x, y, w, h, fill, action, textValue, textSize, textFill, bc)

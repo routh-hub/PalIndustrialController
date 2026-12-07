@@ -286,6 +286,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
     local stationPriorities = type(options.stationPriorities) == "table" and options.stationPriorities or nil
     local materialPriorities = type(options.materialPriorities) == "table" and options.materialPriorities or nil
     local stallExcludedPals = type(options.stallExcludedPals) == "table" and options.stallExcludedPals or nil
+    local externalOccupied = type(options.externalOccupied) == "table" and options.externalOccupied or nil
 
     local campEnergyWaiting = {}
     if snapshot then
@@ -338,7 +339,10 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
             local releaseReason = nil
             local skipRpc = false
             local st = nil
-            if snapshot then
+            if externalOccupied and entry.stationId and externalOccupied[entry.stationId] then
+                releaseReason = "external_conflict"
+                skipRpc = true
+            elseif snapshot then
                 if entry.kind == "gather" or entry.kind == "farm" then
                     st = findGathererById(snapshot, entry.stationId)
                     local stillNeeded = entry.productItem ~= nil
@@ -554,7 +558,8 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
             and (st.fixedWorkers or 0) < maxWorkers
             and not activeManagedStations[st.id]
             and not (state.stationFailUntil[st.id] and now < state.stationFailUntil[st.id])
-            and not (options.disabledStations and options.disabledStations[st.id]) then
+            and not (options.disabledStations and options.disabledStations[st.id])
+            and not (externalOccupied and externalOccupied[st.id]) then
             candidates[#candidates + 1] = st
         end
     end
@@ -703,7 +708,8 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                 and effectiveAssigned < maxWorkers
                 and (gen.fixedWorkers or 0) < maxWorkers
                 and not (state.stationFailUntil[gen.id] and now < state.stationFailUntil[gen.id])
-                and not (options.disabledStations and options.disabledStations[gen.id]) then
+                and not (options.disabledStations and options.disabledStations[gen.id])
+                and not (externalOccupied and externalOccupied[gen.id]) then
                 powerCandidates[#powerCandidates + 1] = {
                     gen = gen,
                     campWaiting = campWaiting,
@@ -995,7 +1001,8 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                     and effectiveAssigned < maxWorkers
                     and (g.fixedWorkers or 0) < maxWorkers
                     and not (state.stationFailUntil[g.id] and now < state.stationFailUntil[g.id])
-                    and not (options.disabledStations and options.disabledStations[g.id]) then
+                    and not (options.disabledStations and options.disabledStations[g.id])
+                    and not (externalOccupied and externalOccupied[g.id]) then
                     local matPrio = (materialPriorities and g.productItem
                         and type(materialPriorities[g.productItem]) == "number")
                         and materialPriorities[g.productItem] or 0
@@ -1168,7 +1175,8 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                 and effectiveAssigned < maxWorkers
                 and (r.fixedWorkers or 0) < maxWorkers
                 and not (state.stationFailUntil[r.id] and now < state.stationFailUntil[r.id])
-                and not (options.disabledStations and options.disabledStations[r.id]) then
+                and not (options.disabledStations and options.disabledStations[r.id])
+                and not (externalOccupied and externalOccupied[r.id]) then
                 local preview = pickBestRanchPal(r.camp, r.id)
                 if preview then
                     ranchCandidates[#ranchCandidates + 1] = {

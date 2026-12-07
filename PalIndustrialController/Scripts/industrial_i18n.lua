@@ -73,6 +73,12 @@ local bundles = {
         review_kind_order = "[生产]",
         review_kind_transfer = "[调拨]",
         review_more = "另有 %d 条待核验记录未展开",
+        alert_prefix_yield = "避让 · ",
+        external_conflict_short = "外部占用避让",
+        external_conflict_cause = "检测到玩家或其他 MOD 正在使用或修改该设备队列，总控已自动避让并改派其他空闲设备，绝不取消外部订单。",
+        external_conflict_step1 = "等待玩家或其他 MOD 完成当前设备订单后，冷却结束即自动恢复接管。",
+        external_conflict_step2 = "如需加速并行生产，可在据点增建同型空闲工位供自动总控独立调度。",
+        review_reason_external_conflict = "设备订单被外部改写，请确认该设备当前产出与箱内库存后点击接管。",
     },
     ["en-US"] = {
         title = "Pal Industrial Controller",
@@ -144,6 +150,12 @@ local bundles = {
         review_kind_order = "[Order]",
         review_kind_transfer = "[Transfer]",
         review_more = "+%d more unresolved item(s)",
+        alert_prefix_yield = "Yield · ",
+        external_conflict_short = "Yielding (External)",
+        external_conflict_cause = "Player or another MOD modified or occupied this station; auto-yielding and routing to alternate stations without cancelling external orders.",
+        external_conflict_step1 = "Wait for the external order on this station to finish; control resumes automatically after cooldown.",
+        external_conflict_step2 = "Build an additional compatible station in the base if you want parallel automated production.",
+        review_reason_external_conflict = "Station recipe was changed externally; verify station output and chest stock before taking over.",
     },
 }
 

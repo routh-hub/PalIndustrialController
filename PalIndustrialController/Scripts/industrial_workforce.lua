@@ -33,6 +33,47 @@ M.suitabilityNamesEn = {
     [13] = "Farming",
 }
 
+local suitabilityShortNamesEn = {
+    [1] = "Kindling",
+    [2] = "Watering",
+    [3] = "Planting",
+    [4] = "Electricity",
+    [5] = "Handiwork",
+    [6] = "Gathering",
+    [7] = "Lumbering",
+    [8] = "Mining",
+    [9] = "Oil Extraction",
+    [10] = "Medicine",
+    [11] = "Cooling",
+    [12] = "Transporting",
+    [13] = "Farming",
+}
+
+local function isFiniteNumber(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function stripControlChars(s)
+    if type(s) ~= "string" or s == "" then return nil end
+    local cleaned = s:gsub("[\r\n\t]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$")
+    if not cleaned or cleaned == "" then return nil end
+    return cleaned
+end
+
+function M.suitabilityName(suitId, lang)
+    local idx = isFiniteNumber(suitId) and math.floor(suitId) or nil
+    if idx and idx == suitId and idx >= 1 and idx <= 13 then
+        if lang == "en-US" then
+            return suitabilityShortNamesEn[idx] or ("Suit #" .. tostring(suitId))
+        end
+        return M.suitabilityNames[idx] or ("工种#" .. tostring(suitId))
+    end
+    if lang == "en-US" then
+        return "Suit #" .. tostring(suitId)
+    end
+    return "工种#" .. tostring(suitId)
+end
+
 -- Verified against CXXHeaderDump/Pal_enums.hpp (EPalBaseCampWorkerSickType)
 M.sickNames = {
     [0] = "健康",
@@ -835,11 +876,15 @@ end
 local function toNameStr(value)
     value = unwrapParam(value)
     if value == nil then return nil end
+    local s
     if type(value) == "string" then
-        return value ~= "" and value ~= "None" and value or nil
+        s = value
+    else
+        local ok, raw = pcall(callToString, value)
+        if ok and type(raw) == "string" then s = raw end
     end
-    local ok, s = pcall(callToString, value)
-    if ok and type(s) == "string" and s ~= "" and s ~= "None" then
+    s = stripControlChars(s)
+    if s and s ~= "None" and s ~= "NAME_None" then
         return s
     end
     return nil
@@ -848,14 +893,14 @@ end
 local function toNickStr(value)
     value = unwrapParam(value)
     if value == nil then return nil end
+    local s
     if type(value) == "string" then
-        return value ~= "" and value or nil
+        s = value
+    else
+        local ok, raw = pcall(callToString, value)
+        if ok and type(raw) == "string" then s = raw end
     end
-    local ok, s = pcall(callToString, value)
-    if ok and type(s) == "string" and s ~= "" then
-        return s
-    end
-    return nil
+    return stripControlChars(s)
 end
 
 local function emptyWorkforce()
@@ -1033,11 +1078,15 @@ function M.scanLiveWorkers(context, snapshot)
                 local craftSpeeds = {}
                 for s = 1, 13 do
                     local okRank, rank = pcall(callGetSuitRank, indiv, s)
-                    if okRank and type(rank) == "number" and rank > 0 then
-                        suitabilities[s] = rank
-                        local okSpd, spd = pcall(callGetCraftSpeed, indiv, s)
-                        if okSpd and type(spd) == "number" then
-                            craftSpeeds[s] = spd
+                    if okRank and isFiniteNumber(rank) then
+                        local r = math.floor(rank)
+                        if r >= 1 then
+                            if r > 10 then r = 10 end
+                            suitabilities[s] = r
+                            local okSpd, spd = pcall(callGetCraftSpeed, indiv, s)
+                            if okSpd and isFiniteNumber(spd) then
+                                craftSpeeds[s] = math.max(0, math.min(100000, spd))
+                            end
                         end
                     end
                 end
@@ -1064,8 +1113,11 @@ function M.scanLiveWorkers(context, snapshot)
                         local n = math.min(#offList, 32)
                         for i = 1, n do
                             local val = unwrapParam(offList[i])
-                            if type(val) == "number" and val >= 1 and val <= 13 then
-                                disabled[val] = true
+                            if isFiniteNumber(val) then
+                                local idx = math.floor(val)
+                                if idx == val and idx >= 1 and idx <= 13 then
+                                    disabled[idx] = true
+                                end
                             end
                         end
                     end
@@ -1073,8 +1125,16 @@ function M.scanLiveWorkers(context, snapshot)
 
                 local sanity = 100
                 pcall(function()
-                    local v = indiv.GetSanityValue and indiv:GetSanityValue() or (save and save.SanityValue)
-                    if type(v) == "number" then sanity = v end
+                    local v = nil
+                    if indiv.GetSanityValue then
+                        v = indiv:GetSanityValue()
+                    end
+                    if v == nil and save then
+                        v = save.SanityValue
+                    end
+                    if isFiniteNumber(v) then
+                        sanity = math.max(0, math.min(100, v))
+                    end
                 end)
 
                 local stomachRate = 1.0
@@ -1082,17 +1142,27 @@ function M.scanLiveWorkers(context, snapshot)
                     local v = nil
                     if indiv.GetFullStomachRate then
                         v = indiv:GetFullStomachRate()
-                    elseif save and type(save.FullStomach) == "number"
-                        and type(save.MaxFullStomach) == "number" and save.MaxFullStomach > 0 then
+                    elseif save and isFiniteNumber(save.FullStomach)
+                        and isFiniteNumber(save.MaxFullStomach) and save.MaxFullStomach > 0 then
                         v = save.FullStomach / save.MaxFullStomach
                     end
-                    if type(v) == "number" then stomachRate = v end
+                    if isFiniteNumber(v) then
+                        stomachRate = math.max(0, math.min(1, v))
+                    end
                 end)
 
                 local sickType = 0
                 pcall(function()
-                    local v = indiv.GetWorkerSick and indiv:GetWorkerSick() or (save and save.WorkerSick)
-                    if type(v) == "number" then sickType = v end
+                    local v = nil
+                    if indiv.GetWorkerSick then
+                        v = indiv:GetWorkerSick()
+                    end
+                    if v == nil and save then
+                        v = save.WorkerSick
+                    end
+                    if isFiniteNumber(v) and v >= 0 then
+                        sickType = math.floor(v)
+                    end
                 end)
 
                 local sleeping = false
@@ -1114,9 +1184,19 @@ function M.scanLiveWorkers(context, snapshot)
 
                 local currentSuitability = 0
                 pcall(function()
-                    local v = indiv.GetCurrentWorkSuitability and indiv:GetCurrentWorkSuitability()
-                        or (save and save.CurrentWorkSuitability)
-                    if type(v) == "number" then currentSuitability = v end
+                    local v = nil
+                    if indiv.GetCurrentWorkSuitability then
+                        v = indiv:GetCurrentWorkSuitability()
+                    end
+                    if v == nil and save then
+                        v = save.CurrentWorkSuitability
+                    end
+                    if isFiniteNumber(v) then
+                        local iv = math.floor(v)
+                        if iv == v and iv >= 0 and iv <= 13 then
+                            currentSuitability = iv
+                        end
+                    end
                 end)
 
                 local fixedEntry = fixedByPal[instKey]

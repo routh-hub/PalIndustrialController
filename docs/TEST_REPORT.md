@@ -1,5 +1,46 @@
 # PalIndustrialController 审查与测试报告
 
+## 自治第二阶段（P1 + 卡顿平滑）与第三阶段（P2）L1–L3 回归与独立审查报告（2026-12-07，UTC+8）
+
+针对自治第二阶段（P1.1–P1.4 + 4 项实机卡顿平滑优化）与自治第三阶段（P2.1–P2.4）完成 L1 代码落盘、L2 静态检查与独立只读审查及 L3 自动化回归闭环；**L4 隔离实机终验尚未执行**，按计划留待 P1+P2 统一隔离存档实机验收。
+
+- **严格约束边界（100% 遵守）**：全部改动收敛于原有 **11 个核心 Lua 模块**（`PalIndustrialController/Scripts/`），零新增 `.lua` 文件、零新增面板页签或模态弹窗、100% 向后兼容旧 `config-*.tsv` / `goals-*.tsv`（5/8 列）与 `journal-*.tsv` 格式、100% 单线程 GameThread（`TickWorldHUDs` + `RegisterLoadMapPreHook`，0 Lua 协程）、0 禁用崩溃 UE4SS 接口（`ForEachRow`、`TargetContainer.SlotArray`、`WorkerDirector.CharacterContainer` 槽位句柄），并已核验 `UPalMapObjectGenerateEnergyModel` 原生接口读取发电设施（`snapshot.generators`）。
+- **自治第二阶段 P1.1–P1.4 + 4 项实机卡顿平滑（本地提交 `6382b9c`）**：
+  - **P1.1 持续维持目标与防超产**：`industrial_goal.lua` / `industrial_planner.lua` / `main.lua` / `industrial_panel.lua` / `industrial_i18n.lua` 新增 `isSustained`、面板 `goalToggleMode` 切换及 `[维持]`/`[Keep]` 徽标（`5`/`8` 列 TSV 往返兼容，`upsert(batchCount=false)` 支持批次与持续模式切换），并加入 `planner.clampBatches`（针对 `recipe.count > 1`）与在途并发覆盖目标队列诊断以防超产。
+  - **P1.2 据点角色分工与选址协同**：`industrial_workforce.lua` 新增 `inferCampRoles`（支持仅设施、设施 + 在岗适性战力、确定性平局决胜、排除禁用设施及 `cfg.campRoles` 人工覆写），`industrial_planner.lua` 接入冶炼/制造特化据点加权与跨据点调拨选址。
+  - **P1.3 发电基建自愈与停滞自修复**：`industrial_game.lua` 在 `snapshot` 与 `createPreviewStepper` 中读取 `UPalMapObjectGenerateEnergyModel` 至 `snapshot.generators`；`industrial_workforce_opt.lua` `dispatchPlan` 新增 Step 2-power 应急发电（`suit = 4`）派工（15s 驻留、`reallocated_to_power`、保护监控台 `disabled[4]` 与 `isFixed`，并在恢复后 `power_restored` 解派）；`industrial_journal.lua` 完善设备消失时按实收确认 `received` / 未足额维持 `manual = true`；`main.lua` 落地 90s 停滞自愈（解派释放 + 180s 帕鲁排除 `stallExcludedPals` + 最多 2 次尝试后升级人工处理）、满箱探测恢复及 `dashboard.addSelfHealEvent` / `recentSelfHealSummary` 30 条环形事件摘要。
+  - **P1.4 产能建设建议**：`industrial_workforce.lua` 新增 `buildCapacityRecommendations`（覆盖牧场掉落缺口、缺失发电机/发电帕鲁、监控台禁用工种警告及满箱/搬运提示，严格限制最多 2 行中英渲染）。
+  - **4 项实机卡顿平滑优化**：`industrial_game.lua` 将 `recipeEligibilityTtlSec` 由 `60s` 延长至 `600s`（玩家变更或手动刷新时失效）；`main.lua` 新增采集收运 `32s / >= 100` 单位节流（结合 `computeCampChestSig` 在箱存变化时清除 `stationCollectCooldown`）、远征失败指数退避（`expBackoffUntil`），以及命中 `BLOCKED_IDLE_CODES` 阻塞闲置时的自适应轮询退避（关窗 `20s` / 开窗 `15s`）。
+  - **验证结果（`6382b9c`）**：L1 代码落盘；L2 `.local\lua54\native\luac54.exe -p` **12/12**、`git diff --check` 退出码 0，独立只读 `team-reviewer` 复审给出 **`APPROVE`**（12 项审查意见全部清零）；L3 `.local\lua54\native\lua54.exe tests/run.lua` **147/147** 通过；L4 ⏳ **待执行统一隔离存档实机终验**。
+- **自治第三阶段 P2.1–P2.4（当前工作树，待打本地检查点提交）**：
+  - **P2.1 实绩吞吐遥测与选台决胜**：`industrial_dashboard.lua` 新增 `newTelemetryState`、`recordOrderComplete`、`recordOrderStall`、`recordOrderDecline`、`getThroughput` 与 `stationThroughputScore`（EMA 收敛与档案/切图 `resetP2State` 清理）；`industrial_planner.lua` 接入 `stationPerfScore` 避开低分不稳设备（`< -20`）并在同 `locScore` / `runnable` / `suitPower` 下优先实绩更佳设备。
+  - **P2.2 纯只读生产仿真与池化 ETA 提示**：`industrial_planner.lua` 新增 `simulateGoal`（严格零突变深相等校验、节点/环路预算终止、多跳调拨、余量抵扣、置信度分级及在途 `pending` ETA）；`industrial_dashboard.lua` 新增 `formatEtaHint`（中英格式化与瓶颈定位），`main.lua` / `industrial_panel.lua` 仅对当前可见页 `<= 7` 行执行仿真并在稳态 0 重建、0 控件重叠。
+  - **P2.3 第三方 MOD 配方/设备/帕鲁容错**：`industrial_game.lua` 在 `snapshot` 与 `createPreviewStepper` 加固外部配方校验、单次 `BP_FindRow` 异常重试、异常设备/发电机隔离（`skippedStations`）、未知工种 `99` 兜底及名称控制字符剥离与有界标签缓存；`industrial_workforce.lua` 新增 `suitabilityName` 安全兜底，并加固 `scanLiveWorkers` 对扩展等级（`1..10`）、速率/SAN/饱食钳制、`0..13` 工种范围及 `OffWorkSuitabilityList` 过滤。
+  - **P2.4 共享工位与订单所有权冲突避让**：`industrial_journal.lua` 新增 `newOwnershipState` 与 `observeStationOwnership`（识别 `recipe_changed` / `count_jumped` 180s 冷却与 `external_takeover` 60s 冷却，到期自动释放并清理已移除设备）；`industrial_planner.lua` 与 `industrial_workforce_opt.lua` 遇 `externalOccupied` 绕行备选空闲设备、透出 `external_conflict` 诊断、`collectMissingMaterials` 保留原料需求且 `skipRpc = true`；`main.lua` 触发 `manual = true` 与 `reasonCode = "external_conflict"` fail-closed 锁存，**严格 0 次调用 `cancelOrder` / `unassignWorker`**，并渲染 `warn` 级「避让 / Yield」提示与 `palPlanNote`。
+  - **验证结果（当前工作树）**：L1 修改已落盘且 11 个核心 Lua 脚本与游戏 MOD 目录逐文件 SHA-256 一致（0 差异）；L2 `.local\lua54\native\luac54.exe -p` **12/12**、`git diff --check` 退出码 0，独立只读 `team-reviewer` 复审给出 **`APPROVE`**（3 项审查意见全部清零）；L3 `.local\lua54\native\lua54.exe tests/run.lua` **157/157** 通过（含新增 10 项 P2 专项回归）；L4 ⏳ **待执行统一隔离存档实机终验**。
+
+| 阶段 / 基线 | L1 代码落盘 | L2 静态与独立审查 | L3 自动化回归 | L4 隔离存档实机 |
+| --- | --- | --- | --- | --- |
+| P0 终版（`efa40c2`） | ✅ 11 核心脚本 | ✅ `luac54 -p` **12/12** + 审查 **`APPROVE`** | ✅ **136/136** | ✅ **核心 L4 通过**（PID `32584` / `4204` / `33560` + 2026-12-06 两据点交付补录；边缘 L4 仍待补测） |
+| P1 + 卡顿平滑（`6382b9c`） | ✅ 11 核心脚本 | ✅ `luac54 -p` **12/12** + `git diff --check` 0 + 审查 **`APPROVE`**（12 项已清） | ✅ **147/147** | ⏳ **待执行统一隔离存档 L4 实机终验**（依计划与 P2 合并集中验收） |
+| P2（当前工作树） | ✅ 11 核心脚本 | ✅ `luac54 -p` **12/12** + `git diff --check` 0 + 审查 **`APPROVE`**（3 项已清） | ✅ **157/157**（+10 P2 用例） | ⏳ **待执行统一隔离存档 L4 实机终验** |
+
+- **⏳ 待执行统一隔离存档 L4 实机终验关键场景**（固定 `-UserDir="%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"`）：
+  1. **P1.1 持续维持目标**：开启 `[维持]` / `[Keep]` 切换后消耗库存触发自动补货、达标停产及多批配方防超产（`clampBatches`）。
+  2. **P1.2–P1.4 角色分工、发电自愈与建议**：冶炼/制造据点角色路由、`UPalMapObjectGenerateEnergyModel` 缺电应急 `suit=4` 派工与恢复释放、90s 停滞自愈/升级与最多 2 行产能建设建议。
+  3. **4 项卡顿平滑**：长时开/关窗及空闲轮询帧间隔与 `600s` 配方缓存、采集节流实机观测。
+  4. **P2.1–P2.4 仿真 ETA 与冲突避让**：可见页 `etaHint` 显示与零重排、`stationPerfScore` 选台表现，以及玩家手动改单/占用设备时触发 `external_conflict` 避让（0 次强撤单/解派、自动绕行备选空闲设备）。
+  5. **切图与多据点综合复核**：`RegisterLoadMapPreHook` 重载恢复（含 `resetP2State`）及跨据点端到端零错误运行。
+
+## 自治第一阶段 · 指定据点异地生产和成品交付补录（2026-12-06，UTC+8）
+
+- 已部署的 11 个 Lua 脚本与 `efa40c2` 一致，沿用该提交的语法检查 12/12、自动化回归 136/136。冷启动命令行核对 `-UserDir=…\PalIndustrialP0Acceptance`。本轮未改动 MOD 代码。
+- 第一笔，玩家位于野外，目标是给据点 `(325, -307)` 增加 10 个碳纤维。`22:50:07` 据点 `(292, -99)` 的现货调拨 ×1，`22:50:15` 该据点原版工位受理余量 ×9，`22:51:03` 成品入箱并跨据点调拨 ×9。控制台 10/10，目标库存 1 → 11。
+- 第二笔，`22:53:40` 同一异地工位受理碳纤维 ×10 并派工融焰娘，`22:54:20` 成品入生产据点箱子并跨据点调拨 ×10，`22:54:28` 记录工位空闲解派。控制台显示指定据点 10/10，库存 11 → 21。该笔录入完整介绍视频，游戏生产等待已剪短。
+- 冷启动补录前，曾在同一游戏进程内返回标题后再进入隔离世界时触发原生 `EXCEPTION_ACCESS_VIOLATION`，现有证据无法确定归因。两笔新订单的 `PalIndustrialController` 日志未见 Lua 执行错误。原始日志见本机 `.local/promo-full/reentry-crash-UE4SS.log` 与 `.local/promo-full/cross-base-UE4SS.log`。
+- 本轮验证为野外操作、两据点执行和交付。视频里的木材 → 木炭 → 碳纤维取自 12 月 1 日隔离实机日志。两条成品目标同时缺两级前置并合批的示例取自自动化回归，未合并计作实机结果。正式存档目录内 10 个 `Level.sav` 的 SHA-256 与开拍前相同。
+- 同一隔离存档补拍远征和面板。22:59:25 点击「立即派远征」，日志记录可用帕鲁或属性战力不足，已自动释放预选队伍。录制核对自动远征开关可启闭并恢复关闭，随后演示面板中英文切换、搜索碳纤维和帕鲁树晶矿的缺料详情。草原任务出发、自然完成和原版领奖见下方历史隔离验收。缺料触发自动远征未做专项实机闭环验证。
+
 ## 自治第一阶段 · 需用工位残留手动产出自动清障与 P0 终版 L4 实机验收（2026-12-06，UTC+8）
 
 针对「活跃目标必需工位残留手动产出（`canTransportOut == false`）阻塞远程续产及状态提示被掩盖」问题完成源码修复与 P0 终版 L1–L4 闭环验证：
