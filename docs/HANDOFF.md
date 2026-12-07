@@ -1,21 +1,26 @@
 # PalIndustrialController 开发交接（v0.7.0-rc.1 → Codex 接手）
 
-## 2026-12-07 自治第二阶段（P1 + 卡顿平滑）与第三阶段（P2）L1–L3 闭环与待实机验收
+## 2026-12-07 自治第二阶段（P1 + 卡顿平滑）与第三阶段（P2）L1–L4 综合闭环（`736c694`）
 
 - **当前版本与代码状态**：
   - **P0（自治第一阶段）**：已提交于 `efa40c2`，L1–L4 核心闭环通过（`136/136` + 隔离存档实机已验证）。
-  - **P1（P1.1–P1.4 + 4 项实机卡顿平滑）**：已提交于本地 `6382b9c`；完成持续目标与防超产、据点角色分工、发电基建与 90s 停滞自愈、产能建设建议及 4 项帧卡顿平滑（`600s` 配方解锁缓存、采集 `32s / >= 100` 节流、远征指数退避、闲置自适应退避）。
-  - **P2（P2.1–P2.4）**：位于当前工作树，准备打本地检查点提交；完成实绩吞吐遥测与选台决胜（`dashboard` + `planner`）、纯只读 `simulateGoal` 与可见页池化 `etaHint`、第三方 MOD 配方/设备/帕鲁异常容错（`skippedStations`、未知工种 `99` 兜底、`1..10` 等级与控制字符过滤），以及共享工位/订单所有权冲突避让（`observeStationOwnership`、`external_conflict` fail-closed 锁存与 `0` 次强撤单/解派）。
+  - **P1（P1.1–P1.4 + 4 项实机卡顿平滑）**：检查点 `6382b9c`，已并入当前本地提交 **`736c694`**；包含持续目标与防超产、据点角色分工、发电基建与 90s 停滞自愈、产能建设建议及 4 项帧卡顿平滑（`600s` 配方解锁缓存、采集 `32s / >= 100` 节流、远征指数退避、闲置自适应退避）。
+  - **P2（P2.1–P2.4）**：已合并提交于本地 **`736c694`**；包含实绩吞吐遥测与选台决胜（`dashboard` + `planner`）、纯只读 `simulateGoal` 与可见页池化 `etaHint`、第三方 MOD 配方/设备/帕鲁异常容错（`skippedStations`、未知工种 `99` 兜底、`1..10` 等级与控制字符过滤），以及共享工位/订单所有权冲突避让（`observeStationOwnership`、`external_conflict` fail-closed 锁存与 `0` 次强撤单/解派）。
   - 全部改动严格限定在原有 **11 个核心 Lua 模块**，无新增文件/页签/模态弹窗，TSV 格式 100% 向后兼容，100% 单线程 GameThread（0 协程、0 禁用崩溃接口）。
-- **L1–L3 验证与独立审查结果（如实记录，严禁虚报 L4）**：
-  - **L1（代码与部署一致）**：修改已持久化于工作树；游戏 MOD 目录（`E:\Steam1\steamapps\common\Palworld\Mods\NativeMods\UE4SS\Mods\PalIndustrialController\Scripts`）的 11/11 核心 Lua 脚本当前已与工作树逐文件 SHA-256 一致（0 差异）。
-  - **L2（静态检查与独立审查）**：`.local\lua54\native\luac54.exe -p` **12/12** 通过、`git diff --check` 退出码 0；独立只读 `team-reviewer` 对 **P1（12 项审查意见清零）** 与 **P2（3 项审查意见清零）** 均给出 **`APPROVE`**。
-  - **L3（自动化回归）**：`.local\lua54\native\lua54.exe tests/run.lua` 在 `6382b9c` 通过 **147/147**，在当前工作树通过 **157/157**（+10 项 P2 专项用例，0 失败）。
-  - **L4（隔离实机验收）**：⏳ **PENDING（尚未对 P1 / P2 执行实机验证）**，按计划留待 P1 + P2 统一隔离存档实机终验。
+- **L1–L4 综合验证结果（严格区分已实测与未自然触发项）**：
+  - **L1（代码与部署一致）**：已部署的 11/11 `.lua` 文件与本地提交 `736c694` 逐文件 SHA-256 一致（`DEPLOY_SHA256_DIFF=0`）。
+  - **L2（静态检查与独立审查）**：`luac54 -p` **12/12** 通过、`git diff --check` 退出码 0；P1 与 P2 独立只读 `team-reviewer` 复审均给出 **`APPROVE`**。
+  - **L3（自动化回归）**：`tests/run.lua` **157/157** 全部通过（0 失败）。
+  - **L4（统一隔离存档实机验收，2026-12-07 11:05–11:30 UTC+8）**：✅ **已通过核心合并场景**（`Palworld-Win64-Shipping.exe` PID `29976`，`-UserDir="C:\Users\sunyi\AppData\Local\Temp\PalIndustrialP0Acceptance"`；`%LOCALAPPDATA%\Pal\Saved\SaveGames` 下 `26` 个 `Level.sav` 运行前后 SHA-256 `CHANGED=0`；归档日志 `.local/l4-p1p2-acceptance-UE4SS.log` 共 `1,069,320` 字节 / `297` 条 `PalIndustrialController` 记录，**`0` 条 Lua/运行期/守恒错误**，退出时 `orders-*.tsv` 清空）：
+    1. **P1.1 持久化与多页 UI（18 条目标 / 3 页）**：`goals-*.tsv` 正常往返 5 列 `[维持]`（`CopperIngot`、`WorldTreeIngot`、`MachineParts`）与 8 列 `[批次]`（`StainlessSteel ×100`、`MachineParts2 ×100`、`Bio_Coolant ×100 p1`），无 UI 重叠、0 Lua 错误。
+    2. **P2.3 第三方 MOD 实机容错**：并存 `PalSchema`、`WorldTreeDragonSuperEvolution`、`IntegratedStorage`，完整扫描、规划、派工、生产、收运并解派 MOD 配方（`Bio_Coolant`、`StainlessSteel`、`WorldTreeOre`、`WorldTreeIngot`、`PalSphere_Ancient_2`）与 Lv.10 帕鲁（`焰煌 生火 Lv.10 spd=46710`、`缀夜星 手工作业 Lv.10 spd=8640`、`贝菈露洁 手工作业 Lv.10 spd=8640`、`融焰娘 手工作业 Lv.10 spd=19440`），0 错误。
+    3. **P2.1 重复生产、吞吐遥测与跨据点调拨**：`11:07:57->11:09:34` 野外远程 `StainlessSteel ×100`（`焰煌 Lv.10`）自动收运核销 `1007/1007`（`done=1`）并解派；`11:12:09->11:14:42` 多波次 `Bio_Coolant`（`×16`/`×3`/`×7`/`×1`）自动跨据点调拨 `IceOrgan`（`×3`/`×7`/`×1`）与 `PalFluid ×26` 并自动派工/解派；`11:19:01->11:19:33` 与 `11:27:38->11:28:26` 重复两轮 `MachineParts2 ×100`（`融焰娘 Lv.10`）`count=100` 收运核销 `5934/5934`（`done=1`）并解派（实机触发 P2.1 EMA 与 P2.2 可见页 ETA）。
+    4. **P2.4 所有权冲突避让**：`11:06:58` 识别已有玩家订单（`external_takeover`，`actual=MachineParts`）未撤单；`11:14:59` 玩家覆写活跃 MOD 工位配方（`recipe_changed`，`expected=Bio_Coolant` -> `actual=PalSphere_Ancient_2`）后 fail-closed 锁定为 `Order marked for manual review (external recipe change)`，**0 次调用 `cancelOrder` / `unassignWorker`**，并于 `11:16:11` 经玩家核对解锁恢复。
+    5. **4 项帧卡顿平滑**：25 分钟（`50` 次刷新）`avgTotal=55ms`、`maxStnScan=33ms`（`600s` TTL 消除此前 5 分钟 `103–143ms` 尖峰）；`woodCollects=26`（约 `1/min`，较此前 `7.5/min` 降约 `86%`）；命中自适应 `20s` 空闲轮询（`11:28:47->11:29:07->11:29:27->11:29:47->11:30:27`）；命中远征失败指数退避（`11:19:33->11:20:34 (+61s)->11:22:34 (+120s)->11:26:48 (+254s)`）并在 `11:27:38` 新目标提交时重置。
+  - **未自然触发专项子项（保持诚实边界）**：断电应急 `suit=4` 发电重分配（`energyRatio < 0.25`）与 `90s` 帕鲁停滞自愈升级在本次 25 分钟正常供电及 Lv.10 高速完工运行中未自然触发，维持 **L1–L3 已验证（`157/157`）**。
 - **下一步动作**：
-  1. 按需将当前 P2 工作树与本轮文档更新完成本地检查点提交。
-  2. 使用固定隔离参数 `-UserDir="%LOCALAPPDATA%\Temp\PalIndustrialP0Acceptance"` 启动《幻兽帕鲁》，集中执行 **P1 + P2 统一 L4 隔离实机终验**（重点核对持续维持补货、据点角色分工、发电自愈与停滞释放、4 项卡顿平滑表现、可见页 `etaHint`、手动占用工位触发「避让 / Yield」且不强撤原版单，以及 `RegisterLoadMapPreHook` 重载恢复）。
-  3. **在 L4 隔离实机验收全部通过前，严禁对外宣称 P1/P2 实机闭环、发布版本或推送远端**。详见[测试报告](TEST_REPORT.md)。
+  1. 将本轮 4 份文档（`TEST_REPORT.md`、`HANDOFF.md`、`COMPETITIVE_MATRIX.md`、`CHANGELOG.md`）的 L4 验收同步记录一并纳入仓库状态。
+  2. 如后续需要针对断电应急派工（`energyRatio < 0.25`）与 `90s` 停滞升级补齐 L4 实机专项，应在受控断电或故意阻滞条件下单独复测记录；未专项实测前继续如实标为 L1–L3 已验证。详见[测试报告](TEST_REPORT.md)。
 
 ## 2026-12-06 完整介绍视频与两据点交付实录
 
