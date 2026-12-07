@@ -21,12 +21,38 @@ local function resolveMaxBatch(options)
     return defaultMaxBatch
 end
 
+function M.clampBatches(needed, recipeCount, batchCap, opts)
+    local n = tonumber(needed) or 0
+    if n <= 0 then return 0 end
+    local count = math.max(1, math.floor(tonumber(recipeCount) or 1))
+    local cap = math.max(1, math.floor(tonumber(batchCap) or 1))
+    if opts and opts.sustained == true and count > 1 then
+        local floorB = math.floor(n / count)
+        local cur = tonumber(opts.current) or 0
+        local pend = tonumber(opts.pending) or 0
+        local resumeThresh = tonumber(opts.resumeThreshold)
+        if floorB == 0 and resumeThresh and (cur + pend) > resumeThresh then
+            return 0
+        end
+        if floorB >= 1 and (not resumeThresh or (cur + pend + floorB * count) > resumeThresh) then
+            return math.min(cap, floorB)
+        end
+    end
+    return math.min(cap, math.max(1, math.ceil(n / count)))
+end
+
 local roleSuitabilityBonus = {
     smelting = { [1] = true },
-    manufacturing = { [5] = true },
-    farming = { [2] = true, [3] = true, [10] = true },
-    mining = { [8] = true, [7] = true },
+    manufacturing = { [5] = true, [10] = true },
+    farming = { [2] = true, [3] = true, [6] = true, [13] = true },
+    mining = { [7] = true, [8] = true, [9] = true },
 }
+
+local function stationRoleMatch(state, station)
+    local role = state and state.campRoles and station and station.camp and state.campRoles[station.camp]
+    return (role and station.workSuitability and roleSuitabilityBonus[role]
+        and roleSuitabilityBonus[role][station.workSuitability]) and 1 or 0
+end
 
 local function sortedKeys(map)
     local keys = {}
@@ -416,7 +442,7 @@ local function collectChoiceReserve(state, choice, batches, excludeA, excludeB)
     return reserved
 end
 
-local function planItem(state, item, needed, preferredCamp, depth, visiting, requiredRoute, parentMaterials)
+local function planItem(state, item, needed, preferredCamp, depth, visiting, requiredRoute, parentMaterials, goalMeta)
     local requiredRecipe = requiredRoute and requiredRoute[item]
     if state.snapshot.unknownPending[item] then return nil, block("queue", "原版队列数量未知", item) end
     if state.snapshot.awaiting[item] then return nil, orderStatus(state.snapshot, item) end
@@ -463,7 +489,10 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
             else
                 batchCap = math.min(unlimitedBatchCap, math.floor(batchCap))
             end
-            local batches = math.min(batchCap, math.ceil(needed / recipe.count))
+            local batches = M.clampBatches(needed, recipe.count, batchCap, depth == 1 and goalMeta or nil)
+            if batches <= 0 then
+                reason = block("covered", "当前库存已高于补货阈值，防超产不追加整批", item, station.camp, station.id)
+            else
             local capacity = batchCap
             local dependencies = {}
             local missingInputs = 0
@@ -487,9 +516,7 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
             end
             local runnable = math.min(batches, capacity)
             if runnable > 0 and accessible then
-                local role = state.campRoles and state.campRoles[station.camp]
-                local roleMatch = role and station.workSuitability and roleSuitabilityBonus[role]
-                    and roleSuitabilityBonus[role][station.workSuitability] and 1 or 0
+                local roleMatch = stationRoleMatch(state, station)
                 local locScore = (station.camp == preferredCamp and 2 or 0) + roleMatch
                 local suitPower = 0
                 if state.campSuitabilityPower and station.camp and station.workSuitability then
@@ -518,13 +545,14 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
                     accessible = accessible, missingInputs = missingInputs,
                     fullMissingQty = fullMissingQty, oneBatchMissingQty = oneBatchMissingQty }
             end
+            end
         end
     end
     if best then return best end
     if #groups == 0 then
         if depth == 1 and #waitingChoices > 0 and reason == waitingChoices[1].diag and waitingChoices[1].accessible then
             local wc = waitingChoices[1]
-            local wcBatches = math.min(state.maxBatch, math.ceil(needed / wc.choice.recipe.count))
+            local wcBatches = M.clampBatches(needed, wc.choice.recipe.count, state.maxBatch, goalMeta)
             state.lastPlanReserve = collectChoiceReserve(state, wc.choice, wcBatches)
         end
         return nil, reason or block("access", "等待进入有兼容设备的据点", item, choices[1].station.camp)
@@ -535,7 +563,7 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
     local rankBudget = { left = 128 }
     local dependencies, preferredRank, preferredPartial, hardBlock = {}, 4, true, nil
     local preferredAccessible = false
-    local preferredDeps, preferredMissingInputs, preferredMissingQty = math.huge, math.huge, math.huge
+    local preferredDeps, preferredMissingInputs, preferredMissingQty, preferredRoleMatch = math.huge, math.huge, math.huge, -1
     for _, group in ipairs(groups) do
         local rank, diag, _, route = recipeRank(state, group.choice, group.batches, depth, visiting, available, rankBudget, {}, {})
         local partial = false
@@ -546,6 +574,7 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
         local effDeps = #group.dependencies
         local effMissingInputs = partial and effDeps or group.missingInputs
         local effMissingQty = partial and group.oneBatchMissingQty or group.fullMissingQty
+        local groupRoleMatch = stationRoleMatch(state, group.choice.station)
         local isBetter = rank < preferredRank
             or (rank == preferredRank and (
                 (not preferredAccessible and group.accessible)
@@ -553,15 +582,20 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
                 or (group.accessible == preferredAccessible and partial == preferredPartial and (
                     effDeps < preferredDeps
                     or (effDeps == preferredDeps and effMissingInputs < preferredMissingInputs)
-                    or (effDeps == preferredDeps and effMissingInputs == preferredMissingInputs and effMissingQty < preferredMissingQty)
+                    or (effDeps == preferredDeps and effMissingInputs == preferredMissingInputs and (
+                        effMissingQty < preferredMissingQty
+                        or (effMissingQty == preferredMissingQty and groupRoleMatch > preferredRoleMatch)
+                    ))
                 ))
             ))
         if isBetter then
             dependencies, preferredRank, preferredPartial, preferredAccessible = {}, rank, partial, group.accessible
-            preferredDeps, preferredMissingInputs, preferredMissingQty = effDeps, effMissingInputs, effMissingQty
+            preferredDeps, preferredMissingInputs, preferredMissingQty, preferredRoleMatch =
+                effDeps, effMissingInputs, effMissingQty, groupRoleMatch
         end
         if rank == preferredRank and rank < 4 and partial == preferredPartial and group.accessible == preferredAccessible
-            and effDeps == preferredDeps and effMissingInputs == preferredMissingInputs and effMissingQty == preferredMissingQty then
+            and effDeps == preferredDeps and effMissingInputs == preferredMissingInputs
+            and effMissingQty == preferredMissingQty and groupRoleMatch == preferredRoleMatch then
             local depRoute = route
             if requiredRoute then
                 depRoute = {}
@@ -604,7 +638,7 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
                 if wcRank < 3 then
                     if wc.accessible then
                         if depth == 1 then
-                            local wcBatches = math.min(state.maxBatch, math.ceil(needed / wc.choice.recipe.count))
+                            local wcBatches = M.clampBatches(needed, wc.choice.recipe.count, state.maxBatch, goalMeta)
                             state.lastPlanReserve = collectChoiceReserve(state, wc.choice, wcBatches)
                         end
                         visiting[item] = nil
@@ -916,9 +950,10 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
             end
             local pending = campPendingForItem(snapshot, goal.campId, goal.itemId)
             local needed = goal.target - current - pending
+            local hyst = goal.hysteresisPct ~= nil and goal.hysteresisPct or defaultHyst
+            local resumeThreshold = hyst > 0 and (goal.target - math.max(1, math.ceil(goal.target * hyst / 100))) or (goal.target - 1)
             local active = needed > 0
             if active and not (runtime and runtime.met) then
-                local hyst = goal.hysteresisPct ~= nil and goal.hysteresisPct or defaultHyst
                 local triggerGap = hyst > 0 and math.ceil(goal.target * hyst / 100) or 1
                 active = pending > 0 or (snapshot.awaiting and snapshot.awaiting[goal.itemId]) or needed >= triggerGap
             end
@@ -930,6 +965,10 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                     campId = goal.campId,
                     item = goal.itemId,
                     needed = needed,
+                    current = current,
+                    pending = pending,
+                    sustained = goal.batchCount == nil,
+                    resumeThreshold = resumeThreshold,
                     priority = goal.priority,
                     fraction = score,
                     overdue = skipped >= readySkipLimit and skipped or 0,
@@ -947,6 +986,16 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                         goalId = goal.id,
                         targetCamp = goal.campId,
                         suitability = stall.suitability,
+                    }
+                elseif current < goal.target and needed <= 0 then
+                    goalDiags[goal.id] = {
+                        code = "queue",
+                        phase = "queue",
+                        message = "在产/待搬库存已覆盖目标，防超产等待入库",
+                        item = goal.itemId,
+                        goal = goal.itemId,
+                        goalId = goal.id,
+                        targetCamp = goal.campId,
                     }
                 else
                     goalDiags[goal.id] = nil
@@ -1041,7 +1090,13 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                 if chosenAction and state.budget < 64 then
                     state.budget = 64
                 end
-                entryAction, blocked = planItem(state, entry.item, remainingNeeded, preferredCamp, 1, {})
+                local goalMeta = {
+                    sustained = entry.sustained,
+                    current = entry.current,
+                    pending = entry.pending + transferableSurplus + incomingSurplus,
+                    resumeThreshold = entry.resumeThreshold,
+                }
+                entryAction, blocked = planItem(state, entry.item, remainingNeeded, preferredCamp, 1, {}, nil, nil, goalMeta)
             elseif incomingSurplus > 0 then
                 blocked = block("queue", "等待异地在产物品入库后调拨", entry.item, entry.campId)
             end
@@ -1130,10 +1185,13 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                     suitability = diag.suitability,
                     phase = diag.phase,
                 }
+                if diag.code == "covered" and entry.sustained and entry.current > entry.resumeThreshold and runtime and runtime.met then
+                    runtime.met[entry.id] = true
+                end
                 if goalDiags then
                     goalDiags[entry.id] = entryDiag
                 end
-                if not reason then
+                if not reason and diag.code ~= "covered" then
                     reason = entryDiag
                 end
             elseif goalDiags then
@@ -1171,6 +1229,13 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                         targetCamp = goal.campId,
                         suitability = stall.suitability,
                     }
+                end
+                local pending = campPendingForItem(snapshot, goal.campId, goal.itemId)
+                if current + pending >= goal.target then
+                    local diag = block("queue", "在产/待搬库存已覆盖目标，防超产等待入库", goal.itemId,
+                        goal.campId ~= "*" and goal.campId or nil)
+                    diag.phase = "queue"
+                    return nil, diag
                 end
                 return nil, block("queue", "剩余缺口已有排队或待搬产物", goal.itemId, goal.campId ~= "*" and goal.campId or nil)
             end

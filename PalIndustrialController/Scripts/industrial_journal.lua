@@ -107,7 +107,7 @@ function M.observe(record, snapshot, now)
         record.manual = true
         return "topology"
     end
-    local station = snapshot.stationIds[record.first]
+    local station = snapshot.stationIds and snapshot.stationIds[record.first]
     local outstanding = 0
     local progressed = false
     if station and station.camp == record.second then
@@ -119,6 +119,9 @@ function M.observe(record, snapshot, now)
     end
     local received = math.max(0, (camp.stock[record.item] or 0) - record.baseline)
     if station and station.camp == record.second and station.idle and record.seen and received >= record.count then
+        return "received", 0
+    end
+    if station == nil and record.seen == true and camp ~= nil and camp.storageKey == record.storageKey and received >= record.count then
         return "received", 0
     end
     if outstanding == 0 then

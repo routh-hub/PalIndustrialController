@@ -36,6 +36,125 @@ function M.addTransfer(history, event)
     history[#history + 1] = event
 end
 
+function M.addSelfHealEvent(logList, event, maxEntries)
+    if type(logList) ~= "table" or type(event) ~= "table" then return nil end
+    local limit = math.max(1, math.floor(tonumber(maxEntries) or 30))
+    local entry = {
+        at = event.at,
+        kind = event.kind,
+        camp = event.camp,
+        station = event.station,
+        item = event.item,
+        pal = event.pal,
+        outcome = event.outcome,
+        detail = event.detail,
+    }
+    logList[#logList + 1] = entry
+    while #logList > limit do
+        table.remove(logList, 1)
+    end
+    return entry
+end
+
+local function selfHealKindLabel(kind, en)
+    if kind == "pal_rescue" or kind == "stuck_pal" or kind == "respawn_pal" then
+        return en and "Pal rescue" or "帕鲁脱困"
+    elseif kind == "stall_redispatch" or kind == "pal_reassign" or kind == "reassign_pal" or kind == "pal_rotate" or kind == "san_rotate" then
+        return en and "Stall re-dispatch" or "卡单重派"
+    elseif kind == "power_emergency" then
+        return en and "Power emergency" or "紧急供电"
+    elseif kind == "chest_probe" or kind == "collect_output" or kind == "collect" or kind == "clear_output" then
+        return en and "Output collect" or "成品回收"
+    elseif kind == "station_failover" or kind == "reroute" or kind == "transfer_reroute" then
+        return en and "Station failover" or "设备切换"
+    elseif kind == "retry_order" or kind == "order_retry" or kind == "retry" then
+        return en and "Order retry" or "重投订单"
+    elseif kind == "cancel_order" or kind == "order_cancel" then
+        return en and "Order cancel" or "取消异常单"
+    elseif type(kind) == "string" and kind ~= "" then
+        return kind
+    end
+    return en and "Self-heal" or "自愈"
+end
+
+local function selfHealOutcomeLabel(outcome, en)
+    if outcome == "ok" or outcome == "success" or outcome == "recovered" or outcome == true then
+        return en and "ok" or "成功"
+    elseif outcome == "escalated" then
+        return en and "escalated" or "已升级人工"
+    elseif outcome == "failed" or outcome == "error" or outcome == false then
+        return en and "failed" or "失败"
+    elseif outcome == "skipped" or outcome == "cooldown" then
+        return en and "skipped" or "跳过"
+    elseif type(outcome) == "string" and outcome ~= "" then
+        return outcome
+    end
+    return nil
+end
+
+local function selfHealDetailLabel(detail, en)
+    if detail == "released_stalled_worker" then
+        return en and "released stalled Pal" or "已释放卡顿帕鲁并重派"
+    elseif detail == "cleared_backoff_retry" then
+        return en and "cleared backoff for retry" or "已清退避等待重派"
+    elseif detail == "max_stall_retries_reached" then
+        return en and "max retries reached" or "达最大重试次数，请检查路径或帕鲁"
+    elseif detail == "dispatched_power_pal" then
+        return en and "dispatched Electricity Pal" or "已紧急派遣发电帕鲁"
+    elseif detail == "reallocated_to_power" then
+        return en and "reallocated Pal to generator" or "已紧急调配帕鲁供电"
+    elseif detail == "chest_space_available" then
+        return en and "chest space recovered" or "箱格恢复并完成入箱"
+    elseif detail == "fallback_compatible_station" then
+        return en and "rerouted to alternate station" or "已切至备用空闲设备"
+    elseif detail == "station_missing" then
+        return en and "station missing, awaiting review" or "原设备缺失，转人工核验"
+    end
+    return detail
+end
+
+function M.recentSelfHealSummary(logList, filter, maxItems, lang)
+    if type(logList) ~= "table" or #logList == 0 then return nil end
+    local limit = math.max(1, math.floor(tonumber(maxItems) or 2))
+    local en = (lang == "en-US")
+    local fItem = type(filter) == "table" and filter.item or nil
+    local fStation = type(filter) == "table" and filter.station or nil
+    local fCamp = type(filter) == "table" and filter.camp or nil
+    if fItem == "" then fItem = nil end
+    if fStation == "" then fStation = nil end
+    if fCamp == "" then fCamp = nil end
+
+    local collected = {}
+    for i = #logList, 1, -1 do
+        local ev = logList[i]
+        if type(ev) == "table" then
+            local match = true
+            if fItem ~= nil and ev.item ~= fItem then match = false end
+            if match and fStation ~= nil and ev.station ~= fStation then match = false end
+            if match and fCamp ~= nil and ev.camp ~= fCamp then match = false end
+            if match then
+                local text = selfHealKindLabel(ev.kind, en)
+                if type(ev.pal) == "string" and ev.pal ~= "" then
+                    text = text .. (en and (" (%s)"):format(ev.pal) or ("（%s）"):format(ev.pal))
+                end
+                local outcomeText = selfHealOutcomeLabel(ev.outcome, en)
+                if outcomeText then
+                    text = text .. (en and (" [%s]"):format(outcomeText) or ("[%s]"):format(outcomeText))
+                end
+                if type(ev.detail) == "string" and ev.detail ~= "" then
+                    text = text .. (en and ": " or "：") .. selfHealDetailLabel(ev.detail, en)
+                elseif type(ev.item) == "string" and ev.item ~= "" and fItem == nil then
+                    text = text .. (en and ": " or "：") .. ev.item
+                end
+                collected[#collected + 1] = text
+                if #collected >= limit then break end
+            end
+        end
+    end
+    if #collected == 0 then return nil end
+    return table.concat(collected, en and "; " or "；")
+end
+
 function M.goalConsole(snapshot, goalRows, state)
     state = state or {}
     local lang = state.lang or "zh-CN"
@@ -45,7 +164,7 @@ function M.goalConsole(snapshot, goalRows, state)
         if type(raw) == "table" then
             local entry = {}
             for k, v in pairs(raw) do entry[k] = v end
-            local isBatch = (entry.isBatch == true) or (entry.baseStock ~= nil and entry.batchCount ~= nil)
+            local isBatch = (entry.mode ~= "maintain") and ((entry.isBatch == true) or (entry.baseStock ~= nil and entry.batchCount ~= nil))
             if isBatch then
                 entry.isBatch = true
                 local baseStock = tonumber(entry.baseStock) or 0
@@ -148,6 +267,7 @@ function M.goalConsole(snapshot, goalRows, state)
 
     return {
         heading = i18n.t(lang, "goal_console_title"),
+        goalMode = (state and state.goalMode == "maintain") and "maintain" or "batch",
         automation = state.automation == true,
         blocked = state.blocked,
         status = state.status or (state.blocked and "blocked" or (snapshot and snapshot.incomplete and "syncing" or (state.automation and "running" or "paused"))),

@@ -14,7 +14,7 @@ local recipeEligibilityCache = { at = 0, byPlayer = nil, map = {}, availSig = ni
 local stationRecipesCache = { at = 0, byPlayer = nil, byStation = {} }
 local expeditionMissionsCache = { at = 0, byCamp = {} }
 local recipeCatalogRetryTtlSec = 60
-local recipeEligibilityTtlSec = 300
+local recipeEligibilityTtlSec = 600
 local expeditionMissionsTtlSec = 180
 local playerCache = nil
 
@@ -1129,6 +1129,66 @@ local function readRanches(context, camps, snapshot)
     table.sort(snapshot.ranches, function(a, b) return a.id < b.id end)
 end
 
+-- Reads registered Power Generators (PalMapObjectGenerateEnergyModel).
+-- Verified in CXXHeaderDump/Pal.hpp:27414-27440 (GetStoredEnergyAmount, GetMaxEnergyStorage,
+-- StoredEnergyAmount, MaxEnergyStorage).
+local function readGenerators(context, camps, snapshot, omitModel)
+    snapshot.generators = snapshot.generators or {}
+    local okList, models = pcall(callFindAllOf, "PalMapObjectGenerateEnergyModel")
+    if not okList or type(models) ~= "table" then return end
+    local seen = {}
+    for i = 1, #snapshot.generators do
+        local g = snapshot.generators[i]
+        if g and g.id then seen[g.id] = true end
+    end
+    for _, model in ipairs(models) do
+        local okReg, camp, id, parent = pcall(registeredCamp, context, model, camps)
+        if okReg and camp and id and not seen[id] then
+            seen[id] = true
+            local storedEnergy, maxEnergy = nil, nil
+            pcall(function()
+                local v = nil
+                if model.GetStoredEnergyAmount then
+                    v = model:GetStoredEnergyAmount()
+                end
+                if type(v) ~= "number" then v = model.StoredEnergyAmount end
+                if type(v) == "number" and v == v then storedEnergy = v end
+            end)
+            pcall(function()
+                local v = nil
+                if model.GetMaxEnergyStorage then
+                    v = model:GetMaxEnergyStorage()
+                end
+                if type(v) ~= "number" then v = model.MaxEnergyStorage end
+                if type(v) == "number" and v == v then maxEnergy = v end
+            end)
+            local energyRatio = nil
+            if type(storedEnergy) == "number" and type(maxEnergy) == "number" and maxEnergy > 0 then
+                energyRatio = math.max(0, math.min(1, storedEnergy / maxEnergy))
+            end
+            local generator = {
+                id = id,
+                camp = camp.id,
+                campGuid = camp.guid,
+                kind = "generator",
+                storedEnergy = storedEnergy,
+                maxEnergy = maxEnergy,
+                energyRatio = energyRatio,
+                workSuitability = 4, -- EPalWorkSuitability::GenerateElectricity
+                assignedWorkers = 0,
+                maxWorkers = 0,
+                model = (not omitModel) and model or nil,
+            }
+            readStationRuntime(model, parent, generator)
+            generator.workSuitability = 4
+            generator.assignedWorkers = generator.assignedWorkers or 0
+            generator.maxWorkers = generator.maxWorkers or 0
+            snapshot.generators[#snapshot.generators + 1] = generator
+        end
+    end
+    table.sort(snapshot.generators, function(a, b) return a.id < b.id end)
+end
+
 -- Lightweight expedition station scan (PalMapObjectCharacterTeamMissionModel).
 -- Avoids calling GetSelectableMissionInfos(out) on every refresh to prevent UE4SS TArray<UStruct> GC churn & lag.
 -- Detailed UIModel + missions list are resolved lazily only when actually dispatching an expedition.
@@ -1399,7 +1459,7 @@ local function newEmptySnapshot()
     }
     local snapshot = {
         camps = {}, campById = {}, stock = {}, storage = {}, stations = {}, stationIds = {},
-        gatherers = {}, ranches = {}, expeditions = {}, recipes = {}, chests = 0,
+        gatherers = {}, ranches = {}, generators = {}, expeditions = {}, recipes = {}, chests = 0,
         queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {}, manualReview = {},
         timings = timings,
     }
@@ -1459,6 +1519,7 @@ function M.snapshot(context)
     readGatherers(context, camps, snapshot, false)
     readFarms(context, camps, snapshot)
     readRanches(context, camps, snapshot)
+    readGenerators(context, camps, snapshot, false)
     timings.gatherersMs = math.max(0, (os.clock() - tGath) * 1000)
     local tExp = os.clock()
     readExpeditions(context, camps, snapshot, false)
@@ -1888,6 +1949,7 @@ function M.createPreviewStepper(context)
                 readGatherers(liveContext, camps, snapshot, true)
                 readFarms(liveContext, camps, snapshot)
                 readRanches(liveContext, camps, snapshot)
+                readGenerators(liveContext, camps, snapshot, true)
                 timings.gatherersMs = math.max(0, (os.clock() - t0) * 1000)
                 phase = "expeditions"
                 if (os.clock() - sliceStart) >= budgetSec then return false, nil end

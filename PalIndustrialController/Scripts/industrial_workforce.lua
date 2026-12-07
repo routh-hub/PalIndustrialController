@@ -17,6 +17,22 @@ M.suitabilityNames = {
     [13] = "牧场",
 }
 
+M.suitabilityNamesEn = {
+    [1] = "Kindling",
+    [2] = "Watering",
+    [3] = "Planting",
+    [4] = "Generating Electricity",
+    [5] = "Handiwork",
+    [6] = "Gathering",
+    [7] = "Lumbering",
+    [8] = "Mining",
+    [9] = "Oil Extraction",
+    [10] = "Medicine Production",
+    [11] = "Cooling",
+    [12] = "Transporting",
+    [13] = "Farming",
+}
+
 -- Verified against CXXHeaderDump/Pal_enums.hpp (EPalBaseCampWorkerSickType)
 M.sickNames = {
     [0] = "健康",
@@ -249,6 +265,490 @@ function M.campSuitabilityPower(workforce)
         power[campId] = campPower
     end
     return power
+end
+
+local validExplicitCampRoles = {
+    mining = true,
+    smelting = true,
+    manufacturing = true,
+    farming = true,
+}
+
+local function isFacilityOperational(fac, disabledStations)
+    if type(fac) ~= "table" then return false end
+    if fac.disabled == true or fac.bDisposed == true or fac.isWorkable == false then
+        return false
+    end
+    if disabledStations and fac.id and disabledStations[fac.id] then
+        return false
+    end
+    return true
+end
+
+-- Infers specialization roles ("general"|"mining"|"smelting"|"manufacturing"|"farming")
+-- for each camp in snapshot.camps, preserving explicit non-"general" roles.
+function M.inferCampRoles(snapshot, workforce, explicitRoles, disabledStationsArg)
+    local roles = {}
+    local details = {}
+    if type(snapshot) ~= "table" or type(snapshot.camps) ~= "table" then
+        return roles, details
+    end
+
+    explicitRoles = type(explicitRoles) == "table" and explicitRoles or nil
+    local disabledStations = type(disabledStationsArg) == "table" and disabledStationsArg
+        or (type(snapshot.disabledStations) == "table" and snapshot.disabledStations or nil)
+    local scoresByCamp = {}
+    local campOrder = {}
+
+    for _, camp in ipairs(snapshot.camps) do
+        local campId = type(camp) == "table" and camp.id or (type(camp) == "string" and camp or nil)
+        if campId and not scoresByCamp[campId] then
+            scoresByCamp[campId] = { mining = 0, smelting = 0, manufacturing = 0, farming = 0 }
+            campOrder[#campOrder + 1] = campId
+        end
+    end
+
+    -- 1. Score operational non-disabled facilities
+    for _, st in ipairs(snapshot.stations or {}) do
+        local sc = st and st.camp and scoresByCamp[st.camp]
+        if sc and isFacilityOperational(st, disabledStations) then
+            local suit = st.workSuitability
+            if suit == 1 then
+                sc.smelting = sc.smelting + 300
+            elseif suit == 5 then
+                sc.manufacturing = sc.manufacturing + 300
+            elseif suit == 10 then
+                sc.manufacturing = sc.manufacturing + 150
+            elseif suit == 2 then
+                sc.farming = sc.farming + 150
+            end
+        end
+    end
+
+    local countedFarmIds = {}
+    for _, g in ipairs(snapshot.gatherers or {}) do
+        local sc = g and g.camp and scoresByCamp[g.camp]
+        if sc and isFacilityOperational(g, disabledStations) then
+            if g.kind == "farm" then
+                if g.id then countedFarmIds[g.id] = true end
+                sc.farming = sc.farming + 300
+            else
+                local suit = g.workSuitability
+                if suit == 7 or suit == 8 or suit == 9 then
+                    sc.mining = sc.mining + 300
+                end
+            end
+        end
+    end
+
+    for _, f in ipairs(snapshot.farms or {}) do
+        local sc = f and f.camp and scoresByCamp[f.camp]
+        if sc and isFacilityOperational(f, disabledStations) and not (f.id and countedFarmIds[f.id]) then
+            if f.id then countedFarmIds[f.id] = true end
+            sc.farming = sc.farming + 300
+        end
+    end
+
+    for _, r in ipairs(snapshot.ranches or {}) do
+        local sc = r and r.camp and scoresByCamp[r.camp]
+        if sc and isFacilityOperational(r, disabledStations) then
+            sc.farming = sc.farming + 300
+        end
+    end
+
+    -- 2. Add 0.5x live Pal suitability power per camp
+    local powerByCamp = M.campSuitabilityPower(workforce)
+    for _, campId in ipairs(campOrder) do
+        local cp = powerByCamp[campId]
+        local sc = scoresByCamp[campId]
+        if type(cp) == "table" then
+            sc.smelting = sc.smelting + 0.5 * (cp[1] or 0)
+            sc.manufacturing = sc.manufacturing + 0.5 * ((cp[5] or 0) + (cp[10] or 0))
+            sc.mining = sc.mining + 0.5 * ((cp[7] or 0) + (cp[8] or 0) + (cp[9] or 0))
+            sc.farming = sc.farming + 0.5 * ((cp[2] or 0) + (cp[3] or 0) + (cp[6] or 0) + (cp[13] or 0))
+        end
+    end
+
+    -- 3. Resolve explicit overrides or pick highest qualifying role
+    for _, campId in ipairs(campOrder) do
+        local sc = scoresByCamp[campId]
+        local explicit = explicitRoles and explicitRoles[campId]
+        local role = "general"
+        local source = "inferred"
+        if type(explicit) == "string" and validExplicitCampRoles[explicit] then
+            role = explicit
+            source = "explicit"
+        else
+            local ranked = {
+                { role = "manufacturing", score = sc.manufacturing, prio = 1 },
+                { role = "smelting", score = sc.smelting, prio = 2 },
+                { role = "mining", score = sc.mining, prio = 3 },
+                { role = "farming", score = sc.farming, prio = 4 },
+            }
+            table.sort(ranked, function(a, b)
+                if a.score ~= b.score then return a.score > b.score end
+                return a.prio < b.prio
+            end)
+            local top = ranked[1]
+            local second = ranked[2]
+            if top.score >= 300 and (second.score == 0 or top.score >= second.score * 1.15) then
+                role = top.role
+            end
+        end
+        roles[campId] = role
+        details[campId] = {
+            role = role,
+            source = source,
+            scores = {
+                mining = sc.mining,
+                smelting = sc.smelting,
+                manufacturing = sc.manufacturing,
+                farming = sc.farming,
+            },
+        }
+    end
+
+    return roles, details
+end
+
+local ranchSpeciesZhNames = {
+    CowPal = "波霸牛",
+    ChickenPal = "皮皮鸡",
+    BeeKnight = "骑士蜂",
+    CuteButterfly = "幻悦蝶",
+    SheepBall = "棉悠悠",
+    Alpaca = "美露帕",
+    WoolFox = "玉藻狐",
+    SweetsSheep = "棉花糖",
+    BerryGoat = "灌木羊",
+    Kelpie = "水灵儿",
+    Kelpie_Fire = "火灵儿",
+    LazyCatfish = "趴趴鲶",
+    LavaGirl = "融焰娘",
+    WhiteMoth = "冰丝特",
+    GhostBeast = "噬魂兽",
+    GhostCandle = "冥灯鬼",
+}
+
+local function collectOwnedSpecies(workforce)
+    local owned = {}
+    if type(workforce) ~= "table" then return owned end
+    local function mark(cid)
+        if type(cid) ~= "string" or cid == "" then return end
+        owned[cid] = true
+        owned[cid:lower()] = true
+        local stripped = stripSpeciesPrefix(cid)
+        owned[stripped] = true
+        owned[stripped:lower()] = true
+    end
+    if type(workforce.ownedSpecies) == "table" then
+        for cid, cnt in pairs(workforce.ownedSpecies) do
+            if cnt and cnt ~= false and cnt ~= 0 then mark(cid) end
+        end
+    end
+    local function scanList(list)
+        if type(list) ~= "table" then return end
+        for _, pal in pairs(list) do
+            if type(pal) == "table" then
+                mark(pal.characterId or pal.id)
+            elseif type(pal) == "string" then
+                mark(pal)
+            end
+        end
+    end
+    if type(workforce.camps) == "table" then
+        for _, workers in pairs(workforce.camps) do
+            scanList(workers)
+        end
+    end
+    scanList(workforce.workers)
+    scanList(workforce.boxPals)
+    scanList(workforce.palbox)
+    return owned
+end
+
+local function isSpeciesOwned(owned, speciesId)
+    if type(speciesId) ~= "string" or speciesId == "" then return false end
+    return owned[speciesId] == true or owned[speciesId:lower()] == true
+end
+
+local function workersForCamp(workforce, campId)
+    local list = {}
+    if type(workforce) ~= "table" then return list end
+    if type(workforce.camps) == "table" then
+        if campId ~= nil then
+            if type(workforce.camps[campId]) == "table" then
+                return workforce.camps[campId]
+            end
+        else
+            local keys = {}
+            for k in pairs(workforce.camps) do keys[#keys + 1] = k end
+            table.sort(keys)
+            for _, k in ipairs(keys) do
+                for _, pal in ipairs(workforce.camps[k] or {}) do
+                    list[#list + 1] = pal
+                end
+            end
+            if #list > 0 then return list end
+        end
+    end
+    if type(workforce.workers) == "table" then
+        for _, pal in ipairs(workforce.workers) do
+            if type(pal) == "table" and (campId == nil or pal.camp == campId) then
+                list[#list + 1] = pal
+            end
+        end
+    end
+    return list
+end
+
+local function topCatalogSpeciesForSuit(suitId, owned, en, limit)
+    limit = limit or 2
+    local matches = {}
+    for _, sp in ipairs(M.baselineCatalog()) do
+        local rank = sp.suits and sp.suits[suitId]
+        if type(rank) == "number" and rank > 0 then
+            matches[#matches + 1] = {
+                id = sp.id,
+                name = sp.name,
+                rank = rank,
+                tier = sp.tier or 9,
+                owned = isSpeciesOwned(owned, sp.id),
+            }
+        end
+    end
+    if #matches == 0 then return {}, 0 end
+    table.sort(matches, function(a, b)
+        if a.rank ~= b.rank then return a.rank > b.rank end
+        if a.owned ~= b.owned then return a.owned end
+        if a.tier ~= b.tier then return a.tier < b.tier end
+        return a.id < b.id
+    end)
+
+    local picked = {}
+    local hasOwned = false
+    for i = 1, math.min(limit, #matches) do
+        picked[i] = matches[i]
+        if matches[i].owned then hasOwned = true end
+    end
+    if not hasOwned and #picked == limit then
+        for i = limit + 1, #matches do
+            if matches[i].owned then
+                picked[limit] = matches[i]
+                break
+            end
+        end
+    end
+
+    local labels = {}
+    for _, sp in ipairs(picked) do
+        local base = en and sp.id or (sp.name or sp.id)
+        local tag = sp.owned and (en and " (owned)" or "(已拥有)") or ""
+        labels[#labels + 1] = ("%s Lv.%d%s"):format(base, sp.rank, tag)
+    end
+    return labels, matches[1].rank
+end
+
+local function ranchSpeciesForItem(itemId)
+    local out = {}
+    if type(itemId) ~= "string" or itemId == "" then return out end
+    local lower = itemId:lower()
+    local keys = {}
+    for k in pairs(M.ranchDrops) do keys[#keys + 1] = k end
+    table.sort(keys)
+    for _, spId in ipairs(keys) do
+        local drops = M.ranchDrops[spId]
+        if type(drops) == "table" then
+            for _, d in ipairs(drops) do
+                if d == itemId or (type(d) == "string" and d:lower() == lower) then
+                    out[#out + 1] = spId
+                    break
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- Builds up to 2 concise capacity/build recommendations for a diagnostic context.
+-- ctx = { code, itemId, campId, suitId, lang }
+function M.buildCapacityRecommendations(snapshot, workforce, ctx)
+    ctx = type(ctx) == "table" and ctx or {}
+    local en = (ctx.lang == "en-US")
+    local lines = {}
+    local seenLine = {}
+
+    local function addLine(s)
+        if type(s) == "string" and s ~= "" and #lines < 2 and not seenLine[s] then
+            seenLine[s] = true
+            lines[#lines + 1] = s
+        end
+    end
+
+    local owned = collectOwnedSpecies(workforce)
+    local workers = workersForCamp(workforce, ctx.campId)
+    local recommendedSuit4Pal = false
+
+    -- 1. Ranch drop reverse lookup
+    if type(ctx.itemId) == "string" and ctx.itemId ~= "" then
+        local ranchSpecies = ranchSpeciesForItem(ctx.itemId)
+        if #ranchSpecies > 0 then
+            table.sort(ranchSpecies, function(a, b)
+                local oa, ob = isSpeciesOwned(owned, a), isSpeciesOwned(owned, b)
+                if oa ~= ob then return oa end
+                return a < b
+            end)
+            local formatted = {}
+            for i = 1, math.min(2, #ranchSpecies) do
+                local spId = ranchSpecies[i]
+                local base = en and spId or (ranchSpeciesZhNames[spId] or spId)
+                local tag = isSpeciesOwned(owned, spId) and (en and " (owned)" or "(已拥有)") or ""
+                formatted[#formatted + 1] = base .. tag
+            end
+            local hasRanchInCamp = false
+            if type(snapshot) == "table" and type(snapshot.ranches) == "table" then
+                for _, r in ipairs(snapshot.ranches) do
+                    if type(r) == "table" and (ctx.campId == nil or r.camp == ctx.campId) then
+                        hasRanchInCamp = true
+                        break
+                    end
+                end
+            end
+            local spText = table.concat(formatted, ", ")
+            local itemDisp = (type(ctx.itemLabel) == "string" and ctx.itemLabel ~= "") and ctx.itemLabel or ctx.itemId
+            if hasRanchInCamp then
+                addLine(en
+                    and ("Assign %s to a Ranch to produce %s"):format(spText, itemDisp)
+                    or ("建议将 %s 派驻牧场产出 %s"):format(spText, itemDisp))
+            else
+                addLine(en
+                    and ("Build a Ranch and assign %s to produce %s"):format(spText, itemDisp)
+                    or ("建议建造牧场并派遣 %s 产出 %s"):format(spText, itemDisp))
+            end
+        end
+    end
+
+    -- 2. Power / Generator check
+    if #lines < 2 and (ctx.code == "energy" or ctx.suitId == 4) then
+        local built, assigned = 0, 0
+        if type(snapshot) == "table" and type(snapshot.generators) == "table" then
+            for _, g in ipairs(snapshot.generators) do
+                if type(g) == "table" and (ctx.campId == nil or g.camp == ctx.campId) then
+                    built = built + 1
+                    assigned = assigned + (g.assignedWorkers or 0)
+                end
+            end
+        end
+        if built == 0 then
+            addLine(en
+                and "No Power Generator built in this base; build a Power Generator and assign an Electricity Pal"
+                or "该据点尚未建造发电机，建议建造发电机并补充发电帕鲁")
+        elseif assigned == 0 then
+            local recs = topCatalogSpeciesForSuit(4, owned, en, 2)
+            local spText = table.concat(recs, ", ")
+            recommendedSuit4Pal = true
+            addLine(en
+                and ("Power Generator has 0 workers; add/assign an Electricity Pal (%s)"):format(spText)
+                or ("发电机暂无发电帕鲁值守，建议补充或派遣发电帕鲁（%s）"):format(spText))
+        elseif ctx.code == "energy" then
+            local recs = topCatalogSpeciesForSuit(4, owned, en, 2)
+            local spText = table.concat(recs, ", ")
+            recommendedSuit4Pal = true
+            addLine(en
+                and ("Power capacity is overloaded; build another Power Generator or upgrade Electricity Pal (%s)"):format(spText)
+                or ("供电负荷偏高，建议增建发电机或提升发电帕鲁等级（%s）"):format(spText))
+        end
+    end
+
+    -- 3. Delivery stall check
+    if #lines < 2 and ctx.code == "delivery_stall" then
+        local camp = nil
+        if type(snapshot) == "table" then
+            if type(snapshot.campById) == "table" and ctx.campId then
+                camp = snapshot.campById[ctx.campId]
+            elseif type(snapshot.camps) == "table" and ctx.campId then
+                for _, c in ipairs(snapshot.camps) do
+                    if type(c) == "table" and c.id == ctx.campId then
+                        camp = c
+                        break
+                    end
+                end
+            end
+        end
+        local chestCount = camp and camp.chestCount or nil
+        local transportCount = 0
+        for _, pal in ipairs(workers) do
+            local rank = pal.suitabilities and pal.suitabilities[12] or 0
+            if rank > 0 and not (pal.disabled and pal.disabled[12]) and not isPalUnhealthy(pal) then
+                transportCount = transportCount + 1
+            end
+        end
+        local recs = topCatalogSpeciesForSuit(12, owned, en, 2)
+        local spText = table.concat(recs, ", ")
+        if chestCount ~= nil and chestCount <= 0 then
+            addLine(en
+                and "No storage chests in this base; build storage chests so Transport Pals can clear output"
+                or "该据点缺少储物箱，建议建造储物箱以便搬运帕鲁清运成品")
+        elseif transportCount == 0 then
+            addLine(en
+                and ("No active Transport Pal; add chest space or deploy Transport Pal (%s)"):format(spText)
+                or ("该据点缺少搬运帕鲁，建议扩充箱位或补充搬运帕鲁（%s）"):format(spText))
+        else
+            addLine(en
+                and ("Output delivery stalled; add storage chest space or extra Transport Pals (%s)"):format(spText)
+                or ("成品搬运受阻，建议增加可用储物箱或补充搬运帕鲁（%s）"):format(spText))
+        end
+    end
+
+    -- 4. Suitability workforce check (1..13)
+    local suitId = ctx.suitId
+    if #lines < 2 and type(suitId) == "number" and suitId >= 1 and suitId <= 13 then
+        local suitName = en
+            and (M.suitabilityNamesEn[suitId] or ("Suitability " .. tostring(suitId)))
+            or (M.suitabilityNames[suitId] or ("适应性" .. tostring(suitId)))
+        local disabledCount = 0
+        local enabledCount = 0
+        local maxEnabledRank = 0
+        for _, pal in ipairs(workers) do
+            local rank = pal.suitabilities and pal.suitabilities[suitId] or 0
+            if pal.disabled and pal.disabled[suitId] == true then
+                disabledCount = disabledCount + 1
+            elseif rank > 0 then
+                enabledCount = enabledCount + 1
+                if rank > maxEnabledRank then
+                    maxEnabledRank = rank
+                end
+            end
+        end
+        if disabledCount > 0 then
+            addLine(en
+                and ("%d Pal(s) in this base have %s disabled; re-enable it in the Monitoring Stand"):format(disabledCount, suitName)
+                or ("据点内有 %d 只帕鲁被禁用了「%s」，请在监控台重新开启"):format(disabledCount, suitName))
+        elseif not (suitId == 4 and recommendedSuit4Pal) then
+            local recs, topRank = topCatalogSpeciesForSuit(suitId, owned, en, 2)
+            local spText = table.concat(recs, ", ")
+            if enabledCount == 0 then
+                if #recs > 0 then
+                    addLine(en
+                        and ("No %s Pal in this base; recommended: %s"):format(suitName, spText)
+                        or ("据点缺少「%s」帕鲁，推荐补充：%s"):format(suitName, spText))
+                else
+                    addLine(en
+                        and ("No %s Pal available in this base"):format(suitName)
+                        or ("据点缺少「%s」帕鲁"):format(suitName))
+                end
+            elseif maxEnabledRank <= 1 and #recs > 0 and topRank > maxEnabledRank then
+                addLine(en
+                    and ("Low-Lv %s workforce (max Lv.%d); recommended upgrades: %s"):format(suitName, maxEnabledRank, spText)
+                    or ("「%s」帕鲁等级偏低（最高 Lv.%d），建议补充：%s"):format(suitName, maxEnabledRank, spText))
+            end
+        end
+    end
+
+    return {
+        lines = lines,
+        summary = lines[1],
+    }
 end
 
 function M.detectConflicts(modsParentDir, extraMods)

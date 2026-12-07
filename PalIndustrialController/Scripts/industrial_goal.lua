@@ -35,6 +35,10 @@ function M.makeId(campId, itemId)
     return M.normalizeCampId(campId) .. ":" .. tostring(itemId)
 end
 
+function M.isSustained(goal)
+    return type(goal) == "table" and goal.batchCount == nil
+end
+
 local function sortGoals(list)
     table.sort(list, function(a, b)
         if a.campId ~= b.campId then return a.campId < b.campId end
@@ -555,6 +559,8 @@ function M.evaluate(snapshot, goalList, runtime, options)
             progress = math.min(1, current / target)
         end
         local need = (state == "met" or runtime.met[id] or batchDone) and 0 or math.max(0, target - current)
+        local netNeed = (state == "met" or (runtime and runtime.met and runtime.met[id]) or batchDone) and 0
+            or math.max(0, target - current - pending)
         local row = {
             id = id,
             campId = campId,
@@ -564,6 +570,8 @@ function M.evaluate(snapshot, goalList, runtime, options)
             current = current,
             pending = pending,
             need = need,
+            netNeed = netNeed,
+            mode = isBatch and "batch" or "maintain",
             progress = progress,
             enabled = enabled,
             priority = goal.priority or 0,

@@ -1408,17 +1408,27 @@ local function drawGoalConsole(ui, data, en)
     -- Zone 1: Minimal Command Bar (x=28..1692, y=84..208, w=1664, h=124)
     ui.card(28, 84, 1664, 124, palette.surface, palette.borderBright)
 
-    -- Row 1 (y=98..140): Search + Explicit Batch Qty label & input + Camp pill + 1-click Set & Run + Pause/Resume
+    -- Row 1 (y=98..140): Search + Mode toggle + Explicit Qty label & input + Camp pill + 1-click Set & Run + Pause/Resume
+    local isMaintainMode = (data.goalMode == "maintain")
     local initialSearch = data.searchDraft ~= nil and data.searchDraft or data.searchQuery or ""
-    ui.searchBox(48, 98, 416, 42, initialSearch,
+    ui.searchBox(48, 98, 340, 42, initialSearch,
         i18n.t(lang, "search_prompt"), data.forceSearchText == true)
-    ui.button(474, 98, 82, 42, palette.buttonPrimary, { action = "goalSearchItem" },
+    ui.button(396, 98, 74, 42, palette.buttonPrimary, { action = "goalSearchItem" },
         i18n.t(lang, "btn_search"), 14, palette.text, palette.borderBright)
 
-    ui.text(572, 107, 102, 24, i18n.t(lang, "goal_qty_label"), 14, palette.muted)
+    ui.button(480, 98, 116, 42,
+        isMaintainMode and palette.tabActive or palette.button,
+        { action = "goalToggleMode" },
+        i18n.t(lang, isMaintainMode and "goal_mode_maintain" or "goal_mode_batch"),
+        14, palette.text,
+        isMaintainMode and palette.borderBright or palette.border)
+
+    ui.text(606, 107, 84, 24,
+        i18n.t(lang, isMaintainMode and "goal_maintain_qty_label" or "goal_qty_label"),
+        13, palette.muted)
     local initialTarget = data.targetDraft ~= nil and data.targetDraft or ""
-    ui.targetBox(678, 98, 118, 42, initialTarget,
-        i18n.t(lang, "goal_qty"), data.forceTargetText == true)
+    ui.targetBox(694, 98, 104, 42, initialTarget,
+        i18n.t(lang, isMaintainMode and "goal_maintain_qty" or "goal_qty"), data.forceTargetText == true)
 
     local campName = tostring(data.campLabel or i18n.t(lang, "goal_camp_any"))
     local campText
@@ -1427,17 +1437,17 @@ local function drawGoalConsole(ui, data, en)
     else
         campText = (en and "Camp: %s >" or "据点：%s >"):format(campName)
     end
-    ui.button(812, 98, 230, 42, palette.button, { action = "goalCycleCamp" },
+    ui.button(810, 98, 220, 42, palette.button, { action = "goalCycleCamp" },
         campText, 14, palette.text, palette.border)
 
-    ui.button(1064, 98, 300, 42, palette.buttonGood, { action = "goalAddAndStart" },
+    ui.button(1046, 98, 300, 42, palette.buttonGood, { action = "goalAddAndStart" },
         i18n.t(lang, "goal_add_run"), 16, palette.text, palette.good)
 
     local autoRunning = data.automation == true
     local autoLabel = autoRunning and i18n.t(lang, "goal_pause_short") or i18n.t(lang, "goal_resume_short")
     local autoFill = autoRunning and palette.button or palette.buttonWarn
     local autoBorder = autoRunning and palette.borderBright or palette.warning
-    ui.button(1384, 98, 288, 42, autoFill, { action = "automation" },
+    ui.button(1362, 98, 310, 42, autoFill, { action = "automation" },
         autoLabel, 15, palette.text, autoBorder)
 
     -- Row 2 (y=154..194): Deduplicated search results (merge selected summary into chip when visible)
@@ -1594,7 +1604,8 @@ local function drawGoalConsole(ui, data, en)
             local isMet = (st == "met")
             local isSyncing = (st == "syncing")
 
-            local isBatch = row.isBatch == true
+            local isBatch = (row.mode ~= "maintain") and (row.isBatch == true)
+            local isMaintain = (row.mode == "maintain") or (row.mode ~= "batch" and not isBatch and row.batchCount == nil)
             local stateKey = isBlocked and "goal_state_blocked"
                 or (isPaused and "goal_state_paused"
                 or (isMet and (isBatch and "goal_state_done" or "goal_state_met")
@@ -1618,8 +1629,15 @@ local function drawGoalConsole(ui, data, en)
                 isBlocked and palette.dangerBorder or (isMet and palette.good or palette.border))
             ui.box(48, ry, 4, 74, toneColor)
 
+            local modeBadgeBorder = isMaintain and palette.accent or palette.border
+            local modeBadgeTone = isMaintain and palette.accent or palette.muted
+            ui.card(66, ry + 11, 52, 22, palette.surface, modeBadgeBorder)
+            ui.text(69, ry + 13, 46, 18,
+                i18n.t(lang, isMaintain and "goal_badge_maintain" or "goal_badge_batch"),
+                11, modeBadgeTone)
+
             local rowItem = row.itemLabel or row.label or tostring(row.item or row.itemId or "")
-            ui.text(66, ry + 9, 292, 26, rowItem, 17, palette.text)
+            ui.text(124, ry + 9, 234, 24, rowItem, 16, palette.text)
 
             local rowCamp = row.campLabel or row.camp or i18n.t(lang, "goal_camp_any")
             ui.text(364, ry + 11, 126, 22, rowCamp, 12, palette.muted)
@@ -1644,14 +1662,18 @@ local function drawGoalConsole(ui, data, en)
                 qtyText = pending > 0 and ("%d / %d (+%d)"):format(cur, tgt, pending) or ("%d / %d"):format(cur, tgt)
                 ratio = tgt > 0 and (cur / tgt) or 0
             end
-            ui.text(642, ry + 10, 222, 24, qtyText, 14, isBlocked and palette.danger or palette.accent)
+            ui.text(642, ry + 9, 222, 24, qtyText, 14, isBlocked and palette.danger or palette.accent)
 
-            drawProgressBar(ui, 66, ry + 50, 668, 8, ratio, barColor)
+            if type(row.etaHint) == "string" and row.etaHint ~= "" then
+                ui.text(66, ry + 35, 668, 16, row.etaHint, 11, palette.muted)
+            end
+
+            drawProgressBar(ui, 66, ry + 54, 668, 8, ratio, barColor)
 
             local highPriority = row.priority == 1
             local priorityKey = highPriority and "goal_priority_high"
                 or (row.priority == -1 and "goal_priority_low" or "goal_priority_normal")
-            ui.button(750, ry + 39, 114, 28, palette.button, { action = "goalCyclePriority", id = row.id },
+            ui.button(750, ry + 40, 114, 26, palette.button, { action = "goalCyclePriority", id = row.id },
                 i18n.t(lang, priorityKey), 12, palette.text, highPriority and palette.borderBright or palette.border)
 
             local toggleLabel = isPaused and (en and "Resume" or "启用") or (en and "Pause" or "暂停")
