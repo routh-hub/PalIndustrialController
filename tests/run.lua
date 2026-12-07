@@ -16573,6 +16573,152 @@ test("P2.4 Main harness E2E: external recipe_changed fail-closed (manual=true, r
     end
 end)
 
+test("Candidate ranking invalidates when stock presence or a gatherer product changes", function()
+    local h = newMainHarness({
+        camps = {
+            { name = "Alpha", stock = { AxZ = 1 } },
+            { name = "Beta", stock = { AxZ = 1, AyZ = 1 } },
+        },
+        recipes = {}, stations = false,
+    })
+    local originalShow = h.panel.show
+    local candidates
+    h.panel.show = function(context, data)
+        if data.content then candidates = data.content.candidates end
+        return originalShow(context, data)
+    end
+    local ok, err = xpcall(function()
+        local alpha = h.world.camps[1]
+        local product = "OldGather"
+        local id = { A = 801, B = 0, C = 0, D = 0 }
+        h.world.gatherers[1] = {
+            _valid = true, _idA = id.A,
+            IsValid = function() return true end,
+            GetBaseCampIdBelongTo = function() return alpha.guid end,
+            GetInstanceId = function() return id end,
+            GetModelInstanceId = function() return id end,
+            GetProductItemId = function()
+                local current = product
+                return { ToString = function() return current end }
+            end,
+        }
+        h.pressKey("F10")
+        h.runAllDelays()
+        equal(candidates[1].id, "AxZ")
+        equal(candidates[1].stock, 1)
+        equal(candidates[3].id, "OldGather")
+
+        h.world.stockByCamp[alpha.hex] = { AyZ = 2 }
+        h.advanceClock(16)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(candidates[1].id, "AyZ")
+        equal(candidates[1].stock, 2)
+
+        product = "NewGather"
+        h.advanceClock(16)
+        h.fireLoop()
+        h.runAllDelays()
+        equal(candidates[3].id, "NewGather")
+    end, debug.traceback)
+    h.panel.show = originalShow
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("ETA re-simulates on the same snapshot when the local-only production scope changes", function()
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 20 } }, { name = "Beta" } },
+        preSeed = function(paths)
+            local config = require("industrial_config")
+            local cfg = config.defaults()
+            cfg.remoteDispatch = false
+            assert(config.write(paths.configPath, cfg))
+            assert(paths.goalMod.write(paths.goalsPath, { { campId = "*", itemId = "Ingot", target = 1 } }))
+        end,
+    })
+    local originalSim = planner.simulateGoal
+    local lastSimSnapshot, lastSimCamp, simCalls
+    simCalls = 0
+    planner.simulateGoal = function(snap, goal, opts)
+        lastSimSnapshot, lastSimCamp = snap, opts.onlyCamp
+        simCalls = simCalls + 1
+        return originalSim(snap, goal, opts)
+    end
+    local ok, err = xpcall(function()
+        h.pressKey("F10")
+        h.runAllDelays()
+        equal(lastSimCamp, h.world.camps[1].hex)
+        local firstSnapshot, firstCalls = lastSimSnapshot, simCalls
+
+        h.clickButtonByText("单次制造")
+        h.runAllDelays()
+        equal(simCalls, firstCalls)
+
+        h.world.currentCampIndex = 2
+        h.clickButtonByText("维持库存")
+        h.runAllDelays()
+        equal(lastSimCamp, h.world.camps[2].hex)
+        equal(lastSimSnapshot, firstSnapshot)
+    end, debug.traceback)
+    planner.simulateGoal = originalSim
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("Gatherer collects a newly missing ingredient before the idle throttle expires", function()
+    local wallTime = 1700450000
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 2 } } },
+        preSeed = function(paths)
+            assert(paths.goalMod.write(paths.goalsPath, { { campId = "*", itemId = "Ingot", target = 1 } }))
+        end,
+        fixedTime = function() return wallTime end,
+    })
+    local originalSnapshot = game.snapshot
+    local originalCollect = game.collectStationOutput
+    local originalNext = planner.nextForGoals
+    local collects = 0
+    game.snapshot = function(context)
+        local snap = originalSnapshot(context)
+        snap.gatherers = { {
+            id = "gatherer", camp = h.world.camps[1].hex, kind = "gatherer", model = {},
+            outputCount = 10, outputItem = "Ore", productItem = "Ore",
+        } }
+        return snap
+    end
+    game.collectStationOutput = function(_, _, station)
+        equal(station.outputItem, "Ore")
+        collects = collects + 1
+        return 10, "Ore"
+    end
+    planner.nextForGoals = function() return nil, { message = "Waiting" } end
+    local ok, err = xpcall(function()
+        local function tick()
+            wallTime = wallTime + 8
+            h.advanceClock(8)
+            h.fireLoop()
+            h.runAllDelays()
+        end
+        h.pressKey("F10")
+        h.runAllDelays()
+        h.clickButtonByText("继续运行")
+        h.runAllDelays()
+        tick()
+        equal(collects, 1)
+        tick()
+        equal(collects, 1)
+
+        h.world.stockByCamp[h.world.camps[1].hex].Ore = 0
+        tick()
+        equal(collects, 2)
+    end, debug.traceback)
+    planner.nextForGoals = originalNext
+    game.collectStationOutput = originalCollect
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
 assert(loadfile("PalIndustrialController/Scripts/main.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_config.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_dashboard.lua"))

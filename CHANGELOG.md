@@ -1,6 +1,11 @@
 # 变更日志
 
-## [Unreleased] 自治第二、三阶段（P1–P2，2026-12-07，`736c694`：L1–L3 157/157 + 隔离 L4 核心实机验收通过）
+## v0.8.0（2026-12-07）
+
+- **发布收尾**：拆分控制台、调度和输入的 Lua 状态。搜索缓存按候选物品与排序条件更新，现存数量实时读取。关闭远程执行时，ETA 随玩家当前据点更新。采集收运按当次快照重新确认缺料。
+- **最终验证**：Lua 语法 12/12，自动回归 160/160，独立复审通过。最终构建在隔离启动时由 UE4SS 确认加载 v0.8.0。进世界后的最终构建实机测试未执行。历史核心实机验收见下文和 [测试报告](docs/TEST_REPORT.md)。
+
+### 自治第二、三阶段（P1–P2）
 
 - **自治第三阶段 P2.1–P2.4（合并提交 `736c694`，L1–L3 `157/157` + 独立审查 `APPROVE` 清零 3 项，L4 隔离实机通过）**：
   - **P2.1 实绩吞吐遥测与选台决胜**：[industrial_dashboard.lua](PalIndustrialController/Scripts/industrial_dashboard.lua) 新增 EMA 吞吐遥测（`newTelemetryState`、`recordOrderComplete`、`recordOrderStall`、`recordOrderDecline`、`getThroughput`、`stationThroughputScore`）；[industrial_planner.lua](PalIndustrialController/Scripts/industrial_planner.lua) 接入 `stationPerfScore` 避开低分不稳工位（`< -20`）并在同档位优劣决胜；[main.lua](PalIndustrialController/Scripts/main.lua) 在切换档案与 `LoadMapPreHook` 时执行 `resetP2State`。
@@ -18,7 +23,7 @@
   - **L4 隔离实机验收（`Palworld-Win64-Shipping.exe` PID `29976`，`-UserDir="C:\Users\sunyi\AppData\Local\Temp\PalIndustrialP0Acceptance"`）**：正式存档目录 `26` 个 `Level.sav` SHA-256 `CHANGED=0`；`.local/l4-p1p2-acceptance-UE4SS.log`（`1,069,320` 字节，`297` 条 `PalIndustrialController` 行）**`0` 条 Lua/运行期/守恒错误**，退出时 `orders-*.tsv` 清空。实机直接验证：1）P1.1 18 条目标 / 3 页 `goals-*.tsv` 5 列 `[维持]` 与 8 列 `[批次]` 往返（0 重叠/0 报错）；2）P2.3 第三方 MOD（`PalSchema` / `WorldTreeDragonSuperEvolution` / `IntegratedStorage`）及 Lv.10 帕鲁（`焰煌`/`缀夜星`/`贝菈露洁`/`融焰娘`）生产与释放 `Bio_Coolant`/`StainlessSteel`/`WorldTreeOre`/`WorldTreeIngot`/`PalSphere_Ancient_2`；3）P2.1/P2.2 野外远程 `StainlessSteel ×100`（`1007/1007`）、多波次 `Bio_Coolant`（跨据点调拨 `IceOrgan` 与 `PalFluid ×26`）及两轮 `MachineParts2 ×100`（`5934/5934`）；4）P2.4 `external_takeover`（`11:06:58`）与 `recipe_changed`（`11:14:59` `Bio_Coolant -> PalSphere_Ancient_2`）fail-closed 避让、`0` 次 `cancelOrder` / `unassignWorker` 及 `11:16:11` 核对解锁；5）25 分钟 `50` 次刷新 `avgTotal=55ms`、`maxStnScan=33ms`、`woodCollects=26`（降约 `86%`）、`20s` 自适应空闲轮询与远征指数退避及新目标重置。
   - **未自然触发子项说明**：断电应急 `suit=4` 发电调度（`energyRatio < 0.25`）与 `90s` 停滞自愈升级在本次 25 分钟正常供电运行中未自然触发，维持 **L1–L3 已验证（`157/157`）**。
 
-## 未发布（自治第一阶段）
+### 自治第一阶段（P0）
 
 - **需用工位残留手动产出自动清障、`delivery_stall` 诊断修复与 P0 终版 L4 验收（2026-12-06）**：
   - [main.lua](PalIndustrialController/Scripts/main.lua)：新增 `neededStationsForActiveGoals`（尊重 `disabledStations`、基于上一轮 `goalDiagnostics` 过滤活跃未达标目标、检测同物品产出并执行最多 4 跳的缺料门控前置 BFS）、`syncStationCollectBlocked`（同时同步接入 `advancePreview`）、按 `failCode` 过滤的 `stationCollectBlocked` 锁存（避免对 `queue` / `access` / `holdsStock` 暂态误触发 120 秒屏蔽）、`candidateStatus` 阻塞产出检测，以及 `buildTraceForCode` 针对 `delivery_stall` 的明细透出；使活跃目标必需工位上残留的 `canTransportOut == false` 手动产出可安全自动清障入箱。

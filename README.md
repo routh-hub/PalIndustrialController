@@ -2,7 +2,9 @@
 
 《幻兽帕鲁》的 UE4SS Lua MOD（**11 个纯核心模块**，**100% 单线程 GameThread 运行时**）。支持按据点设定「再生产 N 个」增量批次目标与跨据点余量调拨/递归补货，安排当前据点设施生产与帕鲁自主派工；采用**纯单屏极简「目标控制台」（裸 `F10` 一键开关）+ 2 个就地轻量弹窗**（待核验订单/调拨接管弹窗与异常详情弹窗），内置据点游戏坐标 `(X, Y)`、实时远征帕鲁与倒计时、红/琥珀分级告警、GameThread `200 ms` 实时容错搜索、`中 / EN` 切换与零协程主线程分片预览。
 
-**v0.7.0**（2026-12-04，正式开源版）
+**v0.8.0**（2026-12-07）新增持续补货、目标优先级、共用前置合批、跨据点远程下单、据点分工、吞吐与 ETA，以及玩家订单冲突避让。默认允许远程生产，自动远征由玩家启用。 [下载 v0.8.0](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.8.0) · [变更日志](CHANGELOG.md)
+
+**历史版本 v0.7.0**（2026-12-04）
 
 - **100% 单线程 GameThread 运行时**：在实机环境以单一 `RegisterHook("/Script/Pal.PalHUDInGame:TickWorldHUDs", ...)` GameThread 心跳 + `RegisterLoadMapPreHook` 替代跨线程 `RegisterKeyBind` / `LoopAsync` / `ExecuteWithDelay` / `ExecuteInGameThread`（保留 `TickWorldHUDs` 不可用时的自动回退），根治 UE4SS `2281fa31` 快速连按 `F10` 引发的多线程 `lua_State` 崩溃。
 - **零协程主线程分片预览与输入保护**：彻底移除 Lua 协程，改用 11 阶段主线程步进器（`game.createPreviewStepper`，`6 ms`/帧预算）配合轻量 `showLoading` 占位窗；新增 `F10` `150 ms` 防抖（`Esc`/关窗即清）、`SetInputMode_GameAndUIEx`、使用缓存控件的 `UButton:IsPressed()` 边缘检测、`200 ms` GameThread 实时搜索轮询（免 `Space` 键劫持）及 `frameTimers` 队列（`120 ms` / `200 ms` `Esc` 防 CommonUI 误暂停吞键）。
@@ -27,7 +29,9 @@
 
 A streamlined **11-module** UE4SS Lua mod for local host worlds in Palworld running on a **100% single-threaded GameThread runtime**. Set per-base incremental batch production goals ("Produce N More"), recursively plan multi-base supply chains with cross-camp surplus transfers and anti-overproduction deduction, and dispatch native production and autonomous Pal worker assignments through a **pure single-screen Goal Console (toggle with bare `F10`) + 2 lightweight in-place pooled modals** (Pending Review & Takeover Modal and Exception Detail Modal).
 
-**v0.7.0** (2026-12-04, Official Open-Source Release) — [GitHub Release v0.7.0](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.7.0):
+**v0.8.0** (2026-12-07) adds stock maintenance targets, goal priorities, shared prerequisite batches, remote production across bases, base specialization, throughput and ETA estimates, and protection for player-owned orders. Remote production is enabled by default. Automatic expeditions are opt-in. [Download v0.8.0](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.8.0) · [Changelog](CHANGELOG.md)
+
+**Historical release v0.7.0** (2026-12-04). [GitHub release](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.7.0)
 - **100% Single-Threaded GameThread Runtime**: Replaced off-GameThread `RegisterKeyBind` / `LoopAsync` / `ExecuteWithDelay` / `ExecuteInGameThread` in live Palworld with a single `RegisterHook("/Script/Pal.PalHUDInGame:TickWorldHUDs", ...)` GameThread heartbeat + `RegisterLoadMapPreHook` (retaining automatic legacy fallback if `TickWorldHUDs` is unavailable), eliminating UE4SS `2281fa31` multi-thread `lua_State` corruption crashes on rapid `F10` toggles.
 - **Zero-Coroutine Main-Thread Sliced Preview & Input Guard**: Removed all Lua coroutines (incompatible with UE4SS UObject metamethods); an 11-phase main-thread stepper (`game.createPreviewStepper`) advances at a `6 ms`/frame budget behind a lightweight `showLoading` placeholder, paired with `F10` `150 ms` debounce (cleared on `Esc`/Close), `SetInputMode_GameAndUIEx`, cached-widget `UButton:IsPressed()` edge detection, `200 ms` GameThread live search polling (no Spacebar keybind hijack), and `frameTimers` queue (`120 ms` / `200 ms` Escape CommonUI anti-pause swallow).
 - **Hot-Path & UMG Optimizations**: Fixed `hasInFlightDelivery()` to exclude `kind == "T"` manual-review transfers (eliminating spurious 8s sync scans while paused/closed); zero-closure `pcall` helpers across `industrial_game.lua`, `industrial_workforce.lua`, and `industrial_panel.lua`; cached `findGoalCandidates` & O(1) `stationsByOutput`/`gatherersByOutput` lookups; steady-state UMG pool skips unchanged layout/collapsed widgets & memoizes `wrapText`; unconditional authoritative `refresh()` + `campId` validation on `upsertGoalAndStart`; fail-closed `hookDisabled` input release & 5s `IsInputKeyDown` retry backoff.

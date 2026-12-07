@@ -1,8 +1,8 @@
-# 帕鲁工业总控（v0.7.0 正式开源版）
+# 帕鲁工业总控 v0.8.0
 
 ## 安装与升级
 
-以 Windows Steam 版《幻兽帕鲁》1.0.5.102999、UE4SS Experimental (Palworld) `2281fa31` 为目标环境（已获官方 **`v0.7.0`** 正式开源发布验收）。实测范围与 L1–L4 证据见 [测试报告](https://github.com/routh-hub/PalIndustrialController/blob/v0.7.0/docs/TEST_REPORT.md)。
+目标环境为 Windows Steam 版《幻兽帕鲁》1.0.5.102999 与 UE4SS Experimental (Palworld) `2281fa31`。 [下载安装包](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.8.0) · [测试报告](https://github.com/routh-hub/PalIndustrialController/blob/v0.8.0/docs/TEST_REPORT.md)
 
 1. 关闭游戏。备份 `%LOCALAPPDATA%\Pal\Saved\SaveGames` 和已安装的整个 `PalIndustrialController` 文件夹。
 2. 在 Steam 创意工坊安装并启用 [UE4SS Experimental (Palworld)](https://steamcommunity.com/sharedfiles/filedetails/?id=3625223587)。
@@ -16,6 +16,7 @@
 - **打开与关闭**：按 **`F10`** 打开或关闭面板；也可点击右上角「✕ 关闭」或按 `Esc` 关闭（就地弹窗打开时 `Esc` 先关闭弹窗；文本框聚焦时 `Esc` 先失焦退出输入，再次按 `Esc` 关闭面板）。顶栏右侧提供紧凑的 **`中 / EN`** 按钮，可即时切换界面语言。
 - **搜索与模糊匹配**：在搜索框输入物品关键字（由 GameThread 主线程每 `200 ms` 自动轮询检测文本变化并即时纯内存过滤，无需劫持 `Space` 键，不覆写输入法文本、不触发卡顿扫描），内置 6 级 UTF-8 容错模糊匹配（容忍多余标点、空格分词、夹杂英文字母、有序子序列及 CJK 字符重叠）。选中候选物品后，候选区与左侧选中卡片自动去重。
 - **设定增量批次目标**：在 `本次生产：` / `Produce:` 输入框填写本次增量数量（默认 `10`），选择据点或全局范围，点击「设定并执行」（提交时核验库存，核验后合批调度）。目标达成后锁定一次性 `已完成` / `Done` 并自动释放库存预留供下游合成。
+- **持续维持库存**：点击「单次制造」切换为「维持库存」，填写希望长期保有的库存。目标列表支持常规、高、低三档优先级，并为可估算的目标显示 ETA。
 - **卡片 1（据点生产与远征）**：显示当前据点游戏内地图坐标 `据点 (X, Y)`、运行/暂停切换、已派帕鲁中文名称（含 BOSS/捕食者前缀清理）与对应设施中文名，以及实时远征状态（派遣帕鲁中文名、数量、战力与 `FDateTime` 实时倒计时/进度）。远征自动派遣默认关闭，奖励请在原版远征所领取。
 - **卡片 2（分级告警与 2 个就地弹窗）**：
   - 严格分离**红色硬故障/人工核对（`error`）**与**琥珀色提示（`warn`）**。
@@ -37,9 +38,9 @@
 ## 机制与边界说明
 
 - **100% 单线程 GameThread 驱动与零协程分片开窗**：实机环境统一采用单一 `RegisterHook("/Script/Pal.PalHUDInGame:TickWorldHUDs", ...)` GameThread 心跳 + `RegisterLoadMapPreHook` 驱动全部按键检测、实时搜索轮询与 `frameTimers` 定时队列（当 `TickWorldHUDs` 不可用时自动保留传统回退路径），彻底消除 UE4SS `2281fa31` 多线程 `lua_State` 并发崩溃；全程零 Lua 协程，开窗先展示轻量 `showLoading` 占位窗，由 11 阶段主线程步进器（`game.createPreviewStepper`，每帧 `6 ms` 预算）后台分片预览扫描；按钮点击采用 使用缓存控件的 `UButton:IsPressed()` 边缘检测，稳态 UMG 控件池跳过未变化布局与折叠控件并记忆化 `wrapText`；若驱动钩子异常禁用（`hookDisabled`）会 fail-closed 自动释放输入锁并按 `5 s` `IsInputKeyDown` 退避重试。
-- **自适应心跳与防卡顿**：仅在开启面板或启动自动运行时按自适应间隔后台刷新（运行中 `8 s` / 开窗空闲或暂停 `15 s` / 关窗空闲 `25 s` / 关窗暂停 `0 s`），且 `hasInFlightDelivery()` 已排除 `kind == "T"` 人工核验调拨，避免暂停或关窗时产生无效 8s 同步扫描；配方可用性缓存 `300 s`，派工扫描自带 `16 s` 节流与异地据点跳过。据点数量随原版公会列表动态增减。
-- **执行边界**：生产请求与调拨目的地限定在本地权威玩家所在据点；可在当前据点递归生产另一据点所需的上游中间品。实验性远程派单（`experimentalRemoteDispatch`）与自动远征（`experimentalAutoExpedition`）默认关闭。
+- **自适应心跳与防卡顿**：刷新间隔随活跃目标、在途订单和窗口状态调整。配方可用性缓存 `600 s`，派工扫描按 `16 s` 节流，新订单可立即触发派工。据点数量随原版公会列表动态增减。
+- **执行边界**：本地房主默认可跨据点调拨和远程生产。可在对应档案的 `config-*.tsv` 中将 `remoteDispatch` 设为 `0`，把生产请求限制在当前据点。自动远征默认关闭，可在面板中单独启用。遇到玩家接管的工位时，工业总控会避让或请求人工核验。
 - **暂停、恢复与回滚**：
   - `?` 表示待核验数量未知，人工核验标记持久化到第二版任务日志（兼容读取第一版），重启仍保持暂停；核对物资去向后可在就地接管弹窗点击「✓ 已核对 · 解锁并继续运行」或「仅解锁（保持暂停）」。
   - 禁用或卸载：先暂停补货并关闭游戏，将 `PalIndustrialController` 移出 `UE4SS/Mods/` 即可，原版已受理队列随存档保留。
-  - 回滚到更早版本：先核对并接管全部待核验订单后关闭游戏，还原备份存档或迁移 `goals-*.tsv` / `targets-*.tsv`。
+  - 回滚到 v0.7.0：先核对全部待核验订单并关闭游戏，再还原升级前的配置与目标备份。v0.8.0 保存的高、低优先级目标含有旧版无法读取的 `p1` 或 `p-1` 列。
