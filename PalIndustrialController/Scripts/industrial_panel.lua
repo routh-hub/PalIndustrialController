@@ -18,6 +18,9 @@ local showGeneration = 0
 
 local scriptCache = {}
 local scriptCacheFinder = nil
+local viewportLayoutLib = nil
+local viewportLayoutLibFinder = nil
+local lastAppliedScale = nil
 local cachedFlagName = nil
 local cachedFlagMaker = nil
 
@@ -50,38 +53,103 @@ local function sameColor(a, b)
     return a.R == b.R and a.G == b.G and a.B == b.B and a.A == b.A
 end
 
--- Palworld translucent ice-cyan sci-fi HUD palette (no background artwork)
+-- Unified First-Principles Design System (Neutral Dark Slate + Semantic Accents)
+local DS = {
+    -- Neutral Dark Slate Surfaces (calm depth, zero neon fatigue)
+    shellBg      = color(15, 19, 26, 0.94),
+    headerBg     = color(20, 25, 34, 0.98),
+    surface      = color(24, 30, 41, 0.94),
+    card         = color(31, 39, 52, 0.94),
+    cardAlt      = color(27, 34, 46, 0.94),
+    cardHover    = color(38, 49, 66, 0.96),
+    inputBg      = color(18, 23, 32, 0.98),
+    hairline     = color(64, 78, 98, 0.42),
+    border       = color(72, 88, 110, 0.55),
+    borderFocus  = color(86, 168, 224, 0.90),
+    modalBg      = color(18, 23, 32, 0.98),
+    scrim        = color(6, 9, 14, 0.72),
+
+    -- Typography & Contrast
+    text         = color(238, 243, 249, 1.0),
+    muted        = color(148, 163, 184, 1.0),
+    subtle       = color(106, 120, 140, 1.0),
+    darkText     = color(18, 23, 32, 1.0),
+    white        = color(255, 255, 255, 1.0),
+
+    -- Semantic Accents ONLY (color = state, never decoration)
+    accent       = color(82, 174, 232, 1.0),
+    accentBg     = color(26, 52, 74, 0.92),
+    good         = color(62, 202, 142, 1.0),
+    goodBg       = color(20, 56, 46, 0.92),
+    warning      = color(236, 182, 76, 1.0), -- G = 0.7137 > 0.6 amber
+    warnBg       = color(62, 48, 22, 0.92),
+    danger       = color(232, 84, 92, 1.0),
+    dangerBg     = color(64, 24, 30, 0.92),
+    sourceExt    = color(162, 134, 232, 1.0),
+    sourceExtBg  = color(44, 34, 72, 0.92),
+
+    -- Interactive Button Fills
+    btnNeutral   = color(34, 43, 58, 0.96),
+    btnGhost     = color(26, 33, 45, 0.96),
+    btnPrimary   = color(36, 108, 158, 0.96),
+    btnGood      = color(28, 124, 88, 0.96),
+    btnWarn      = color(148, 96, 28, 0.96),
+    btnDanger    = color(128, 38, 46, 0.96),
+
+    -- Progress Track
+    barTrack     = color(18, 24, 34, 0.96),
+
+    -- Spacing & Typography Scale
+    space        = { xs = 4, sm = 8, md = 12, lg = 16, xl = 24 },
+    font         = { title = 22, h2 = 17, body = 14, meta = 12, micro = 11 },
+}
+
 local palette = {
-    frameGlow = color(44, 206, 232, 0.90),
-    background = color(11, 34, 54, 0.88),
-    header = color(12, 44, 70, 0.94),
-    surface = color(15, 48, 74, 0.86),
-    card = color(18, 56, 86, 0.90),
-    hero = color(19, 64, 96, 0.92),
-    tabActive = color(18, 174, 212, 0.96),
-    button = color(20, 68, 100, 0.92),
-    buttonPrimary = color(20, 152, 192, 0.96),
-    buttonGood = color(36, 194, 132, 0.98),
-    buttonWarn = color(218, 134, 44, 0.96),
-    buttonClose = color(24, 66, 94, 0.92),
-    border = color(58, 162, 198, 0.58),
-    borderBright = color(96, 228, 248, 0.95),
-    line = color(44, 128, 162, 0.45),
-    accent = color(76, 224, 246, 1),
-    barTrack = color(14, 46, 70, 0.95),
-    barGreen = color(56, 218, 152, 1),
-    barCyan = color(64, 214, 244, 1),
-    text = color(244, 250, 255, 1),
-    muted = color(174, 212, 230, 1),
-    darkText = color(10, 32, 52, 1),
-    good = color(78, 234, 168, 1),
-    warning = color(255, 204, 108, 1),
-    warnBg = color(62, 46, 30, 0.92),
-    danger = color(250, 71, 82, 1.0),
-    dangerBg = color(61, 13, 20, 0.92),
-    dangerBorder = color(245, 77, 87, 0.95),
-    barRed = color(245, 77, 87, 1.0),
-    white = color(255, 255, 255, 1),
+    shellBg = DS.shellBg,
+    headerBg = DS.headerBg,
+    background = DS.shellBg,
+    header = DS.headerBg,
+    surface = DS.surface,
+    card = DS.card,
+    cardAlt = DS.cardAlt,
+    cardHover = DS.cardHover,
+    inputBg = DS.inputBg,
+    hero = DS.surface,
+    modalBg = DS.modalBg,
+    scrim = DS.scrim,
+    hairline = DS.hairline,
+    line = DS.hairline,
+    border = DS.border,
+    borderFocus = DS.borderFocus,
+    borderBright = DS.borderFocus,
+    tabActive = DS.btnPrimary,
+    button = DS.btnNeutral,
+    buttonGhost = DS.btnGhost,
+    buttonPrimary = DS.btnPrimary,
+    buttonGood = DS.btnGood,
+    buttonWarn = DS.btnWarn,
+    buttonClose = DS.btnGhost,
+    accent = DS.accent,
+    accentBg = DS.accentBg,
+    barTrack = DS.barTrack,
+    barGreen = DS.good,
+    barCyan = DS.accent,
+    barRed = DS.danger,
+    barAmber = DS.warning,
+    text = DS.text,
+    muted = DS.muted,
+    subtle = DS.subtle,
+    darkText = DS.darkText,
+    good = DS.good,
+    goodBg = DS.goodBg,
+    warning = DS.warning,
+    warnBg = DS.warnBg,
+    danger = DS.danger,
+    dangerBg = DS.dangerBg,
+    dangerBorder = DS.danger,
+    sourceExt = DS.sourceExt,
+    sourceExtBg = DS.sourceExtBg,
+    white = DS.white,
 }
 
 local function cachedScriptObject(path)
@@ -142,6 +210,22 @@ end
 
 local function callSlotAsCanvasSlot(layoutLib, widget)
     return layoutLib:SlotAsCanvasSlot(widget)
+end
+
+local function callGetViewportSize(layoutLib, pc)
+    return layoutLib:GetViewportSize(pc)
+end
+
+local function callGetViewportScale(layoutLib, pc)
+    return layoutLib:GetViewportScale(pc)
+end
+
+local function readVector2D(vec)
+    return vec.X, vec.Y
+end
+
+local function callSetRenderScale(widget, scaleVec)
+    widget:SetRenderScale(scaleVec)
 end
 
 local function callReadBoxText(box)
@@ -351,6 +435,9 @@ function M.resetCaches()
     buttonPressLatched = false
     scriptCache = {}
     scriptCacheFinder = nil
+    viewportLayoutLib = nil
+    viewportLayoutLibFinder = nil
+    lastAppliedScale = nil
     cachedFlagName = nil
     cachedFlagMaker = nil
     slotState = {}
@@ -439,6 +526,67 @@ local function resolvePlayerController(context)
         if ok and game.valid(found) then return found end
     end
     return nil
+end
+
+local function resolveViewportLayoutLib()
+    if viewportLayoutLibFinder == StaticFindObject then
+        if viewportLayoutLib == false then return nil end
+        if game.valid(viewportLayoutLib) then return viewportLayoutLib end
+    end
+    viewportLayoutLibFinder = StaticFindObject
+    local found = cachedScriptObject("/Script/UMG.Default__WidgetLayoutLibrary")
+    if game.valid(found) then
+        viewportLayoutLib = found
+        return found
+    end
+    viewportLayoutLib = false
+    return nil
+end
+
+local function applyResponsiveScale(context, root)
+    if not game.valid(root) or not root.SetRenderScale then return nil end
+    local layoutLib = resolveViewportLayoutLib()
+    if not game.valid(layoutLib) or not layoutLib.GetViewportSize then return nil end
+    local pc = resolvePlayerController(context)
+    if not game.valid(pc) then return nil end
+    local okSize, sz, sz2 = pcall(callGetViewportSize, layoutLib, pc)
+    if not okSize or sz == nil then return nil end
+
+    local vw, vh = nil, nil
+    if type(sz) == "number" then
+        vw, vh = sz, tonumber(sz2)
+    elseif type(sz) == "table" or type(sz) == "userdata" then
+        local okXY, xVal, yVal = pcall(readVector2D, sz)
+        if okXY then
+            vw, vh = tonumber(xVal), tonumber(yVal)
+        end
+    end
+    if not vw or not vh or vw <= 0 or vh <= 0 then return nil end
+
+    if layoutLib.GetViewportScale then
+        local okScale, dpiScale = pcall(callGetViewportScale, layoutLib, pc)
+        if okScale and type(dpiScale) == "number" and dpiScale > 0.1 and dpiScale < 10 then
+            vw = vw / dpiScale
+            vh = vh / dpiScale
+        end
+    end
+
+    local targetScale = 1.0
+    if vw < 1744 or vh < 964 then
+        targetScale = math.max(0.65, math.min(1.0, (vw - 24) / width, (vh - 24) / height))
+    end
+    targetScale = math.floor(targetScale * 10000 + 0.5) / 10000
+
+    if lastAppliedScale == nil and targetScale == 1.0 then
+        return 1.0
+    end
+    if lastAppliedScale ~= targetScale then
+        local okApply = pcall(callSetRenderScale, root, { X = targetScale, Y = targetScale })
+        if okApply then
+            lastAppliedScale = targetScale
+        end
+    end
+    return targetScale
 end
 
 local function findRoot(context)
@@ -1366,6 +1514,7 @@ function M.close(context, opts)
     searchBoxClickGraceUntil = 0
     frameCanvas = nil
     modalOverlayActive = false
+    lastAppliedScale = nil
 
     local pc = resolvePlayerController(context)
     local wasCursorVisible = (oldCursor == true)
@@ -1405,29 +1554,29 @@ local function drawGoalConsole(ui, data, en)
         return nil
     end
 
-    -- Zone 1: Minimal Command Bar (x=28..1692, y=84..208, w=1664, h=124)
-    ui.card(28, 84, 1664, 124, palette.surface, palette.borderBright)
+    -- Zone 1: Calm Command Bar (x=28..1692, y=82..204, w=1664, h=122)
+    ui.card(28, 82, 1664, 122, palette.surface, palette.border)
 
-    -- Row 1 (y=98..140): Search + Mode toggle + Explicit Qty label & input + Camp pill + 1-click Set & Run + Pause/Resume
+    -- Row 1 (y=96..136): Search + Mode toggle + Explicit Qty label & input (x=694) + Camp pill + Set & Run + Pause/Resume
     local isMaintainMode = (data.goalMode == "maintain")
     local initialSearch = data.searchDraft ~= nil and data.searchDraft or data.searchQuery or ""
-    ui.searchBox(48, 98, 340, 42, initialSearch,
+    ui.searchBox(48, 96, 336, 40, initialSearch,
         i18n.t(lang, "search_prompt"), data.forceSearchText == true)
-    ui.button(396, 98, 74, 42, palette.buttonPrimary, { action = "goalSearchItem" },
-        i18n.t(lang, "btn_search"), 14, palette.text, palette.borderBright)
+    ui.button(394, 96, 74, 40, palette.buttonPrimary, { action = "goalSearchItem" },
+        i18n.t(lang, "btn_search"), 13, palette.text, palette.accent)
 
-    ui.button(480, 98, 116, 42,
-        isMaintainMode and palette.tabActive or palette.button,
+    ui.button(480, 96, 114, 40,
+        isMaintainMode and palette.accentBg or palette.button,
         { action = "goalToggleMode" },
         i18n.t(lang, isMaintainMode and "goal_mode_maintain" or "goal_mode_batch"),
-        14, palette.text,
-        isMaintainMode and palette.borderBright or palette.border)
+        13, isMaintainMode and palette.accent or palette.text,
+        isMaintainMode and palette.accent or palette.border)
 
-    ui.text(606, 107, 84, 24,
+    ui.text(604, 105, 84, 22,
         i18n.t(lang, isMaintainMode and "goal_maintain_qty_label" or "goal_qty_label"),
         13, palette.muted)
     local initialTarget = data.targetDraft ~= nil and data.targetDraft or ""
-    ui.targetBox(694, 98, 104, 42, initialTarget,
+    ui.targetBox(694, 96, 104, 40, initialTarget,
         i18n.t(lang, isMaintainMode and "goal_maintain_qty" or "goal_qty"), data.forceTargetText == true)
 
     local campName = tostring(data.campLabel or i18n.t(lang, "goal_camp_any"))
@@ -1437,20 +1586,20 @@ local function drawGoalConsole(ui, data, en)
     else
         campText = (en and "Camp: %s >" or "据点：%s >"):format(campName)
     end
-    ui.button(810, 98, 220, 42, palette.button, { action = "goalCycleCamp" },
-        campText, 14, palette.text, palette.border)
+    ui.button(812, 96, 224, 40, palette.button, { action = "goalCycleCamp" },
+        campText, 13, palette.text, palette.border)
 
-    ui.button(1046, 98, 300, 42, palette.buttonGood, { action = "goalAddAndStart" },
-        i18n.t(lang, "goal_add_run"), 16, palette.text, palette.good)
+    ui.button(1052, 96, 296, 40, palette.buttonGood, { action = "goalAddAndStart" },
+        i18n.t(lang, "goal_add_run"), 15, palette.text, palette.good)
 
     local autoRunning = data.automation == true
     local autoLabel = autoRunning and i18n.t(lang, "goal_pause_short") or i18n.t(lang, "goal_resume_short")
     local autoFill = autoRunning and palette.button or palette.buttonWarn
-    local autoBorder = autoRunning and palette.borderBright or palette.warning
-    ui.button(1362, 98, 310, 42, autoFill, { action = "automation" },
-        autoLabel, 15, palette.text, autoBorder)
+    local autoBorder = autoRunning and palette.border or palette.warning
+    ui.button(1364, 96, 308, 40, autoFill, { action = "automation" },
+        autoLabel, 14, palette.text, autoBorder)
 
-    -- Row 2 (y=154..194): Deduplicated search results (merge selected summary into chip when visible)
+    -- Row 2 (y=148..188): Deduplicated search results (merge selected summary into chip when visible)
     local hasItem = data.itemId ~= nil and data.itemId ~= ""
     local candidates = data.candidates or {}
     local visibleCandCount = math.min(4, #candidates)
@@ -1469,20 +1618,20 @@ local function drawGoalConsole(ui, data, en)
     local chipStartX, chipW, chipStride
     if pickedInVisible then
         if candPages > 1 then
-            ui.button(48, 154, 32, 40, palette.button, { action = "goalCandPrev" },
-                "‹", 16, palette.text, palette.border)
-            ui.text(84, 164, 48, 22, ("%d/%d"):format(candPage, candPages), 12, palette.accent)
-            ui.button(136, 154, 32, 40, palette.button, { action = "goalCandNext" },
-                "›", 16, palette.text, palette.border)
+            ui.button(48, 148, 32, 40, palette.button, { action = "goalCandPrev" },
+                "‹", 15, palette.text, palette.border)
+            ui.text(84, 158, 48, 20, ("%d/%d"):format(candPage, candPages), 12, palette.muted)
+            ui.button(136, 148, 32, 40, palette.button, { action = "goalCandNext" },
+                "›", 15, palette.text, palette.border)
             chipStartX, chipW, chipStride = 180, 364, 376
         else
             chipStartX, chipW, chipStride = 48, 397, 409
         end
     else
         local selectedBorder = not hasItem and palette.border
-            or (data.selectedStatus == "blocked" and palette.dangerBorder
-            or (data.selectedStatus == "ready" and palette.good or palette.borderBright))
-        ui.card(48, 154, 320, 40, palette.card, selectedBorder)
+            or (data.selectedStatus == "blocked" and palette.danger
+            or (data.selectedStatus == "ready" and palette.good or palette.borderFocus))
+        ui.card(48, 148, 320, 40, palette.card, selectedBorder)
         local selectedText
         if hasItem then
             local prefix = i18n.t(lang, "goal_selected_prefix")
@@ -1506,16 +1655,16 @@ local function drawGoalConsole(ui, data, en)
         local selectedColor = not hasItem and palette.muted
             or (data.selectedStatus == "blocked" and palette.danger
             or (data.selectedStatus == "ready" and palette.good or palette.accent))
-        ui.text(58, 163, 300, 22, selectedText, 13, selectedColor)
+        ui.text(60, 157, 296, 22, selectedText, 13, selectedColor)
 
-        chipStartX, chipW, chipStride = 384, 314, 324
+        chipStartX, chipW, chipStride = 380, 314, 326
         if candPages > 1 then
-            ui.button(378, 154, 32, 40, palette.button, { action = "goalCandPrev" },
-                "‹", 16, palette.text, palette.border)
-            ui.text(414, 164, 48, 22, ("%d/%d"):format(candPage, candPages), 12, palette.accent)
-            ui.button(466, 154, 32, 40, palette.button, { action = "goalCandNext" },
-                "›", 16, palette.text, palette.border)
-            chipStartX, chipW, chipStride = 510, 282, 292
+            ui.button(380, 148, 32, 40, palette.button, { action = "goalCandPrev" },
+                "‹", 15, palette.text, palette.border)
+            ui.text(416, 158, 48, 20, ("%d/%d"):format(candPage, candPages), 12, palette.muted)
+            ui.button(468, 148, 32, 40, palette.button, { action = "goalCandNext" },
+                "›", 15, palette.text, palette.border)
+            chipStartX, chipW, chipStride = 512, 281, 293
         end
     end
 
@@ -1547,24 +1696,25 @@ local function drawGoalConsole(ui, data, en)
             local candidateStatus = productionLabel(cand.status)
             if candidateStatus then chipLabel = chipLabel .. " · " .. candidateStatus end
         end
-        local chipBorder = isPicked and palette.borderBright
-            or (cand.status == "blocked" and palette.dangerBorder
+        local chipFill = isPicked and palette.accentBg or palette.card
+        local chipBorder = isPicked and palette.accent
+            or (cand.status == "blocked" and palette.danger
             or (cand.status == "ready" and palette.good or palette.border))
-        ui.button(cx, 154, chipW, 40, isPicked and palette.tabActive or palette.button,
-            { action = "goalPickItem", id = cand.id }, chipLabel, 13, palette.text, chipBorder)
+        local chipTextColor = isPicked and palette.text or palette.text
+        ui.button(cx, 148, chipW, 40, chipFill,
+            { action = "goalPickItem", id = cand.id }, chipLabel, 13, chipTextColor, chipBorder)
     end
 
+    -- Dedicated gutter message slot (y=210..230, generous clearance above Zone 2 at y=236)
     local selectionMessage = data.targetError
     if not selectionMessage or selectionMessage == "" then
         if data.selectedStatus == "blocked" then selectionMessage = data.selectedReason end
     end
-    if selectionMessage and selectionMessage ~= "" then
-        ui.text(48, 211, 1620, 18, tostring(selectionMessage), 12, palette.danger)
-    end
+    ui.textSlot(48, 210, 1624, 20, selectionMessage or "", 12, palette.danger)
 
-    -- Zone 2 Left Column (x=28..1068, y=232..916, w=1040, h=684): Spacious Production Goals
-    ui.card(28, 232, 1040, 684, palette.surface, palette.border)
-    ui.text(50, 248, 220, 28, i18n.t(lang, "goal_active_list"), 18, palette.text)
+    -- Zone 2 Left Column (x=28..1068, y=236..916, w=1040, h=680): Production Goals
+    ui.card(28, 236, 1040, 680, palette.surface, palette.border)
+    ui.text(50, 252, 200, 26, i18n.t(lang, "goal_active_list"), 17, palette.text)
 
     local summary = data.summary or {}
     local totalCount = summary.total or #(data.rows or {})
@@ -1576,28 +1726,29 @@ local function drawGoalConsole(ui, data, en)
     if blockedCount > 0 then
         summaryText = summaryText .. (en and (" · Blocked %d"):format(blockedCount) or (" · 阻塞 %d"):format(blockedCount))
     end
-    ui.text(280, 252, 560, 24, summaryText, 14, blockedCount > 0 and palette.danger or palette.muted)
+    ui.text(260, 256, 610, 20, summaryText, 13, blockedCount > 0 and palette.danger or palette.muted)
 
     local rows = data.rows or {}
     local pages = math.max(1, data.pages or math.ceil(math.max(1, #rows) / 7))
     local page = math.max(1, math.min(data.page or 1, pages))
     if pages > 1 then
-        ui.button(898, 244, 40, 34, palette.button, { action = "prevPage" },
-            "‹", 16, palette.text, palette.border)
-        ui.text(944, 250, 54, 24, ("%d/%d"):format(page, pages), 13, palette.muted)
-        ui.button(1004, 244, 42, 34, palette.button, { action = "nextPage" },
-            "›", 16, palette.text, palette.border)
+        ui.button(898, 248, 38, 32, palette.button, { action = "prevPage" },
+            "‹", 15, palette.text, palette.border)
+        ui.text(942, 254, 56, 20, ("%d/%d"):format(page, pages), 13, palette.muted)
+        ui.button(1004, 248, 38, 32, palette.button, { action = "nextPage" },
+            "›", 15, palette.text, palette.border)
     end
-    ui.box(48, 288, 1000, 1, palette.line)
+    ui.box(48, 290, 1000, 1, palette.hairline)
 
     if #rows == 0 then
-        ui.wrap(120, 540, 840, 72, i18n.t(lang, "goal_empty"), 16, palette.muted)
+        ui.wrap(120, 540, 840, 72, i18n.t(lang, "goal_empty"), 15, palette.muted)
     else
         local first = data.first or ((page - 1) * 7 + 1)
         local last = math.min(data.last or math.min(page * 7, #rows), first + 6, #rows)
         for idx = first, last do
             local row = rows[idx]
-            local ry = 304 + (idx - first) * 84
+            local rowOffset = idx - first
+            local ry = 304 + rowOffset * 86
             local st = row.state
             local isBlocked = (st == "blocked") or (row.blocked == true)
             local isPaused = (st == "paused") or (row.enabled == false)
@@ -1617,33 +1768,43 @@ local function drawGoalConsole(ui, data, en)
                 stateLabel = productionLabel("blocked")
             end
             local isReady = (not isBlocked and not isPaused and not isMet and not isSyncing and row.productionStatus == "ready")
+            local isExternalRow = (type(row.sourceLabel) == "string" and row.sourceLabel ~= "")
+                or (type(row.sourceMod) == "string" and row.sourceMod ~= "" and row.sourceMod ~= "player" and row.sourceMod ~= "local")
+            local reservedQty = tonumber(row.reservedQty) or 0
+            local hasReserved = reservedQty > 0
+
             local toneColor = isBlocked and palette.danger
                 or (isMet and palette.good
-                or (isPaused and palette.muted or palette.accent))
+                or (isPaused and palette.subtle
+                or (isReady and palette.good or palette.accent)))
             local badgeColor = isReady and palette.good or toneColor
+            local statePillBg = isBlocked and palette.dangerBg
+                or ((isMet or isReady) and palette.goodBg
+                or (isPaused and palette.cardHover or palette.accentBg))
             local barColor = isBlocked and palette.barRed
                 or (isMet and palette.barGreen
-                or (isPaused and palette.muted or palette.barCyan))
+                or (isPaused and palette.subtle or palette.barCyan))
 
-            ui.card(48, ry, 1000, 74, isBlocked and palette.dangerBg or palette.card,
-                isBlocked and palette.dangerBorder or (isMet and palette.good or palette.border))
-            ui.box(48, ry, 4, 74, toneColor)
+            -- Clean elevated row (zero heavy double borders) + 3px left semantic status bar + 1px bottom hairline
+            local rowBg = isBlocked and palette.dangerBg or ((rowOffset % 2 == 0) and palette.card or palette.cardAlt)
+            ui.box(48, ry, 1000, 76, rowBg)
+            ui.box(48, ry + 75, 1000, 1, isBlocked and palette.danger or palette.hairline)
+            ui.box(48, ry, 3, 76, toneColor)
 
-            local modeBadgeBorder = isMaintain and palette.accent or palette.border
-            local modeBadgeTone = isMaintain and palette.accent or palette.muted
-            ui.card(66, ry + 11, 52, 22, palette.surface, modeBadgeBorder)
-            ui.text(69, ry + 13, 46, 18,
+            -- Top line (y = ry+10..ry+34): Mode pill + Item + Camp + State pill + Quantity
+            ui.box(64, ry + 11, 48, 22, isMaintain and palette.accentBg or palette.cardHover)
+            ui.text(68, ry + 13, 40, 18,
                 i18n.t(lang, isMaintain and "goal_badge_maintain" or "goal_badge_batch"),
-                11, modeBadgeTone)
+                11, isMaintain and palette.accent or palette.muted)
 
             local rowItem = row.itemLabel or row.label or tostring(row.item or row.itemId or "")
-            ui.text(124, ry + 9, 234, 24, rowItem, 16, palette.text)
+            ui.text(120, ry + 9, 188, 24, rowItem, 15, palette.text)
 
             local rowCamp = row.campLabel or row.camp or i18n.t(lang, "goal_camp_any")
-            ui.text(364, ry + 11, 126, 22, rowCamp, 12, palette.muted)
+            ui.text(316, ry + 12, 110, 20, rowCamp, 12, palette.muted)
 
-            ui.card(496, ry + 10, 138, 24, palette.surface, badgeColor)
-            ui.text(504, ry + 12, 122, 20, stateLabel, 12, badgeColor)
+            ui.box(434, ry + 10, 114, 24, statePillBg)
+            ui.text(442, ry + 13, 98, 18, stateLabel, 12, badgeColor)
 
             local cur = tonumber(row.current) or 0
             local tgt = tonumber(row.target) or 0
@@ -1662,84 +1823,109 @@ local function drawGoalConsole(ui, data, en)
                 qtyText = pending > 0 and ("%d / %d (+%d)"):format(cur, tgt, pending) or ("%d / %d"):format(cur, tgt)
                 ratio = tgt > 0 and (cur / tgt) or 0
             end
-            ui.text(642, ry + 9, 222, 24, qtyText, 14, isBlocked and palette.danger or palette.accent)
+            ui.text(558, ry + 10, 204, 22, qtyText, 13, isBlocked and palette.danger or palette.text)
 
-            local etaHintText = type(row.etaHint) == "string" and row.etaHint or ""
-            ui.textSlot(66, ry + 35, 668, 16, etaHintText, 11, isBlocked and palette.warning or palette.muted)
+            -- Middle meta sub-line (y = ry+37..ry+53): progressive disclosure [source] / reservation + ETA hint
+            local metaParts = {}
+            if isExternalRow then
+                local srcTag = (type(row.sourceLabel) == "string" and row.sourceLabel ~= "") and row.sourceLabel or tostring(row.sourceMod)
+                metaParts[#metaParts + 1] = "[" .. srcTag .. "]"
+            end
+            if hasReserved then
+                metaParts[#metaParts + 1] = i18n.t(lang, "res_badge_fmt"):format(math.floor(reservedQty))
+            end
+            if type(row.etaHint) == "string" and row.etaHint ~= "" then
+                metaParts[#metaParts + 1] = row.etaHint
+            end
+            local metaText = #metaParts > 0 and table.concat(metaParts, " · ") or ""
+            local metaColor = isBlocked and palette.warning
+                or (isExternalRow and palette.sourceExt
+                or (hasReserved and palette.warning or palette.muted))
+            ui.textSlot(64, ry + 37, 698, 16, metaText, 11, metaColor)
 
-            drawProgressBar(ui, 66, ry + 54, 668, 8, ratio, barColor)
+            -- Bottom progress bar (y = ry+58..ry+64)
+            drawProgressBar(ui, 64, ry + 58, 698, 6, ratio, barColor)
 
+            -- Right-side controls cleanly aligned on ONE balanced vertical axis (y = ry+20..ry+56, h=36)
             local highPriority = row.priority == 1
             local priorityKey = highPriority and "goal_priority_high"
                 or (row.priority == -1 and "goal_priority_low" or "goal_priority_normal")
-            ui.button(750, ry + 40, 114, 26, palette.button, { action = "goalCyclePriority", id = row.id },
-                i18n.t(lang, priorityKey), 12, palette.text, highPriority and palette.borderBright or palette.border)
+            ui.button(776, ry + 20, 108, 36,
+                highPriority and palette.accentBg or palette.button,
+                { action = "goalCyclePriority", id = row.id },
+                i18n.t(lang, priorityKey), en and 11 or 12,
+                highPriority and palette.accent or palette.text,
+                highPriority and palette.accent or palette.border)
 
             local toggleLabel = isPaused and (en and "Resume" or "启用") or (en and "Pause" or "暂停")
             local toggleFill = isPaused and palette.buttonPrimary or palette.button
-            ui.button(878, ry + 19, 78, 36, toggleFill, { action = "goalToggle", id = row.id },
-                toggleLabel, 13, palette.text, isPaused and palette.borderBright or palette.border)
-            ui.button(964, ry + 19, 70, 36, palette.buttonClose, { action = "goalRemove", id = row.id },
-                en and "Del" or "删除", 13, palette.text, palette.border)
+            ui.button(894, ry + 20, 72, 36, toggleFill, { action = "goalToggle", id = row.id },
+                toggleLabel, 12, palette.text, isPaused and palette.accent or palette.border)
+            ui.button(976, ry + 20, 60, 36, palette.buttonClose, { action = "goalRemove", id = row.id },
+                en and "Del" or "删除", 12, palette.muted, palette.border)
         end
     end
 
-    -- Zone 2 Right Column (x=1092..1692, y=232..916, w=600, h=684): 2 Clean Cards
-    -- Card 1 — Factory Status + Dispatched Pals + Expedition (x=1092, y=232, w=600, h=368 -> y=232..600)
+    -- Zone 2 Right Column (x=1092..1692, y=236..916, w=600, h=680): 2 Clean Cards
+    -- Card 1 — Factory Status + Dispatched Pals + Expedition (x=1092, y=236, w=600, h=368 -> y=236..604)
     local isStatusBlocked = data.blocked ~= nil and data.blocked ~= false
     local isStatusSyncing = data.status == "syncing"
-    local statusText, statusColor
+    local statusText, statusColor, statusPillBg
     if isStatusBlocked then
         statusText = en and "Needs review" or "需人工核验"
         statusColor = palette.danger
+        statusPillBg = palette.dangerBg
     elseif isStatusSyncing then
         statusText = en and "Syncing" or "同步中"
         statusColor = palette.accent
+        statusPillBg = palette.accentBg
     elseif autoRunning then
         statusText = en and "Running" or "运行中"
         statusColor = palette.good
+        statusPillBg = palette.goodBg
     else
         statusText = en and "Paused" or "已暂停"
         statusColor = palette.muted
+        statusPillBg = palette.cardAlt
     end
 
-    ui.card(1092, 232, 600, 368, isStatusBlocked and palette.dangerBg or palette.hero,
-        isStatusBlocked and palette.dangerBorder or palette.borderBright)
-    ui.text(1112, 248, 300, 28, i18n.t(lang, "goal_status_card"), 18, palette.text)
-    ui.card(1510, 246, 162, 30, palette.surface, statusColor)
-    ui.text(1520, 250, 142, 22, statusText, 13, statusColor)
-    ui.box(1112, 286, 560, 1, palette.line)
+    ui.card(1092, 236, 600, 368, isStatusBlocked and palette.dangerBg or palette.surface,
+        isStatusBlocked and palette.danger or palette.border)
+    ui.text(1112, 252, 300, 26, i18n.t(lang, "goal_status_card"), 17, palette.text)
+    ui.card(1510, 250, 162, 28, statusPillBg, statusColor)
+    ui.text(1520, 254, 142, 20, statusText, 12, statusColor)
+    ui.box(1112, 288, 560, 1, palette.hairline)
 
-    ui.wrap(1112, 292, 560, 38, data.currentAction or "", 15,
+    ui.wrap(1112, 296, 560, 38, data.currentAction or "", 14,
         isStatusBlocked and palette.danger or palette.text)
-    ui.box(1112, 336, 560, 1, palette.line)
+    ui.box(1112, 340, 560, 1, palette.hairline)
 
-    -- Dispatched Pals & Expedition sub-header (generous width so expedition status never clips)
+    -- Dispatched Pals & Expedition sub-header
     local palsHdrW = en and 124 or 72
     local expSumX = 1112 + palsHdrW + 8
-    ui.text(1112, 344, palsHdrW, 22, i18n.t(lang, "goal_pals_card"), 13, palette.muted)
+    ui.text(1112, 350, palsHdrW, 20, i18n.t(lang, "goal_pals_card"), 12, palette.muted)
     local expAction = data.expeditionActionKind
     if expAction == "start" then
         if data.expeditionSummary and data.expeditionSummary ~= "" then
-            ui.text(expSumX, 344, 1502 - expSumX, 22, data.expeditionSummary, 12, palette.accent)
+            ui.text(expSumX, 350, 1500 - expSumX, 20, data.expeditionSummary, 12, palette.accent)
         end
-        ui.button(1508, 341, 164, 28,
+        ui.button(1508, 346, 164, 28,
             palette.buttonPrimary,
             { action = "runExpeditionNow" },
             i18n.t(lang, "goal_exp_run_now"),
             12, palette.text,
-            palette.borderBright)
+            palette.accent)
     elseif data.expeditionSummary and data.expeditionSummary ~= "" then
-        ui.text(expSumX, 344, 1672 - expSumX, 22, data.expeditionSummary, 12, palette.accent)
+        ui.text(expSumX, 350, 1672 - expSumX, 20, data.expeditionSummary, 12, palette.accent)
     end
 
     local dispatchedPals = data.dispatchedPals or {}
     if #dispatchedPals == 0 then
-        ui.text(1112, 410, 560, 26, i18n.t(lang, "goal_pals_empty"), 13, palette.muted)
+        ui.text(1112, 418, 560, 24, i18n.t(lang, "goal_pals_empty"), 13, palette.muted)
     else
         for i = 1, math.min(3, #dispatchedPals) do
             local pal = dispatchedPals[i]
-            local py = 374 + (i - 1) * 41
+            local py = 380 + (i - 1) * 40
             local isExpedition = (pal.kind == "expedition")
             local isGather = (pal.kind == "gather" or pal.kind == "gathering" or pal.kind == "mining")
             local stripeColor
@@ -1748,10 +1934,10 @@ local function drawGoalConsole(ui, data, en)
             else
                 stripeColor = isGather and palette.accent or palette.good
             end
-            ui.card(1112, py, 560, 38, palette.card, palette.border)
-            ui.box(1112, py, 4, 38, stripeColor)
+            ui.box(1112, py, 560, 36, (i % 2 == 1) and palette.card or palette.cardAlt)
+            ui.box(1112, py, 3, 36, stripeColor)
 
-            ui.text(1124, py + 8, 136, 22, tostring(pal.name or ""), 13, palette.text)
+            ui.text(1124, py + 8, 134, 20, tostring(pal.name or ""), 13, palette.text)
 
             local targetParts = {}
             if pal.target and pal.target ~= "" then targetParts[#targetParts + 1] = tostring(pal.target) end
@@ -1763,40 +1949,40 @@ local function drawGoalConsole(ui, data, en)
                 end
                 targetParts[#targetParts + 1] = sLbl
             end
-            ui.text(1266, py + 8, 230, 22, table.concat(targetParts, " · "), 12, palette.accent)
+            ui.text(1266, py + 8, 228, 20, table.concat(targetParts, " · "), 12, palette.accent)
 
             if isExpedition then
                 local expColor = (pal.expState == 3) and palette.warning or palette.accent
-                ui.text(1502, py + 8, 160, 22, tostring(pal.stateLabel or ""), 12, expColor)
+                ui.text(1502, py + 8, 160, 20, tostring(pal.stateLabel or ""), 12, expColor)
             else
                 local sanNum = tonumber(pal.sanity)
                 local sanParts = {}
                 if sanNum then sanParts[#sanParts + 1] = ("SAN %d%%"):format(math.floor(sanNum + 0.5)) end
                 if pal.stateLabel and pal.stateLabel ~= "" then sanParts[#sanParts + 1] = tostring(pal.stateLabel) end
                 local sanColor = (sanNum and sanNum < 50) and palette.danger or palette.good
-                ui.text(1502, py + 8, 160, 22, table.concat(sanParts, " · "), 12, sanColor)
+                ui.text(1502, py + 8, 160, 20, table.concat(sanParts, " · "), 12, sanColor)
             end
         end
     end
 
-    -- Card 1 Footer: dedicated full-width (560px) status line + symmetric toggle row below (zero truncation)
-    ui.box(1112, 502, 560, 1, palette.line)
+    -- Card 1 Footer: dedicated full-width status line + symmetric toggle row below
+    ui.box(1112, 506, 560, 1, palette.hairline)
     if data.palPlanNote and data.palPlanNote ~= "" then
-        ui.wrap(1112, 510, 560, 36, data.palPlanNote, 12, palette.muted)
+        ui.wrap(1112, 514, 560, 36, data.palPlanNote, 12, palette.muted)
     end
     local expAutoOn = data.autoExpedition == true
-    ui.button(1112, 554, 274, 36,
-        expAutoOn and palette.buttonGood or palette.button,
+    ui.button(1112, 558, 274, 34,
+        expAutoOn and palette.goodBg or palette.button,
         { action = "toggleAutoExpedition" },
         i18n.t(lang, expAutoOn and "goal_exp_auto_on" or "goal_exp_auto_off"),
-        12, palette.text,
+        12, expAutoOn and palette.good or palette.text,
         expAutoOn and palette.good or palette.border)
     local palAutoOn = data.palAutoDispatch ~= false
-    ui.button(1398, 554, 274, 36,
-        palAutoOn and palette.buttonGood or palette.button,
+    ui.button(1398, 558, 274, 34,
+        palAutoOn and palette.goodBg or palette.button,
         { action = "togglePalAutoDispatch" },
         i18n.t(lang, palAutoOn and "goal_pal_auto_on" or "goal_pal_auto_off"),
-        12, palette.text,
+        12, palAutoOn and palette.good or palette.text,
         palAutoOn and palette.good or palette.border)
 
     -- Card 2 — Alert Red (error) vs Amber (warn) Exceptions (x=1092, y=620, w=600, h=296 -> y=620..916)
@@ -1814,21 +2000,21 @@ local function drawGoalConsole(ui, data, en)
     local card2Border = hasCritical and palette.danger or (hasAlerts and palette.warning or palette.border)
     local card2TitleColor = hasCritical and palette.danger or (hasAlerts and palette.warning or palette.text)
     ui.card(1092, 620, 600, 296, palette.surface, card2Border)
-    ui.text(1112, 634, 280, 26, i18n.t(lang, "goal_alert_card"), 17, card2TitleColor)
+    ui.text(1112, 634, 260, 26, i18n.t(lang, "goal_alert_card"), 17, card2TitleColor)
     if #exceptions > 0 then
-        ui.text(1404, 638, 268, 20,
+        ui.text(1386, 638, 286, 20,
             en and "Click any alert to trace & retry" or "点击任意项查看原因与解决路径",
             12, palette.muted)
     end
-    ui.box(1112, 668, 560, 1, palette.line)
+    ui.box(1112, 668, 560, 1, palette.hairline)
 
     if #exceptions == 0 then
-        ui.card(1112, 688, 560, 76, palette.card, palette.good)
-        ui.box(1112, 688, 4, 76, palette.good)
-        ui.text(1132, 702, 524, 24,
+        ui.box(1112, 686, 560, 76, palette.goodBg)
+        ui.box(1112, 686, 3, 76, palette.good)
+        ui.text(1130, 700, 526, 24,
             en and "✓ All systems nominal · No action needed" or "✓ 系统运行正常 · 无需人工干预",
-            15, palette.good)
-        ui.text(1132, 732, 524, 20,
+            14, palette.good)
+        ui.text(1130, 730, 526, 20,
             en and "Production and maintenance run automatically." or "生产与库存维持正在后台自主运行。",
             12, palette.muted)
     else
@@ -1843,7 +2029,7 @@ local function drawGoalConsole(ui, data, en)
             ui.button(1112, ey, 560, 40, rowBg,
                 { action = "inspectException", index = i },
                 "", 13, palette.text, rowBorder)
-            ui.box(1112, ey, 4, 40, rowTone)
+            ui.box(1112, ey, 3, 40, rowTone)
             ui.text(1126, ey + 9, 174, 22, exc.title or exc.code or "", 13, rowTone)
             ui.text(1308, ey + 9, 336, 22, exc.detail or "", 13, palette.text)
             ui.text(1650, ey + 9, 18, 22, "›", 15, rowTone)
@@ -1865,14 +2051,14 @@ end
 local function drawReviewModal(ui, modal, en)
     local lang = en and "en-US" or "zh-CN"
     if ui.beginModalOverlay then ui.beginModalOverlay() end
-    ui.box(0, 0, width, height, color(4, 9, 16, 0.78), 0)
-    ui.card(340, 148, 1040, 644, palette.header, palette.danger)
-    ui.box(340, 148, 1040, 4, palette.danger)
+    ui.box(0, 0, width, height, palette.scrim, 0)
+    ui.card(340, 148, 1040, 644, palette.modalBg, palette.danger)
+    ui.box(340, 148, 1040, 3, palette.danger)
 
-    ui.text(368, 168, 910, 32, tostring(modal.title or i18n.t(lang, "review_title")), 20, palette.danger)
+    ui.text(368, 168, 910, 32, tostring(modal.title or i18n.t(lang, "review_title")), 19, palette.danger)
     ui.button(1312, 166, 44, 34, palette.buttonClose, { action = "closeReviewModal" },
-        "✕", 16, palette.text, palette.borderBright)
-    ui.box(364, 210, 992, 1, palette.line)
+        "✕", 15, palette.text, palette.border)
+    ui.box(364, 210, 992, 1, palette.hairline)
 
     ui.wrap(368, 220, 984, 48, tostring(modal.subtitle or i18n.t(lang, "review_subtitle")), 14, palette.muted)
 
@@ -1890,12 +2076,13 @@ local function drawReviewModal(ui, modal, en)
             local badgeColor = isTransfer and palette.warning or palette.danger
             local badgeText = i18n.t(lang, isTransfer and "review_kind_transfer" or "review_kind_order")
 
-            ui.card(370, iy, 980, 78, palette.dangerBg, palette.dangerBorder)
-            ui.box(370, iy, 4, 78, badgeColor)
+            ui.box(370, iy, 980, 78, palette.dangerBg)
+            ui.box(370, iy + 77, 980, 1, palette.hairline)
+            ui.box(370, iy, 3, 78, badgeColor)
 
             -- Line 1: kind badge + item + camp + reasonLabel/status
-            ui.text(378, iy + 8, 68, 20, badgeText, 12, badgeColor)
-            ui.text(454, iy + 8, 230, 20, tostring(entry.item or ""), 14, palette.white)
+            ui.text(380, iy + 8, 68, 20, badgeText, 12, badgeColor)
+            ui.text(456, iy + 8, 228, 20, tostring(entry.item or ""), 14, palette.white)
             ui.text(692, iy + 8, 310, 20, tostring(entry.camp or ""), 13, palette.accent)
             local reasonText = (entry.reasonLabel and entry.reasonLabel ~= "")
                 and tostring(entry.reasonLabel) or tostring(entry.status or "")
@@ -1905,16 +2092,16 @@ local function drawReviewModal(ui, modal, en)
             local evidenceText = (entry.evidence and entry.evidence ~= "")
                 and tostring(entry.evidence) or tostring(entry.detail or "")
             if evidenceText ~= "" then
-                ui.text(378, iy + 32, 964, 18, evidenceText, 12, palette.text)
+                ui.text(380, iy + 32, 962, 18, evidenceText, 12, palette.text)
             end
 
             -- Line 3: checkHint
             if entry.checkHint and entry.checkHint ~= "" then
-                ui.text(378, iy + 53, 964, 18, tostring(entry.checkHint), 12, palette.muted)
+                ui.text(380, iy + 53, 962, 18, tostring(entry.checkHint), 12, palette.muted)
             end
         end
         if #items > 4 then
-            ui.text(378, 632, 964, 22, i18n.t(lang, "review_more"):format(#items - 4), 13, palette.warning)
+            ui.text(380, 632, 962, 22, i18n.t(lang, "review_more"):format(#items - 4), 13, palette.warning)
         end
     end
 
@@ -1931,13 +2118,13 @@ local function drawReviewModal(ui, modal, en)
         ui.button(364, 720, 360, 44, palette.buttonGood, { action = "acknowledgeAndResume" },
             i18n.t(lang, "review_ack_resume_btn"), en and 14 or 15, palette.text, palette.good)
         ui.button(738, 720, 260, 44, palette.button, { action = "acknowledge" },
-            i18n.t(lang, "review_ack_pause_btn"), en and 13 or 14, palette.text, palette.borderBright)
+            i18n.t(lang, "review_ack_pause_btn"), en and 13 or 14, palette.text, palette.border)
     elseif modal.needsPause == true then
         ui.button(364, 720, 300, 44, palette.buttonWarn, { action = "automation" },
             i18n.t(lang, "review_pause_first"), en and 14 or 15, palette.text, palette.warning)
     end
     ui.button(1226, 720, 130, 44, palette.buttonClose, { action = "closeReviewModal" },
-        i18n.t(lang, "btn_close"), 14, palette.text, palette.borderBright)
+        i18n.t(lang, "btn_close"), 14, palette.text, palette.border)
 end
 
 -- Exception Trace & Resolution Modal Overlay (pooled, zero ClearChildren, blocks background clicks)
@@ -1948,19 +2135,19 @@ local function drawExceptionDetail(ui, exc, en)
     local summaryBg = isWarn and palette.warnBg or palette.dangerBg
     local summaryBorder = isWarn and palette.warning or palette.dangerBorder
     if ui.beginModalOverlay then ui.beginModalOverlay() end
-    ui.box(0, 0, width, height, color(4, 9, 16, 0.78), 0)
-    ui.card(360, 150, 1000, 640, palette.header, accentColor)
-    ui.box(360, 150, 1000, 4, accentColor)
+    ui.box(0, 0, width, height, palette.scrim, 0)
+    ui.card(360, 150, 1000, 640, palette.modalBg, accentColor)
+    ui.box(360, 150, 1000, 3, accentColor)
 
-    ui.text(388, 170, 880, 32, i18n.t(lang, "goal_exc_detail_title"), 20, accentColor)
+    ui.text(388, 170, 880, 32, i18n.t(lang, "goal_exc_detail_title"), 19, accentColor)
     ui.button(1296, 168, 44, 34, palette.buttonClose, { action = "closeExceptionDetail" },
-        "✕", 16, palette.text, palette.borderBright)
-    ui.box(384, 214, 952, 1, palette.line)
+        "✕", 15, palette.text, palette.border)
+    ui.box(384, 214, 952, 1, palette.hairline)
 
     -- Section 1: Blocked Goal / Order Summary
     ui.card(384, 228, 952, 112, summaryBg, summaryBorder)
-    ui.box(384, 228, 5, 112, accentColor)
-    ui.text(404, 240, 912, 28, tostring(exc.title or exc.code or ""), 18, accentColor)
+    ui.box(384, 228, 3, 112, accentColor)
+    ui.text(404, 240, 912, 28, tostring(exc.title or exc.code or ""), 17, accentColor)
     ui.wrap(404, 274, 912, 58, tostring(exc.orderSummary or exc.detail or ""), 14, palette.text)
 
     -- Section 2: Full Root Cause & Diagnostics
@@ -1988,7 +2175,182 @@ local function drawExceptionDetail(ui, exc, en)
     ui.button(384, 720, 236, 42, palette.buttonGood, { action = "retryException" },
         en and "↻ Re-plan & Retry" or "↻ 立即重规划并重试", 14, palette.text, palette.good)
     ui.button(1206, 720, 130, 42, palette.buttonClose, { action = "closeExceptionDetail" },
-        i18n.t(lang, "btn_close"), 14, palette.text, palette.borderBright)
+        i18n.t(lang, "btn_close"), 14, palette.text, palette.border)
+end
+
+-- Pooled Industrial Engine & Base Status Inspector Modal (w=1080, h=640 centered at x=320, y=150)
+local function drawInspectorModal(ui, inspector, en)
+    local lang = en and "en-US" or "zh-CN"
+    if ui.beginModalOverlay then ui.beginModalOverlay() end
+    ui.box(0, 0, width, height, palette.scrim, 0)
+    ui.card(320, 150, 1080, 640, palette.modalBg, palette.border)
+    ui.box(320, 150, 1080, 3, palette.sourceExt)
+
+    local demands = type(inspector.demands) == "table" and inspector.demands
+        or (type(inspector.externalDemands) == "table" and inspector.externalDemands or {})
+    local reservations = type(inspector.reservations) == "table" and inspector.reservations
+        or (type(inspector.activeReservations) == "table" and inspector.activeReservations or {})
+    local bases = type(inspector.bases) == "table" and inspector.bases
+        or (type(inspector.baseStates) == "table" and inspector.baseStates
+            or (type(inspector.camps) == "table" and inspector.camps or {}))
+
+    -- Header (y=166..202)
+    ui.text(344, 170, 520, 30, tostring(inspector.title or i18n.t(lang, "inspector_title")), 19, palette.text)
+    local summaryCounters = (en and "Demands %d · Reservations %d · Bases %d" or "外部需求 %d · 战略预留 %d · 据点 %d"):format(
+        #demands, #reservations, #bases)
+    ui.text(880, 175, 436, 22, summaryCounters, 13, palette.muted)
+    ui.button(1332, 168, 44, 34, palette.buttonClose, { action = "closeInspector" },
+        "✕", 15, palette.text, palette.border)
+    ui.box(344, 212, 1032, 1, palette.hairline)
+
+    -- Section 1: External Demands (y=222..382)
+    ui.text(344, 222, 420, 22, i18n.t(lang, "inspector_sec_demands"), 14, palette.sourceExt)
+    if #demands == 0 then
+        ui.box(344, 250, 1032, 42, palette.cardAlt)
+        ui.text(360, 261, 1000, 20, i18n.t(lang, "inspector_empty_demands"), 13, palette.muted)
+    else
+        for i = 1, math.min(4, #demands) do
+            local d = demands[i]
+            local ry = 248 + (i - 1) * 34
+            local statusStr = tostring(d.statusLabel or d.status or "")
+            local isBlocked = (d.status == "blocked" or d.status == "failed" or d.status == "expired")
+            local isDone = (d.status == "completed" or d.status == "met" or d.status == "done")
+            local isWarn = (d.status == "paused" or d.status == "unloaded" or d.status == "warning")
+            local barCol = isBlocked and palette.danger
+                or (isDone and palette.good
+                or (isWarn and palette.warning or palette.sourceExt))
+            ui.box(344, ry, 1032, 30, (i % 2 == 1) and palette.card or palette.cardAlt)
+            ui.box(344, ry, 3, 30, barCol)
+
+            local src = tostring(d.sourceLabel or d.sourceMod or d.modId or d.source or i18n.t(lang, "source_external"))
+            local itemLbl = tostring(d.itemLabel or d.label or d.itemId or d.item or "")
+            ui.text(356, ry + 5, 340, 20, ("[%s] %s"):format(src, itemLbl), 13, palette.text)
+
+            local completed = tonumber(d.completedQty or d.completed or d.delivered or d.produced or d.current) or 0
+            local qty = tonumber(d.qty or d.quantity or d.target or d.requested) or 0
+            ui.text(708, ry + 5, 136, 20, ("%d / %d"):format(completed, qty), 12, palette.accent)
+
+            local campStr = tostring(d.campLabel or d.camp or i18n.t(lang, "goal_camp_any"))
+            ui.text(856, ry + 5, 176, 20, campStr, 12, palette.muted)
+
+            local prioStr
+            if type(d.priorityLabel) == "string" and d.priorityLabel ~= "" then
+                prioStr = d.priorityLabel
+            elseif d.priority == 1 then
+                prioStr = i18n.t(lang, "goal_priority_high")
+            elseif d.priority == -1 then
+                prioStr = i18n.t(lang, "goal_priority_low")
+            elseif type(d.priority) == "number" and d.priority ~= 0 then
+                prioStr = ("P%d"):format(math.floor(d.priority))
+            else
+                prioStr = i18n.t(lang, "goal_priority_normal")
+            end
+            ui.text(1044, ry + 5, 110, 20, prioStr, 12, palette.muted)
+
+            local deadlineStr = d.deadlineLabel or d.deadlineText
+            if (not deadlineStr or deadlineStr == "") and tonumber(d.expiresInSec) then
+                local sec = math.max(0, math.floor(tonumber(d.expiresInSec) + 0.5))
+                deadlineStr = sec < 60 and ("%ds"):format(sec) or ("%dm"):format(math.max(1, math.floor(sec / 60 + 0.5)))
+            end
+            local rightMeta = statusStr
+            if deadlineStr and deadlineStr ~= "" then
+                rightMeta = rightMeta ~= "" and (rightMeta .. " · " .. tostring(deadlineStr)) or tostring(deadlineStr)
+            end
+            ui.text(1166, ry + 5, 200, 20, rightMeta, 12, barCol)
+        end
+    end
+    ui.box(344, 390, 1032, 1, palette.hairline)
+
+    -- Section 2: Strategic Reservations (y=398..554)
+    ui.text(344, 398, 420, 22, i18n.t(lang, "inspector_sec_reservations"), 14, palette.warning)
+    if #reservations == 0 then
+        ui.box(344, 426, 1032, 42, palette.cardAlt)
+        ui.text(360, 437, 1000, 20, i18n.t(lang, "inspector_empty_reservations"), 13, palette.muted)
+    else
+        for i = 1, math.min(4, #reservations) do
+            local r = reservations[i]
+            local ry = 424 + (i - 1) * 33
+            local hasConflict = (r.conflict == true) or (r.status == "conflict") or (r.shortfall == true) or ((tonumber(r.conflictQty) or 0) > 0)
+            local barCol = hasConflict and palette.danger or palette.warning
+            ui.box(344, ry, 1032, 29, (i % 2 == 1) and palette.card or palette.cardAlt)
+            ui.box(344, ry, 3, 29, barCol)
+
+            local src = tostring(r.sourceLabel or r.sourceMod or r.modId or r.owner or r.source or i18n.t(lang, "source_external"))
+            local itemLbl = tostring(r.itemLabel or r.label or r.itemId or r.item or "")
+            ui.text(356, ry + 5, 360, 19, ("[%s] %s"):format(src, itemLbl), 13, palette.text)
+
+            local reserved = tonumber(r.reserved or r.reservedQty or r.allocated or r.held) or 0
+            local requested = tonumber(r.requestedQty or r.requested or r.qty or r.target or r.wanted) or reserved
+            ui.text(728, ry + 5, 156, 19, ("%d / %d"):format(reserved, requested), 12, palette.warning)
+
+            local campStr = tostring(r.campLabel or r.camp or i18n.t(lang, "goal_camp_any"))
+            ui.text(896, ry + 5, 216, 19, campStr, 12, palette.muted)
+
+            local resParts = {}
+            if hasConflict then
+                resParts[#resParts + 1] = en and "Shortfall" or "预留不足"
+            elseif type(r.statusLabel) == "string" and r.statusLabel ~= "" then
+                resParts[#resParts + 1] = r.statusLabel
+            end
+            if type(r.expiryLabel) == "string" and r.expiryLabel ~= "" then
+                resParts[#resParts + 1] = r.expiryLabel
+            elseif tonumber(r.expiresInSec) then
+                local sec = math.max(0, math.floor(tonumber(r.expiresInSec) + 0.5))
+                local dur = sec < 60 and ("%ds"):format(sec) or ("%dm"):format(math.max(1, math.floor(sec / 60 + 0.5)))
+                resParts[#resParts + 1] = (en and "TTL %s" or "剩余 %s"):format(dur)
+            end
+            local resMeta = #resParts > 0 and table.concat(resParts, " · ") or (en and "Locked" or "已锁定")
+            ui.text(1124, ry + 5, 242, 19, resMeta, 12, hasConflict and palette.danger or palette.muted)
+        end
+    end
+    ui.box(344, 562, 1032, 1, palette.hairline)
+
+    -- Section 3: Base Availability (y=570..726)
+    ui.text(344, 570, 420, 22, i18n.t(lang, "inspector_sec_bases"), 14, palette.accent)
+    if #bases == 0 then
+        ui.box(344, 598, 1032, 42, palette.cardAlt)
+        ui.text(360, 609, 1000, 20, i18n.t(lang, "inspector_empty_bases"), 13, palette.muted)
+    else
+        for i = 1, math.min(4, #bases) do
+            local b = bases[i]
+            local ry = 596 + (i - 1) * 33
+            local bState = b.state or b.availability or "loaded_remote"
+            local stateKey, stateCol, pillBg
+            if bState == "player_present" or bState == "local" then
+                stateKey, stateCol, pillBg = "base_state_player_present", palette.good, palette.goodBg
+            elseif bState == "unloaded_or_inaccessible" or bState == "unloaded" then
+                stateKey, stateCol, pillBg = "base_state_unloaded", palette.warning, palette.warnBg
+            elseif bState == "temporarily_blocked" or bState == "blocked" then
+                stateKey, stateCol, pillBg = "base_state_blocked", palette.danger, palette.dangerBg
+            else
+                stateKey, stateCol, pillBg = "base_state_loaded_remote", palette.accent, palette.accentBg
+            end
+
+            ui.box(344, ry, 1032, 29, (i % 2 == 1) and palette.card or palette.cardAlt)
+            ui.box(344, ry, 3, 29, stateCol)
+
+            local campLbl = tostring(b.campLabel or b.label or b.name or b.campId or "")
+            ui.text(356, ry + 5, 320, 19, campLbl, 13, palette.text)
+
+            ui.box(688, ry + 4, 148, 21, pillBg)
+            ui.text(696, ry + 6, 132, 17, i18n.t(lang, stateKey), 11, stateCol)
+
+            local chests = tonumber(b.chests or b.chestCount) or 0
+            local stations = tonumber(b.stations or b.stationCount) or 0
+            local orders = tonumber(b.activeOrders or b.orders or b.orderCount) or 0
+            local metrics = (en and "Chests %d · Stations %d · Active Orders %d" or "箱子 %d · 设备 %d · 在制订单 %d"):format(
+                chests, stations, orders)
+            if type(b.note) == "string" and b.note ~= "" then
+                metrics = metrics .. " · " .. b.note
+            end
+            ui.text(852, ry + 5, 514, 19, metrics, 12, palette.muted)
+        end
+    end
+
+    -- Footer (y=734..778)
+    ui.box(344, 734, 1032, 1, palette.hairline)
+    ui.button(1246, 742, 130, 36, palette.buttonClose, { action = "closeInspector" },
+        i18n.t(lang, "btn_close"), 14, palette.text, palette.border)
 end
 
 function M.show(context, view)
@@ -2023,6 +2385,7 @@ function M.show(context, view)
         searchBoxActive, targetBoxActive = false, false
         searchBoxFocused = false
         searchBoxClickGraceUntil = 0
+        lastAppliedScale = nil
 
         root = construct("UserWidget", context.pc)
         tree = construct("WidgetTree", root)
@@ -2211,7 +2574,8 @@ function M.show(context, view)
         if textValue and textValue ~= "" then
             local sz = textSize or 14
             local ty = y + math.max(2, math.floor((h - (sz + 8)) / 2))
-            acquireLabel(x + 8, ty, math.max(12, w - 16), math.max(20, h - 4), tostring(textValue), sz, textFill or palette.text, false)
+            local th = math.max(16, (y + h - 2) - ty)
+            acquireLabel(x + 8, ty, math.max(12, w - 16), th, tostring(textValue), sz, textFill or palette.text, false)
         end
         return widget
     end
@@ -2315,23 +2679,43 @@ function M.show(context, view)
     local en = lang == "en-US"
     local data = view.content or {}
 
-    -- Outer translucent cyan sci-fi window shell (no complex background artwork)
-    ui.box(0, 0, width, height, palette.background, 0)
-    ui.box(0, 0, width, 2, palette.frameGlow)
-    ui.box(0, height - 2, width, 2, palette.frameGlow)
-    ui.box(0, 0, 2, height, palette.frameGlow)
-    ui.box(width - 2, 0, 2, height, palette.frameGlow)
+    -- Outer neutral dark slate window shell with crisp 1px outer border
+    ui.box(0, 0, width, height, palette.shellBg, 0)
+    ui.box(0, 0, width, 1, palette.border)
+    ui.box(0, height - 1, width, 1, palette.border)
+    ui.box(0, 0, 1, height, palette.border)
+    ui.box(width - 1, 0, 1, height, palette.border)
 
     -- Single-screen Goal Console header bar
-    ui.box(2, 2, width - 4, 66, palette.header)
-    ui.box(2, 68, width - 4, 1, palette.borderBright)
-    ui.text(28, 16, 620, 36, view.title or i18n.t(lang, "goal_console_title"), 24, palette.text)
+    ui.box(1, 1, width - 2, 66, palette.headerBg)
+    ui.box(1, 67, width - 2, 1, palette.hairline)
+    ui.text(28, 17, 560, 34, view.title or i18n.t(lang, "goal_console_title"), 22, palette.text)
+
+    local extDemandCount = tonumber(data.externalDemandCount)
+    if extDemandCount == nil then extDemandCount = tonumber(view.externalDemandCount) or 0 end
+    local activeResCount = tonumber(data.activeReservationCount)
+    if activeResCount == nil then activeResCount = tonumber(view.activeReservationCount) or 0 end
+    local hasExternalDemands = (data.hasExternalDemands == true) or (view.hasExternalDemands == true) or (extDemandCount > 0)
+    local inspectorOpen = (data.inspectorOpen == true) or (view.inspectorOpen == true)
+    local inspectorData = type(data.inspector) == "table" and data.inspector
+        or (type(view.inspector) == "table" and view.inspector or nil)
+
     if not view.loading then
-        ui.button(width - 224, 14, 88, 40, palette.button, { action = "toggleLanguage" },
-            i18n.t(lang, "goal_lang_btn"), 14, palette.text, palette.border)
+        -- Progressive Disclosure: ONLY show external engine pill when external demands or reservations exist
+        if hasExternalDemands or activeResCount > 0 then
+            local pillLabel = i18n.t(lang, "inspector_btn_fmt"):format(math.floor(extDemandCount), math.floor(activeResCount))
+            ui.button(1236, 16, 244, 36,
+                palette.sourceExtBg,
+                { action = "toggleInspector" },
+                pillLabel, 13,
+                inspectorOpen and palette.text or palette.sourceExt,
+                palette.sourceExt)
+        end
+        ui.button(width - 224, 15, 88, 38, palette.button, { action = "toggleLanguage" },
+            i18n.t(lang, "goal_lang_btn"), 13, palette.text, palette.border)
     end
-    ui.button(width - 124, 14, 96, 40, palette.buttonClose, { action = "close" },
-        en and "✕ Close" or "✕ 关闭", 14, palette.text, palette.borderBright)
+    ui.button(width - 124, 15, 96, 38, palette.buttonClose, { action = "close" },
+        en and "✕ Close" or "✕ 关闭", 13, palette.text, palette.border)
 
     if view.loading then
         ui.text(28, 95, 620, 36, en and "Reading base inventory…" or "正在读取据点库存…", 20, palette.muted)
@@ -2347,6 +2731,8 @@ function M.show(context, view)
             drawReviewModal(ui, reviewModal, en)
         elseif excDetail then
             drawExceptionDetail(ui, excDetail, en)
+        elseif inspectorOpen and inspectorData then
+            drawInspectorModal(ui, inspectorData, en)
         end
     end
 
@@ -2402,6 +2788,7 @@ function M.show(context, view)
 
     rootPath = assert(fullPath(root))
     rootRef = root
+    applyResponsiveScale(context, root)
     if opening then
         root:AddToViewport(8900)
         captureInput(context, root, true)

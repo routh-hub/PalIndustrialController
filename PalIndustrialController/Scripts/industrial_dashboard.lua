@@ -214,6 +214,8 @@ local function formatEtaBottleneck(kind, en)
         return en and "No compatible station" or "缺兼容设备"
     elseif kind == "energy" then
         return en and "Waiting for power" or "等待供电"
+    elseif kind == "unloaded_base" then
+        return i18n.t(en and "en-US" or "zh-CN", "unloaded_base_short")
     end
     return ""
 end
@@ -413,6 +415,18 @@ function M.goalConsole(snapshot, goalRows, state)
             local entry = {}
             for k, v in pairs(raw) do entry[k] = v end
             entry.etaHint = type(raw.etaHint) == "string" and raw.etaHint or ""
+            if type(raw.sourceMod) == "string" and raw.sourceMod ~= "" then
+                entry.sourceMod = raw.sourceMod
+            else
+                entry.sourceMod = nil
+            end
+            if type(raw.sourceLabel) == "string" and raw.sourceLabel ~= "" then
+                entry.sourceLabel = raw.sourceLabel
+            else
+                entry.sourceLabel = nil
+            end
+            local resQty = tonumber(raw.reservedQty)
+            entry.reservedQty = (resQty and resQty > 0) and math.floor(resQty) or nil
             local isBatch = (entry.mode ~= "maintain") and ((entry.isBatch == true) or (entry.baseStock ~= nil and entry.batchCount ~= nil))
             if isBatch then
                 entry.isBatch = true
@@ -525,6 +539,19 @@ function M.goalConsole(snapshot, goalRows, state)
     if reviewCount == nil and reviewModal and type(reviewModal.items) == "table" then
         reviewCount = #reviewModal.items
     end
+    local inspector = type(state.inspector) == "table" and state.inspector or nil
+    local externalDemandCount = tonumber(state.externalDemandCount)
+    if externalDemandCount == nil then
+        local inspectorDemands = inspector and (inspector.demands or inspector.externalDemands) or nil
+        externalDemandCount = type(inspectorDemands) == "table" and #inspectorDemands or 0
+    end
+    local activeReservationCount = tonumber(state.activeReservationCount)
+    if activeReservationCount == nil then
+        local inspectorRes = inspector and (inspector.reservations or inspector.activeReservations) or nil
+        activeReservationCount = type(inspectorRes) == "table" and #inspectorRes or 0
+    end
+    local hasExternalDemands = (state.hasExternalDemands == true) or (externalDemandCount > 0)
+    local inspectorOpen = state.inspectorOpen == true
 
     return {
         heading = i18n.t(lang, "goal_console_title"),
@@ -574,6 +601,11 @@ function M.goalConsole(snapshot, goalRows, state)
         pages = pages,
         first = first,
         last = last,
+        hasExternalDemands = hasExternalDemands,
+        externalDemandCount = externalDemandCount,
+        activeReservationCount = activeReservationCount,
+        inspectorOpen = inspectorOpen,
+        inspector = inspector,
     }
 end
 

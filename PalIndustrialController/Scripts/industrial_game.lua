@@ -2904,8 +2904,13 @@ function M.collectStationOutput(context, snapshot, station, options)
 
     -- Preserve active order baseline isolation: never collect a different station's or gatherer's
     -- output of the same item into a camp while another order for that item is still awaiting receipt.
-    if journal.holdsStock(snapshot, item, station.camp)
-        and (not snapshot.awaiting or snapshot.awaiting[item] ~= station.id) then
+    local campAwait = type(snapshot.awaitingByCamp) == "table"
+        and type(snapshot.awaitingByCamp[station.camp]) == "table"
+        and snapshot.awaitingByCamp[station.camp][item] or nil
+    local campAwaitSt = type(campAwait) == "table" and campAwait.stationId or campAwait
+    local trackedForStation = (campAwaitSt ~= nil and campAwaitSt == station.id)
+        or (snapshot.awaiting and snapshot.awaiting[item] == station.id)
+    if journal.holdsStock(snapshot, item, station.camp) and not trackedForStation then
         return nil, "等待同据点原版订单核验后再搬运", "delivery"
     end
 

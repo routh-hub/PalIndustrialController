@@ -72,11 +72,166 @@ local function isExternalOccupied(externalOccupied, stationId)
         and externalOccupied[stationId] ~= nil and externalOccupied[stationId] ~= false
 end
 
+local function isBaseUnloaded(snapshot, campId)
+    return snapshot ~= nil and campId ~= nil
+        and type(snapshot.baseAvailability) == "table"
+        and snapshot.baseAvailability[campId] == "unloaded_or_inaccessible"
+end
+
+local function awaitingEntryStationId(entry)
+    if type(entry) == "table" then
+        return entry.stationId or entry.station
+    end
+    if type(entry) == "string" then
+        return entry
+    end
+    return nil
+end
+
+local function isAwaitingAtCamp(snapshot, campId, item)
+    if not snapshot or not item then return false end
+    if type(snapshot.awaitingByCamp) == "table" then
+        if campId ~= nil then
+            local byItem = snapshot.awaitingByCamp[campId]
+            return type(byItem) == "table" and byItem[item] ~= nil
+        end
+        for _, byItem in pairs(snapshot.awaitingByCamp) do
+            if type(byItem) == "table" and byItem[item] ~= nil then
+                return true
+            end
+        end
+        return false
+    end
+    if not (snapshot.awaiting and snapshot.awaiting[item] ~= nil) then
+        return false
+    end
+    if campId ~= nil and type(snapshot.awaitingCampByItem) == "table" and snapshot.awaitingCampByItem[item] ~= nil then
+        return snapshot.awaitingCampByItem[item] == campId
+    end
+    return true
+end
+
+local function externalGlobalReserve(extReserves, item)
+    if type(extReserves) ~= "table" or type(extReserves.global) ~= "table" then return 0 end
+    local v = tonumber(extReserves.global[item]) or 0
+    return v > 0 and v or 0
+end
+
+local function externalCampReserve(extReserves, campId, item)
+    if type(extReserves) ~= "table" or type(extReserves.byCamp) ~= "table" or not campId then return 0 end
+    local campMap = extReserves.byCamp[campId]
+    if type(campMap) ~= "table" then return 0 end
+    local v = tonumber(campMap[item]) or 0
+    return v > 0 and v or 0
+end
+
+local function externalTotalCampReserve(extReserves, item)
+    if type(extReserves) ~= "table" or type(extReserves.byCamp) ~= "table" then return 0 end
+    local sum = 0
+    for _, campMap in pairs(extReserves.byCamp) do
+        if type(campMap) == "table" then
+            local v = tonumber(campMap[item]) or 0
+            if v > 0 then sum = sum + v end
+        end
+    end
+    return sum
+end
+
+local deadlineWindowSec = 600
+
+local function deadlineUrgency(goal, now)
+    if type(goal) ~= "table" or type(goal.deadlineAt) ~= "number" or type(now) ~= "number" then
+        return 0
+    end
+    local rem = goal.deadlineAt - now
+    if rem > 0 and rem <= deadlineWindowSec then
+        return (deadlineWindowSec - rem) / deadlineWindowSec
+    end
+    return 0
+end
+
+local function copyStringList(list)
+    if type(list) ~= "table" or #list == 0 then return nil end
+    local out, seen = {}, {}
+    for i = 1, #list do
+        local id = list[i]
+        if id ~= nil and not seen[id] then
+            seen[id] = true
+            out[#out + 1] = id
+        end
+    end
+    return #out > 0 and out or nil
+end
+
+local function unionStringLists(a, b)
+    if (type(a) ~= "table" or #a == 0) and (type(b) ~= "table" or #b == 0) then
+        return nil
+    end
+    local out, seen = {}, {}
+    if type(a) == "table" then
+        for i = 1, #a do
+            local id = a[i]
+            if id ~= nil and not seen[id] then
+                seen[id] = true
+                out[#out + 1] = id
+            end
+        end
+    end
+    if type(b) == "table" then
+        for i = 1, #b do
+            local id = b[i]
+            if id ~= nil and not seen[id] then
+                seen[id] = true
+                out[#out + 1] = id
+            end
+        end
+    end
+    return #out > 0 and out or nil
+end
+
 local function sortedKeys(map)
     local keys = {}
     for key in pairs(map) do keys[#keys + 1] = key end
     table.sort(keys)
     return keys
+end
+
+local function awaitingStationIdFor(snapshot, item, campId)
+    if not snapshot or not item then return nil end
+    if type(snapshot.awaitingByCamp) == "table" then
+        if campId ~= nil then
+            local byItem = snapshot.awaitingByCamp[campId]
+            if type(byItem) == "table" and byItem[item] ~= nil then
+                local stId = awaitingEntryStationId(byItem[item])
+                if stId ~= nil then return stId end
+            end
+        else
+            for _, cId in ipairs(sortedKeys(snapshot.awaitingByCamp)) do
+                local byItem = snapshot.awaitingByCamp[cId]
+                if type(byItem) == "table" and byItem[item] ~= nil then
+                    local stId = awaitingEntryStationId(byItem[item])
+                    if stId ~= nil then return stId end
+                end
+            end
+        end
+    end
+    return snapshot.awaiting and snapshot.awaiting[item] or nil
+end
+
+local function firstAwaitingItem(snapshot)
+    if not snapshot then return nil, nil end
+    if type(snapshot.awaitingByCamp) == "table" then
+        for _, campId in ipairs(sortedKeys(snapshot.awaitingByCamp)) do
+            local byItem = snapshot.awaitingByCamp[campId]
+            if type(byItem) == "table" and next(byItem) then
+                return sortedKeys(byItem)[1], campId
+            end
+        end
+    end
+    if type(snapshot.awaiting) == "table" and next(snapshot.awaiting) then
+        return sortedKeys(snapshot.awaiting)[1], nil
+    end
+    return nil, nil
 end
 
 local function block(code, message, item, camp, station, suitability)
@@ -91,8 +246,18 @@ local function stationDeliveryStall(snapshot, station, item)
         return block("delivery_stall", "设备产出无法入箱：" .. tostring(station.collectBlockedReason),
             item or station.outputItem, station.camp, station.id, 12)
     end
-    local isTracked = snapshot and snapshot.awaiting and station.outputItem
-        and snapshot.awaiting[station.outputItem] == station.id
+    local isTracked = false
+    if snapshot and station.outputItem then
+        if type(snapshot.awaitingByCamp) == "table" and station.camp then
+            local byItem = snapshot.awaitingByCamp[station.camp]
+            if type(byItem) == "table" and byItem[station.outputItem] ~= nil then
+                isTracked = awaitingEntryStationId(byItem[station.outputItem]) == station.id
+            end
+        end
+        if not isTracked and snapshot.awaiting then
+            isTracked = snapshot.awaiting[station.outputItem] == station.id
+        end
+    end
     if station.canTransportOut == false and not isTracked then
         return block("delivery_stall", "设备残留未开启搬运的成品，待自动入箱或手动取走",
             item or station.outputItem, station.camp, station.id, 12)
@@ -111,9 +276,9 @@ local function findOutputStallForItem(snapshot, campId, item)
     return nil
 end
 
-local function orderStatus(snapshot, item)
-    local stationId = snapshot.awaiting[item]
-    local station = snapshot.stationIds and snapshot.stationIds[stationId]
+local function orderStatus(snapshot, item, campId)
+    local stationId = awaitingStationIdFor(snapshot, item, campId)
+    local station = stationId and snapshot.stationIds and snapshot.stationIds[stationId]
     if station then
         if station.energyRequired and station.energyWaiting then
             return block("energy", "设备缺电，等待供电恢复", item, station.camp, station.id, 4)
@@ -130,7 +295,7 @@ local function orderStatus(snapshot, item)
             return block("delivery", "成品等待搬运", item, station.camp, station.id, 12)
         end
     end
-    return block("delivery", "等待核验订单或入库", item, station and station.camp, stationId, 12)
+    return block("delivery", "等待核验订单或入库", item, (station and station.camp) or campId, stationId, 12)
 end
 
 function M.routeKey(source, destination, item)
@@ -147,6 +312,7 @@ end
 
 local function isCompletedBatch(goal, runtime, goalId)
     if type(goal) ~= "table" or goal.batchCount == nil then return false end
+    if goal.hasExternal == true then return false end
     if goal.completed == true then return true end
     if runtime and runtime.met and goalId and runtime.met[goalId] == true then return true end
     return false
@@ -167,6 +333,7 @@ local function baseSupply(state, item)
 
     local snapshot = state.snapshot
     local floor = (state.globalReserve or state.goals)[item] or 0
+    local extGlobal = externalGlobalReserve(state.externalReserves, item)
     local stocked = (snapshot.stock and snapshot.stock[item]) or 0
     local pending = (snapshot.pending and snapshot.pending[item]) or 0
     local fresh = { camps = {}, pending = {}, undistributed = 0 }
@@ -191,7 +358,7 @@ local function baseSupply(state, item)
     local actualCamp, futureCamp, located, unfilled = 0, 0, 0, 0
     for _, camp in ipairs(snapshot.camps or {}) do
         local actual = (camp.stock and camp.stock[item]) or 0
-        local protected = campFloor(state, camp.id, item)
+        local protected = campFloor(state, camp.id, item) + externalCampReserve(state.externalReserves, camp.id, item)
         local incoming = pendingAt[camp.id] or 0
         -- Order reconciliation compares the final camp delta with its recorded baseline.
         -- Do not use the baseline or partially delivered stock until the receipt is confirmed.
@@ -207,10 +374,28 @@ local function baseSupply(state, item)
     end
     fresh.undistributed = math.max(0, pending - located - unfilled)
     if not snapshot.camps or #snapshot.camps == 0 then
-        actualCamp, futureCamp = awaitingStationId and 0 or stocked, stocked
+        local extCampSum = externalTotalCampReserve(state.externalReserves, item)
+        local spendableStock = math.max(0, stocked - extCampSum)
+        local anyAwaiting = isAwaitingAtCamp(snapshot, nil, item) or awaitingStationId ~= nil
+        actualCamp, futureCamp = anyAwaiting and 0 or spendableStock, spendableStock
     end
-    fresh.actual = math.min(math.max(0, stocked - floor), actualCamp)
-    fresh.future = math.min(math.max(0, stocked + math.max(pending, located) - floor), futureCamp + fresh.undistributed)
+    if extGlobal > 0 then
+        local maxActualSpendable = math.max(0, actualCamp - extGlobal)
+        local maxFutureSpendable = math.max(0, futureCamp - extGlobal)
+        for campId, surplus in pairs(fresh.camps) do
+            if surplus > maxActualSpendable then
+                fresh.camps[campId] = maxActualSpendable
+            end
+            local campFut = (fresh.camps[campId] or 0) + (fresh.pending[campId] or 0)
+            if campFut > maxFutureSpendable then
+                fresh.pending[campId] = math.max(0, maxFutureSpendable - (fresh.camps[campId] or 0))
+            end
+        end
+    end
+    local totalGlobalFloor = floor + extGlobal
+    fresh.actual = math.min(math.max(0, stocked - totalGlobalFloor), math.max(0, actualCamp - extGlobal))
+    fresh.future = math.min(math.max(0, stocked + math.max(pending, located) - totalGlobalFloor),
+        math.max(0, futureCamp + fresh.undistributed - extGlobal))
     state.supply[item] = fresh
     return fresh
 end
@@ -251,7 +436,13 @@ end
 
 function M.materialStock(snapshot, goalList, options)
     local runtime = options and options.runtime
-    local state = { snapshot = snapshot, campReserve = {}, globalReserve = {}, supply = {} }
+    local state = {
+        snapshot = snapshot,
+        campReserve = {},
+        globalReserve = {},
+        externalReserves = options and options.externalReserves,
+        supply = {},
+    }
     for _, goal in ipairs(goalList or {}) do
         if goal.enabled ~= false and goal.itemId and type(goal.target) == "number" and goal.target > 0 then
             local campId = goalCampId(goal)
@@ -402,7 +593,10 @@ local function recipeRank(state, choice, batches, depth, visiting, available, bu
                     local accessible = not state.onlyCamp or station.camp == state.onlyCamp
                     local rejected = state.rejected and state.rejected[station.id .. "/" .. recipeId]
                     local extOccupied = isExternalOccupied(state.externalOccupied, station.id)
-                    local waiting = rejected or extOccupied or not station.idle or (station.energyRequired and station.energyWaiting)
+                    local unloaded = isBaseUnloaded(state.snapshot, station.camp)
+                    local campAwaiting = type(state.snapshot.awaitingByCamp) == "table"
+                        and isAwaitingAtCamp(state.snapshot, station.camp, material)
+                    local waiting = rejected or extOccupied or unloaded or campAwaiting or not station.idle or (station.energyRequired and station.energyWaiting)
                     local key = recipeId .. (accessible and "/local" or "/remote") .. (waiting and "/waiting" or "")
                     if not seen[key] and not (state.disabledStations and state.disabledStations[station.id]) then
                         seen[key] = true
@@ -463,8 +657,9 @@ end
 
 local function planItem(state, item, needed, preferredCamp, depth, visiting, requiredRoute, parentMaterials, goalMeta)
     local requiredRecipe = requiredRoute and requiredRoute[item]
-    if state.snapshot.unknownPending[item] then return nil, block("queue", "原版队列数量未知", item) end
-    if state.snapshot.awaiting[item] then return nil, orderStatus(state.snapshot, item) end
+    local hasAwaitingByCamp = type(state.snapshot.awaitingByCamp) == "table"
+    if state.snapshot.unknownPending and state.snapshot.unknownPending[item] then return nil, block("queue", "原版队列数量未知", item) end
+    if not hasAwaitingByCamp and state.snapshot.awaiting and state.snapshot.awaiting[item] then return nil, orderStatus(state.snapshot, item) end
     if needed <= 0 then return nil, block("queue", "等待在产物品", item) end
     if visiting[item] then return nil, block("recipe", "配方存在循环", item) end
     if depth > maxDepth or state.budget <= 0 then return nil, block("recipe", "配方依赖超过规划上限", item) end
@@ -479,6 +674,11 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
         local rejected = state.rejected[station.id .. "/" .. recipe.id]
         if requiredRecipe and recipe.id ~= requiredRecipe then
             -- The parent allocated shared inventory to a particular prerequisite recipe.
+        elseif hasAwaitingByCamp and isAwaitingAtCamp(state.snapshot, station.camp, item) then
+            reason = reason or orderStatus(state.snapshot, item, station.camp)
+        elseif isBaseUnloaded(state.snapshot, station.camp) then
+            reason = reason or block("unloaded_base", "目标据点未加载或暂不可访问，任务已挂起",
+                item, station.camp, station.id, station.workSuitability)
         elseif state.disabledStations and state.disabledStations[station.id] then
             reason = reason or block("access", "设备已被手动禁用", item, station.camp, station.id, station.workSuitability)
         elseif isExternalOccupied(state.externalOccupied, station.id) then
@@ -707,21 +907,31 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
             state.budget = state.budget - 1
             distinct[#distinct + 1] = dependency
             local bestSource, bestAmount
+            local unloadedSurplus = 0
             for _, source in ipairs(state.snapshot.camps or {}) do
                 local available = math.min(dependency.stock.camps[source.id] or 0,
                     dependency.stock.actual - dependency.localStock, dependency.batchNeeds - dependency.localStock)
                 local rejection = state.rejected[M.routeKey(source.id, dependency.camp, dependency.item)]
-                if source.id ~= dependency.camp and available > 0 then
-                    if rejection then
-                        firstBlock = firstBlock or rejection.diagnostic
-                    elseif not bestAmount or available > bestAmount then
-                        bestSource, bestAmount = source.id, available
+                if source.id ~= dependency.camp then
+                    if isBaseUnloaded(state.snapshot, source.id) then
+                        unloadedSurplus = unloadedSurplus + (dependency.stock.camps[source.id] or 0) + (dependency.stock.pending[source.id] or 0)
+                        if available > 0 then
+                            firstBlock = firstBlock or block("unloaded_base", "源据点未加载或暂不可访问，任务已挂起",
+                                dependency.item, source.id)
+                        end
+                    elseif available > 0 then
+                        if rejection then
+                            firstBlock = firstBlock or rejection.diagnostic
+                        elseif not bestAmount or available > bestAmount then
+                            bestSource, bestAmount = source.id, available
+                        end
                     end
                 end
             end
+            dependency.unloadedSurplus = unloadedSurplus
             if bestSource then
                 if journal.holdsStock(state.snapshot, dependency.item, dependency.camp) then
-                    local diag = orderStatus(state.snapshot, dependency.item)
+                    local diag = orderStatus(state.snapshot, dependency.item, dependency.camp)
                     if diag.code == "queue" or diag.code == "delivery" then
                         diag.phase = "prerequisite"
                         if depth == 1 and not firstBlock then
@@ -745,8 +955,9 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
         end
     end
     for _, dependency in ipairs(distinct) do
-        local missing = dependency.batchNeeds - dependency.stock.future
-        if missing > 0 or dependency.stock.future > dependency.stock.actual then
+        local effectiveFuture = math.max(0, dependency.stock.future - (dependency.unloadedSurplus or 0))
+        local missing = dependency.batchNeeds - effectiveFuture
+        if missing > 0 or effectiveFuture > dependency.stock.actual then
             local action, blocked = planItem(state, dependency.item, missing, dependency.camp,
                 depth + 1, visiting, dependency.route, dependency.ancestorMaterials)
             if action then
@@ -837,6 +1048,7 @@ function M.next(snapshot, goals, rejected, onlyCamp, options)
         campSuitabilityPower = options.campSuitabilityPower,
         disabledStations = options.disabledStations,
         externalOccupied = options.externalOccupied,
+        externalReserves = options.externalReserves,
         stationPerfScoreFn = options.stationPerfScoreFn,
         adaptiveBatches = options.adaptiveBatches,
         sourceOptions = options,
@@ -848,7 +1060,7 @@ function M.next(snapshot, goals, rejected, onlyCamp, options)
         local pending = snapshot.pending[item] or 0
         local needed = target - stock - pending
         local triggerGap = hysteresisPct > 0 and math.ceil(target * hysteresisPct / 100) or 1
-        if needed > 0 and (pending > 0 or snapshot.awaiting[item] or needed >= triggerGap) then
+        if needed > 0 and (pending > 0 or isAwaitingAtCamp(snapshot, nil, item) or needed >= triggerGap) then
             local score = (needed / target) + (priorityBonus[item] or 0)
             shortage[#shortage + 1] = { id = item, needed = needed, fraction = score }
         end
@@ -870,7 +1082,8 @@ function M.next(snapshot, goals, rejected, onlyCamp, options)
         end
     end
     if reason then return nil, reason end
-    if next(snapshot.awaiting) then return nil, orderStatus(snapshot, sortedKeys(snapshot.awaiting)[1]) end
+    local awaitingItem, awaitingCampId = firstAwaitingItem(snapshot)
+    if awaitingItem then return nil, orderStatus(snapshot, awaitingItem, awaitingCampId) end
     for item, target in pairs(goals) do
         if (snapshot.stock[item] or 0) < target then
             local stall = findOutputStallForItem(snapshot, "*", item)
@@ -899,7 +1112,7 @@ local function campPendingForItem(snapshot, campId, itemId)
     if snapshot.inTransitByCamp and snapshot.inTransitByCamp[campId] then
         total = total + (snapshot.inTransitByCamp[campId][itemId] or 0)
     elseif snapshot.inTransit and (snapshot.inTransit[itemId] or 0) > 0 then
-        local awaitingStId = snapshot.awaiting and snapshot.awaiting[itemId]
+        local awaitingStId = awaitingStationIdFor(snapshot, itemId, campId)
         local awaitingSt = awaitingStId and snapshot.stationIds and snapshot.stationIds[awaitingStId]
         if awaitingSt and awaitingSt.camp == campId then
             total = total + snapshot.inTransit[itemId]
@@ -919,6 +1132,8 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
     local readySkips = runtime and runtime.readySkips
     local priorityBonus = options.priorityBonus or {}
     local goalDiags = type(options.goalDiagnostics) == "table" and options.goalDiagnostics or nil
+    local now = (type(options.now) == "number" and options.now)
+        or (type(snapshot.at) == "number" and snapshot.at) or nil
 
     local enabledGoals = {}
     local reserves = { campReserve = {}, globalReserve = {} }
@@ -933,11 +1148,14 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                     campId = campId,
                     itemId = goal.itemId,
                     target = goal.target,
-                    priority = goal.priority or 0,
+                    priority = tonumber(goal.priority) or 0,
                     hysteresisPct = goal.hysteresisPct,
                     baseStock = goal.baseStock,
                     batchCount = goal.batchCount,
                     completed = goal.completed,
+                    deadlineAt = goal.deadlineAt,
+                    demandIds = copyStringList(goal.demandIds),
+                    hasExternal = goal.hasExternal == true,
                 }
                 reserveGoal(reserves, campId, goal.itemId, goal.target)
             end
@@ -971,6 +1189,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
         crossScopeBatch = options.crossScopeBatch == true,
         disabledStations = options.disabledStations,
         externalOccupied = options.externalOccupied,
+        externalReserves = options.externalReserves,
         stationPerfScoreFn = options.stationPerfScoreFn,
         adaptiveBatches = options.adaptiveBatches,
         sourceOptions = options,
@@ -979,9 +1198,23 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
     }
 
     local shortage = {}
+    local unloadedReason = nil
     for _, goal in ipairs(enabledGoals) do
-        local isMet = runtime and runtime.met and runtime.met[goal.id] == true
+        local isMet = (goal.hasExternal ~= true) and runtime and runtime.met and runtime.met[goal.id] == true
         if not isMet then
+            if goal.campId ~= "*" and isBaseUnloaded(snapshot, goal.campId) then
+                local uDiag = {
+                    code = "unloaded_base",
+                    message = "目标据点未加载或暂不可访问，任务已挂起",
+                    item = goal.itemId,
+                    camp = goal.campId,
+                    goal = goal.itemId,
+                    goalId = goal.id,
+                    targetCamp = goal.campId,
+                }
+                if goalDiags then goalDiags[goal.id] = uDiag end
+                if not unloadedReason then unloadedReason = uDiag end
+            else
             local current
             if goal.campId == "*" then
                 current = (snapshot.stock and snapshot.stock[goal.itemId]) or 0
@@ -996,7 +1229,8 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
             local active = needed > 0
             if active and not (runtime and runtime.met) then
                 local triggerGap = hyst > 0 and math.ceil(goal.target * hyst / 100) or 1
-                active = pending > 0 or (snapshot.awaiting and snapshot.awaiting[goal.itemId]) or needed >= triggerGap
+                local campScope = goal.campId ~= "*" and goal.campId or nil
+                active = pending > 0 or isAwaitingAtCamp(snapshot, campScope, goal.itemId) or needed >= triggerGap
             end
             if active then
                 local score = (needed / goal.target) + (priorityBonus[goal.itemId] or 0)
@@ -1009,10 +1243,13 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                     current = current,
                     pending = pending,
                     sustained = goal.batchCount == nil,
+                    hasExternal = goal.hasExternal == true,
                     resumeThreshold = resumeThreshold,
                     priority = goal.priority,
+                    deadlineBoost = deadlineUrgency(goal, now),
                     fraction = score,
                     overdue = skipped >= readySkipLimit and skipped or 0,
+                    demandIds = goal.demandIds,
                 }
             elseif goalDiags then
                 local stall = current < goal.target and findOutputStallForItem(snapshot, goal.campId, goal.itemId) or nil
@@ -1042,6 +1279,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                     goalDiags[goal.id] = nil
                 end
             end
+            end
         elseif goalDiags then
             goalDiags[goal.id] = nil
         end
@@ -1050,6 +1288,9 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
     table.sort(shortage, function(a, b)
         if a.overdue ~= b.overdue then return a.overdue > b.overdue end
         if a.priority ~= b.priority then return a.priority > b.priority end
+        local aBoost = a.deadlineBoost or 0
+        local bBoost = b.deadlineBoost or 0
+        if aBoost ~= bBoost then return aBoost > bBoost end
         return a.fraction > b.fraction or (a.fraction == b.fraction and a.id < b.id)
     end)
 
@@ -1080,24 +1321,33 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
         local destination = entry.campId ~= "*" and snapshot.campById and snapshot.campById[entry.campId]
         -- 1. For camp-specific goals, prefer transferring surplus from another camp first
         if destination and journal.holdsStock(snapshot, entry.item, entry.campId) then
-            transferBlocked = orderStatus(snapshot, entry.item)
+            transferBlocked = orderStatus(snapshot, entry.item, entry.campId)
+        elseif destination and isBaseUnloaded(snapshot, entry.campId) then
+            transferBlocked = block("unloaded_base", "目标据点未加载或暂不可访问，任务已挂起", entry.item, entry.campId)
         elseif destination then
             local bestSource, bestAmount
             local stock = supply(state, entry.item)
             for _, src in ipairs(snapshot.camps or {}) do
                 if src.id ~= entry.campId then
-                    local route = M.routeKey(src.id, entry.campId, entry.item)
-                    local rejectedRoute = state.rejected[route]
-                    local avail = stock.camps[src.id] or 0
-                    if not rejectedRoute then incomingSurplus = incomingSurplus + (stock.pending[src.id] or 0) end
-                    if avail > 0 then
-                        if not rejectedRoute then
-                            transferableSurplus = transferableSurplus + avail
-                            if not bestAmount or avail > bestAmount then
-                                bestSource, bestAmount = src.id, avail
+                    if isBaseUnloaded(snapshot, src.id) then
+                        local avail = stock.camps[src.id] or 0
+                        if avail > 0 then
+                            transferBlocked = transferBlocked or block("unloaded_base", "源据点未加载或暂不可访问，任务已挂起", entry.item, src.id)
+                        end
+                    else
+                        local route = M.routeKey(src.id, entry.campId, entry.item)
+                        local rejectedRoute = state.rejected[route]
+                        local avail = stock.camps[src.id] or 0
+                        if not rejectedRoute then incomingSurplus = incomingSurplus + (stock.pending[src.id] or 0) end
+                        if avail > 0 then
+                            if not rejectedRoute then
+                                transferableSurplus = transferableSurplus + avail
+                                if not bestAmount or avail > bestAmount then
+                                    bestSource, bestAmount = src.id, avail
+                                end
+                            else
+                                transferBlocked = transferBlocked or rejectedRoute.diagnostic
                             end
-                        else
-                            transferBlocked = transferBlocked or rejectedRoute.diagnostic
                         end
                     end
                 end
@@ -1115,6 +1365,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                         goal = entry.item,
                         goalId = entry.id,
                         targetCamp = entry.campId,
+                        demandIds = copyStringList(entry.demandIds),
                     }
                 end
             end
@@ -1145,6 +1396,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                 entryAction.goal = entry.item
                 entryAction.goalId = entry.id
                 entryAction.targetCamp = entry.campId
+                entryAction.demandIds = copyStringList(entry.demandIds)
             end
         end
 
@@ -1172,6 +1424,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                 sharedGoals[entry.id] = true
                 sharedItems[entry.item] = true
                 if entry.campId == "*" then sharedGlobalItems[entry.item] = true end
+                chosenAction.demandIds = unionStringLists(chosenAction.demandIds, entryAction.demandIds)
                 -- Both goals draw from the same supply. Deduct it only once before rounding.
                 chosenAction.sharedDemand = chosenAction.sharedDemand + entryAction.sharedDemand
                 local missing = chosenAction.sharedDemand - supply(state, chosenAction.item).future
@@ -1226,7 +1479,8 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                     suitability = diag.suitability,
                     phase = diag.phase,
                 }
-                if diag.code == "covered" and entry.sustained and entry.current > entry.resumeThreshold and runtime and runtime.met then
+                if diag.code == "covered" and entry.sustained and entry.current > entry.resumeThreshold
+                    and entry.hasExternal ~= true and runtime and runtime.met then
                     runtime.met[entry.id] = true
                 end
                 if goalDiags then
@@ -1243,11 +1497,13 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
 
     if chosenAction then return chosenAction end
     if reason then return nil, reason end
-    if snapshot.awaiting and next(snapshot.awaiting) then
-        return nil, orderStatus(snapshot, sortedKeys(snapshot.awaiting)[1])
+    if unloadedReason then return nil, unloadedReason end
+    local awaitingItem, awaitingCampId = firstAwaitingItem(snapshot)
+    if awaitingItem then
+        return nil, orderStatus(snapshot, awaitingItem, awaitingCampId)
     end
     for _, goal in ipairs(enabledGoals) do
-        local isMet = runtime and runtime.met and runtime.met[goal.id] == true
+        local isMet = (goal.hasExternal ~= true) and runtime and runtime.met and runtime.met[goal.id] == true
         if not isMet then
             local current
             if goal.campId == "*" then
@@ -1333,8 +1589,8 @@ function M.collectMissingMaterials(snapshot, goalList, options)
     local pendingMap = snapshot.pending or {}
     local state = { snapshot = snapshot, campReserve = {}, globalReserve = {}, supply = {},
         byOutput = byOutput, disabledStations = options.disabledStations,
-        externalOccupied = options.externalOccupied, onlyCamp = options.onlyCamp,
-        rejected = options.rejected, sourceOptions = options }
+        externalOccupied = options.externalOccupied, externalReserves = options.externalReserves,
+        onlyCamp = options.onlyCamp, rejected = options.rejected, sourceOptions = options }
     local entries = {}
     if #goalList > 0 then
         for _, goal in ipairs(goalList) do
@@ -1344,7 +1600,8 @@ function M.collectMissingMaterials(snapshot, goalList, options)
                 local goalId = goal.id or (campId .. ":" .. goal.itemId)
                 if not isCompletedBatch(goal, runtime, goalId) then
                     reserveGoal(state, campId, goal.itemId, goal.target)
-                    if not (runtime and runtime.met and runtime.met[goalId] == true) then
+                    local isMet = (goal.hasExternal ~= true) and runtime and runtime.met and runtime.met[goalId] == true
+                    if not isMet then
                         entries[#entries + 1] = { id = goalId, campId = campId, itemId = goal.itemId, target = goal.target }
                     end
                 end
@@ -1406,7 +1663,8 @@ function M.collectMissingMaterials(snapshot, goalList, options)
             local accessible = not options.onlyCamp or station.camp == options.onlyCamp
             local rejected = options.rejected and options.rejected[station.id .. "/" .. recipe.id]
             local extOccupied = isExternalOccupied(options.externalOccupied, station.id)
-            local waiting = rejected or extOccupied or not station.idle or (station.energyRequired and station.energyWaiting)
+            local unloaded = isBaseUnloaded(snapshot, station.camp)
+            local waiting = rejected or extOccupied or unloaded or not station.idle or (station.energyRequired and station.energyWaiting)
             local key = recipe.id .. (accessible and "/local" or "/remote") .. (waiting and "/waiting" or "")
             if not seen[key] and not (options.disabledStations and options.disabledStations[station.id]) then
                 seen[key] = true
@@ -1506,7 +1764,7 @@ end
 
 -- Pure, cycle-safe calculation of how many units of itemId can be crafted right now
 -- from current guild stock, recursively respecting shared ingredients across recipes.
-function M.maxCraftable(snapshot, itemId)
+function M.maxCraftable(snapshot, itemId, options)
     if not snapshot or not itemId or type(snapshot.stock) ~= "table" then
         return 0
     end
@@ -1517,6 +1775,35 @@ function M.maxCraftable(snapshot, itemId)
     end
 
     local stockMap = snapshot.stock
+    local extReserves = type(options) == "table" and options.externalReserves or nil
+    local spendableCache = extReserves and {} or nil
+    local function spendableStock(item)
+        local raw = stockMap[item] or 0
+        if not extReserves or raw <= 0 then return raw end
+        local cached = spendableCache[item]
+        if cached ~= nil then return cached end
+        local lockedByCamp = 0
+        if type(snapshot.camps) == "table" and #snapshot.camps > 0 then
+            for _, camp in ipairs(snapshot.camps) do
+                if camp.id then
+                    local campQty = (camp.stock and camp.stock[item]) or 0
+                    if campQty > 0 then
+                        local cRes = externalCampReserve(extReserves, camp.id, item)
+                        if cRes > 0 then
+                            lockedByCamp = lockedByCamp + math.min(campQty, cRes)
+                        end
+                    end
+                end
+            end
+        else
+            lockedByCamp = externalTotalCampReserve(extReserves, item)
+        end
+        local extGlob = externalGlobalReserve(extReserves, item)
+        local rem = math.max(0, raw - lockedByCamp - extGlob)
+        spendableCache[item] = rem
+        return rem
+    end
+
     local maxRecDepth = 6
     local maxBatchSearch = 1000000
 
@@ -1539,7 +1826,7 @@ function M.maxCraftable(snapshot, itemId)
         if amount <= 0 then return true end
         if nodeBudget <= 0 then return false end
         nodeBudget = nodeBudget - 1
-        local avail = (stockMap[item] or 0) - (used[item] or 0)
+        local avail = spendableStock(item) - (used[item] or 0)
         if avail >= amount then
             addUsed(used, log, item, amount)
             return true
@@ -1603,7 +1890,7 @@ function M.maxCraftable(snapshot, itemId)
             local function canCraftBatches(batches)
                 if batches <= 0 then return true end
                 nodeBudget = 512
-                local used, log = { [itemId] = stockMap[itemId] or 0 }, {}
+                local used, log = { [itemId] = spendableStock(itemId) }, {}
                 local visiting = { [itemId] = true }
                 for _, mat in ipairs(choice.materialOrder) do
                     local units = r.materials[mat] or 0
@@ -1707,6 +1994,7 @@ local blockingBottleneckKinds = {
     budget = true,
     external_conflict = true,
     disabled_station = true,
+    unloaded_base = true,
     energy = true,
     syncing = true,
 }
@@ -1809,16 +2097,32 @@ function M.simulateGoal(snapshot, goal, opts)
     end
 
     -- Clone virtual stock (per-camp and global) so snapshot is never mutated.
+    local extReserves = opts.externalReserves
     local vStock = { byCamp = {}, total = {}, campOrder = {} }
     local campSumByItem = {}
+    local campReservedByItem = {}
     for _, camp in ipairs(snapshot.camps or {}) do
         if camp.id then
             vStock.campOrder[#vStock.campOrder + 1] = camp.id
             local copy = {}
+            local campUnloaded = isBaseUnloaded(snapshot, camp.id)
             for k, v in pairs(camp.stock or {}) do
                 if type(v) == "number" and v > 0 then
-                    copy[k] = v
-                    campSumByItem[k] = (campSumByItem[k] or 0) + v
+                    local deducted
+                    if campUnloaded then
+                        deducted = v
+                    else
+                        local cRes = externalCampReserve(extReserves, camp.id, k)
+                        deducted = math.min(v, cRes)
+                    end
+                    local rem = v - deducted
+                    if deducted > 0 then
+                        campReservedByItem[k] = (campReservedByItem[k] or 0) + deducted
+                    end
+                    if rem > 0 then
+                        copy[k] = rem
+                        campSumByItem[k] = (campSumByItem[k] or 0) + rem
+                    end
                 end
             end
             vStock.byCamp[camp.id] = copy
@@ -1827,12 +2131,22 @@ function M.simulateGoal(snapshot, goal, opts)
     table.sort(vStock.campOrder)
     for k, v in pairs(snapshot.stock or {}) do
         if type(v) == "number" and v > 0 then
-            vStock.total[k] = v
+            local deductedCamp = campReservedByItem[k] or 0
+            if #vStock.campOrder == 0 then
+                deductedCamp = externalTotalCampReserve(extReserves, k)
+            end
+            local extGlob = externalGlobalReserve(extReserves, k)
+            local rem = math.max(0, v - deductedCamp - extGlob)
+            if rem > 0 then
+                vStock.total[k] = rem
+            end
         end
     end
     for k, sum in pairs(campSumByItem) do
-        if (vStock.total[k] or 0) < sum then
-            vStock.total[k] = sum
+        local extGlob = externalGlobalReserve(extReserves, k)
+        local campAvail = math.max(0, sum - extGlob)
+        if (vStock.total[k] or 0) < campAvail then
+            vStock.total[k] = campAvail
         end
     end
 
@@ -1866,7 +2180,7 @@ function M.simulateGoal(snapshot, goal, opts)
         local totalAvail = vStock.total[item] or 0
         if totalAvail <= 0 then return rem end
 
-        if destCamp and destCamp ~= "*" and vStock.byCamp[destCamp] then
+        if destCamp and destCamp ~= "*" and not isBaseUnloaded(snapshot, destCamp) and vStock.byCamp[destCamp] then
             local loc = math.min(vStock.byCamp[destCamp][item] or 0, totalAvail)
             if loc > 0 then
                 local take = math.min(rem, loc)
@@ -1881,8 +2195,8 @@ function M.simulateGoal(snapshot, goal, opts)
 
         local remainingInCamps = 0
         for _, cId in ipairs(vStock.campOrder) do
-            if cId ~= destCamp then
-                local campMap = vStock.byCamp[cId]
+            local campMap = vStock.byCamp[cId]
+            if cId ~= destCamp and not isBaseUnloaded(snapshot, cId) then
                 local avail = math.min((campMap and campMap[item]) or 0, totalAvail)
                 if rem > 0 and totalAvail > 0 and avail > 0 then
                     local take = math.min(rem, avail)
@@ -1899,9 +2213,9 @@ function M.simulateGoal(snapshot, goal, opts)
                         }
                     end
                 end
-                remainingInCamps = remainingInCamps + ((campMap and campMap[item]) or 0)
-            elseif vStock.byCamp[cId] then
-                remainingInCamps = remainingInCamps + (vStock.byCamp[cId][item] or 0)
+            end
+            if campMap then
+                remainingInCamps = remainingInCamps + (campMap[item] or 0)
             end
         end
 
@@ -1935,6 +2249,7 @@ function M.simulateGoal(snapshot, goal, opts)
             local st = ch.station
             if st
                 and (not onlyCamp or st.camp == onlyCamp)
+                and not isBaseUnloaded(snapshot, st.camp)
                 and not (disabledStations and disabledStations[st.id])
                 and not isExternalOccupied(externalOccupied, st.id)
                 and not (st.energyRequired and st.energyWaiting) then
@@ -2010,12 +2325,21 @@ function M.simulateGoal(snapshot, goal, opts)
         end
 
         local runnableChoices = {}
-        local extDiag, energyDiag, disabledDiag
+        local extDiag, energyDiag, disabledDiag, unloadedDiag
         for _, choice in ipairs(choices) do
             local st = choice.station
             if st then
                 if onlyCamp and st.camp ~= onlyCamp then
                     -- Outside scoped camp filter
+                elseif isBaseUnloaded(snapshot, st.camp) then
+                    unloadedDiag = unloadedDiag or {
+                        kind = "unloaded_base",
+                        item = item,
+                        missing = rem,
+                        camp = st.camp,
+                        station = st.id,
+                        suitability = st.workSuitability,
+                    }
                 elseif disabledStations and disabledStations[st.id] then
                     disabledDiag = disabledDiag or {
                         kind = "disabled_station",
@@ -2050,7 +2374,7 @@ function M.simulateGoal(snapshot, goal, opts)
         end
 
         if #runnableChoices == 0 then
-            local diag = extDiag or energyDiag or disabledDiag or {
+            local diag = extDiag or energyDiag or unloadedDiag or disabledDiag or {
                 kind = "missing_station",
                 item = item,
                 missing = rem,
