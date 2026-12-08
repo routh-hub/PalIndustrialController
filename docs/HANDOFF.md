@@ -1,5 +1,30 @@
 # PalIndustrialController 开发交接（v0.7.0-rc.1 → Codex 接手）
 
+## 2026-12-08 v1.0.0-rc.1（P5.5）L1–L3 工程收尾与交接
+
+- **架构与版本状态**：基于 `35fb491`（`v0.8.0`）完成 **PalIndustrialController v1.0.0** 全量开发与文档同步。模块架构由 11 模块扩展为 **18 个纯 Lua 5.4 核心模块**（新增 `industrial_json.lua`、`industrial_events.lua`、`industrial_demand.lua`、`industrial_reservation.lua`、`industrial_service.lua`、`industrial_runtime.lua`、`industrial_diagnostics.lua`），`main.lua` 从 `5,323` 行精简至 `~4,272` 行（约 `115 / 200` 顶层局部），保持 0 禁用 UE4SS 接口、0 Lua 协程、100% 单线程 GameThread `TickWorldHUDs` + `RegisterLoadMapPreHook`。
+- **核心能力落地**：
+  1. **服务化与跨 MOD 桥接**：17 个版本化 Service API + 23 个事件主题（64 槽环形缓冲）+ 16 槽位全原始类型 `ModRef` JSON-RPC（`json-modref-v1`）与 `_G.PalIndustrialService`。
+  2. **多来源调度与账本升级**：3 来源需求竞争（零活跃外部需求保留 `v0.8.0` 快速路径）、7 桶战略预留与原子抢占/调和、Journal v3（15 列，兼容 v1/v2）跨据点同物并发与单调部分交付。
+  3. **可用性与 UI 重构**：据点 4 态分类 + 隔离 `abstractSimHook`、Neutral Dark Slate 设计系统、渐进式披露顶栏胶囊与池化引擎检视器、DPI `SetRenderScale` 自适应缩放。
+  4. **配套文档**：新增 [SERVICE_API.md](SERVICE_API.md)、[EXTERNAL_MOD_GUIDE.md](EXTERNAL_MOD_GUIDE.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[UPGRADE_AND_TROUBLESHOOTING.md](UPGRADE_AND_TROUBLESHOOTING.md)，并同步更新 [README.md](../README.md)、[PalIndustrialController/README.md](../PalIndustrialController/README.md)、[CHANGELOG.md](../CHANGELOG.md) 与 [TEST_REPORT.md](TEST_REPORT.md)。
+- **L1–L3 验证与压力基线（已通过）**：
+  - **L2 静态**：`luac54 -p` **21 / 21 PASS**（18 脚本 + `tests/run.lua` + `tests/test_v1.lua` + `tests/bench.lua`），`git diff --check` 退出码 `0`。
+  - **L3 自动化**：`tests/run.lua` **160 / 160 PASS** + `tests/test_v1.lua` **16 / 16 PASS**（共 **176** 项自动化套件全绿）。
+  - **P5.2 压力基准（`tests/bench.lua`）**：空闲 `onHudTick` `P95=0.002 ms`（`833,333 ops/s`）；`500 demands × 50 bases` `P95=0.812 ms`（`1,326 ops/s`）；`1,600 ModRef JSON-RPC` 突发 `5,614 RPC/s`；200 轮长跑 `0.565 ms/iter`（`755 -> 1,084 KB`）。
+- **L4 实机状态与下一步**：**`⏳ 待执行 v1.0.0 隔离存档 L4 实机终验`**。请使用隔离 `-UserDir` 部署 18 个脚本后，重点实测：1）返回标题重入世界（`LoadMapPreHook`）；2）外部需求 + 玩家已达标目标协同；3）跨据点同物并发制造；4）流式卸载据点（`streamed_out`）；5）农田/牧场/远征/断电应急/90 秒停滞自愈检查点（详见 [TEST_REPORT.md](TEST_REPORT.md)）。
+
+## 2026-12-07 Nexus Mods v0.8.0
+
+- 已公开发布 Pal Industrial Controller，条目 `6184`，分类 Gameplay。双语介绍、封面、UE4SS 外部依赖、MIT 许可和 AI 生成内容及媒体披露已填写。 [Nexus Mods 条目](https://www.nexusmods.com/palworld/mods/6184)
+- 唯一主文件为 `PalIndustrialController-v0.8.0.zip`。脚本与 GitHub v0.8.0 一致，Nexus 版另附 MIT 许可证。已验证公开文件列表，发布时 Nexus 正在扫描。 [公开文件页](https://www.nexusmods.com/palworld/mods/6184?tab=files)
+
+## 2026-12-07 Steam 创意工坊 v0.8.0
+
+- 已公开上架 Steam 创意工坊，条目 `3852286095`。公开页面已核对标题、封面、订阅入口、1.192 MB 内容及 UE4SS 需求项 `3625223587`。 [工坊条目](https://steamcommunity.com/sharedfiles/filedetails/?id=3852286095)
+- 工坊详情页中英文均已补全 5 项核心功能、6 项特色功能和安装说明，以实测异地交付碳纤维 ×10 开篇。已核对 Steam API 返回的说明与发布稿一致，公开页面显示完整双语内容。
+- 工坊包位于 `.local/publish/v0.8.0-workshop/`。11 个 Lua 与 GitHub 标签 `v0.8.0`（`35fb491`）逐字节一致，工坊包 Lua 语法 11/11，包结构独立复审通过。本机已安装的 UE4SS DLL 与工坊需求项的 DLL 哈希一致。本次未用新订阅进入游戏。
+
 ## 2026-12-07 v0.8.0 发布交接
 
 - 从本地 `main` 的 `22d4b26` 及 Antigravity 未提交的 v0.8.0 `main.lua` 接续。完成候选排序、ETA 据点范围及采集缺料刷新修复。项目技能和工作流的本地未提交文件保存在工作区。

@@ -1,5 +1,28 @@
 # 变更日志
 
+## [1.0.0-rc.1 / Unreleased] 工业引擎服务化、多订单账本、UI 设计系统重构与压力验收（2026-12-08）
+
+基于 `v0.8.0`（`35fb491`）完成工业引擎服务化、多来源需求与预留核算、Journal v3 跨据点并发、据点可用性建模、Neutral Dark Slate UI 设计系统重构及大规模压力验收：
+
+- **18 模块纯 Lua 5.4 架构重构（11 原有 + 7 新增，`main.lua` 从 `5,323` 行精简至 `~4,272` 行）**：
+  - 新增 [industrial_json.lua](PalIndustrialController/Scripts/industrial_json.lua)（纯 Lua 5.4 RFC 8259 编解码与深度清洗，限深 16、限字节 64KB、拒循环与 `NaN`/`±Inf`、禁用 `load`）、[industrial_events.lua](PalIndustrialController/Scripts/industrial_events.lua)（23 主题事件总线、`TERMINAL_TOPICS` 免去重与 64 槽 `ModRef` 环形缓冲）、[industrial_demand.lua](PalIndustrialController/Scripts/industrial_demand.lua)、[industrial_reservation.lua](PalIndustrialController/Scripts/industrial_reservation.lua)、[industrial_service.lua](PalIndustrialController/Scripts/industrial_service.lua)、[industrial_runtime.lua](PalIndustrialController/Scripts/industrial_runtime.lua) 与 [industrial_diagnostics.lua](PalIndustrialController/Scripts/industrial_diagnostics.lua)。
+  - [main.lua](PalIndustrialController/Scripts/main.lua) 收敛至约 `115 / 200` 顶层局部，0 禁用 UE4SS API、0 Lua 协程，100% 单线程 GameThread `TickWorldHUDs` + `RegisterLoadMapPreHook` 驱动。
+- **版本化工业服务 API 与 `ModRef` JSON-RPC 桥（[SERVICE_API.md](docs/SERVICE_API.md) / [EXTERNAL_MOD_GUIDE.md](docs/EXTERNAL_MOD_GUIDE.md)）**：
+  - 实现全部 17 个服务方法（`GetVersion`、`GetCapabilities`、`SubmitDemand`、`UpdateDemand`、`CancelDemand`、`PauseDemand`、`ResumeDemand`、`GetDemandStatus`、`GetInventory`、`GetCapacity`、`EstimateProduction`、`RequestTransfer`、`ReserveResources`、`ReleaseReservation`、`CommitReservation`、`SubscribeEvents`、`UnsubscribeEvents`）与统一 `{ ok, apiVersion, data | error }` 信封。
+  - 提供 `_G.PalIndustrialService`（含 `registerAbstractSimHook` / `unregisterAbstractSimHook`）与 16 槽位纯原始类型 `ModRef` JSON-RPC（`json-modref-v1`、`createModRefClient`、32KB 二分裁剪 `PIC_INVENTORY_SUMMARY`），支持非 GameThread 变更排队（`pumpMutations`）与切图会话令牌轮转。
+- **多来源需求竞争、7 桶战略预留与 Journal v3 跨据点并发**：
+  - [industrial_demand.lua](PalIndustrialController/Scripts/industrial_demand.lua) 支持 `player` 与外部 MOD（如 PalWorld / PalEconomy / PalWar / PalEmpire）同台竞争及同 `(camp, item)` 合并编译，零活跃外部需求时直通 `v0.8.0` 快速路径；外部需求持久化于 `demands-<profile>.tsv`（`PalIndustrialDemands\t1`，15 列）。
+  - [industrial_reservation.lua](PalIndustrialController/Scripts/industrial_reservation.lua) 实现 `actual / safetyReserve / reserved / unconfirmedDelivery / available / inTransit / stationBuffered` 7 桶核算、`allowPartial` / `allowPreempt` 原子回滚、TTL（`30..3600s`）过期与 `reconcile` 守恒裁剪，持久化于 `reservations-<profile>.tsv`（`PalIndustrialReservations\t1`，14 列）。
+  - [industrial_journal.lua](PalIndustrialController/Scripts/industrial_journal.lua) 升级至 **Journal v3**（`PalIndustrialJournal\t3`，15 列），无缝兼容读取 v1/v2 并提供 `recordsMt` 垫片；`canStartOrder` 允许跨据点同物并发生产并严格串行化同据点同物订单，支持 `delivered` 单调部分交付核销。
+- **据点 4 态可用性、`abstractSimHook` 与 UI 设计系统重构**：
+  - [industrial_runtime.lua](PalIndustrialController/Scripts/industrial_runtime.lua) 实现 `classifyBaseAvailability`（`player_present` / `loaded_remote` / `temporarily_blocked` / `unloaded_or_inaccessible` 含 `streamed_out` 检测）及隔离白名单清洗的 `abstractSimHook` 注册表。
+  - [industrial_panel.lua](PalIndustrialController/Scripts/industrial_panel.lua) 与 [industrial_diagnostics.lua](PalIndustrialController/Scripts/industrial_diagnostics.lua) 落地 **Neutral Dark Slate** 设计系统、渐进式披露顶栏胶囊与池化 **「工业引擎与据点状态检视器」**（单人模式零多余按钮、稳态 0 重建、0 控件重叠、DPI `SetRenderScale` 自适应 `[0.65, 1.0]`）。
+- **验证与性能基准（L1–L3 全通；L4 待实机终验）**：
+  - **L2 静态**：`luac54 -p` **21/21 PASS**（18 脚本 + `tests/run.lua` + `tests/test_v1.lua` + `tests/bench.lua`），`git diff --check` 退出码 `0`。
+  - **L3 自动化**：[tests/run.lua](tests/run.lua) **160/160 PASS** + [tests/test_v1.lua](tests/test_v1.lua) **16/16 PASS**（共 **176** 项自动化套件，含 P5.4 四模式兼容、20 轮连续 `LoadMapPreHook` 切图压力与 100 步随机故障注入）。
+  - **P5.2 压力基准（[tests/bench.lua](tests/bench.lua)）**：空闲 `onHudTick` `P95=0.002 ms`（`833,333 ops/s`）；`500 demands × 50 bases` 全管线 `P95=0.812 ms`（`1,326 ops/s`）；`1,600 ModRef JSON-RPC` 突发 `5,614 RPC/s`；200 轮长跑 `0.565 ms/iter`。
+  - **L4 实机**：**`⏳ 待执行 v1.0.0 隔离存档 L4 实机终验`**，详见 [测试报告](docs/TEST_REPORT.md)。
+
 ## v0.8.0（2026-12-07）
 
 - **发布收尾**：拆分控制台、调度和输入的 Lua 状态。搜索缓存按候选物品与排序条件更新，现存数量实时读取。关闭远程执行时，ETA 随玩家当前据点更新。采集收运按当次快照重新确认缺料。

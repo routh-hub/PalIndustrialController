@@ -4348,13 +4348,13 @@ test("Goal Console shows production status and keeps candidates selectable witho
                 end
             elseif w._cls:find("Border", 1, true) then
                 if isAlertRed(w._brushColor) then redBorderCount = redBorderCount + 1 end
-                if (s.x == 28 and s.w == 1664 and s.h == 124)
-                    or (s.x == 28 and s.w == 1040 and s.h == 684)
+                if (s.x == 28 and s.w == 1664 and s.h == 122)
+                    or (s.x == 28 and s.w == 1040 and s.h == 680)
                     or (s.x == 1092 and s.w == 600 and (s.h == 368 or s.h == 296)) then
                     zoneCards[#zoneCards + 1] = s
-                elseif s.x == 1112 and s.w == 560 and s.h == 38 then
+                elseif s.x == 1112 and s.w == 560 and s.h == 36 then
                     palCards[#palCards + 1] = s
-                elseif s.x == 48 and s.w == 1000 and s.h == 74 then
+                elseif s.x == 48 and s.w == 1000 and s.h == 76 then
                     goalRowCards[#goalRowCards + 1] = s
                 end
             end
@@ -7585,12 +7585,12 @@ test("Expedition Pal visibility, missionLabel (GetTeamMissionName + guard/cache/
             for _, s in ipairs(h.activeWidgets()) do
                 local w = s._widget
                 if s.x >= 1110 and s.x + s.w <= 1680 and s.y >= 370 and s.y <= 500 then
-                    if w._cls:find("Border", 1, true) and s.x == 1112 and s.w == 4 and s.h == 38 then
-                        if s.y == 374 then
-                            approxColor(w._brushColor, 76, 224, 246) -- palette.accent (cyan)
+                    if w._cls:find("Border", 1, true) and s.x == 1112 and s.w == 3 and s.h == 36 then
+                        if s.y == 380 then
+                            approxColor(w._brushColor, 82, 174, 232) -- palette.accent (slate-cyan)
                             foundExp2Stripe = true
-                        elseif s.y == 415 then
-                            approxColor(w._brushColor, 255, 204, 108) -- palette.warning (amber)
+                        elseif s.y == 420 then
+                            approxColor(w._brushColor, 236, 182, 76) -- palette.warning (amber)
                             foundExp3Stripe = true
                         end
                     elseif w._cls:find("TextBlock", 1, true) then
@@ -7600,19 +7600,19 @@ test("Expedition Pal visibility, missionLabel (GetTeamMissionName + guard/cache/
                                 ("card1:%s overlapping labels '%s' / '%s'"):format(lang, txt, tostring(o._widget._text)))
                         end
                         card1Labels[#card1Labels + 1] = s
-                        if s.y >= 374 and s.y < 415 then
+                        if s.y >= 380 and s.y < 420 then
                             assert(not txt:find("SAN", 1, true), "expState=2 row must NOT render fake SAN: " .. txt)
                             if s.x == 1502 then
-                                approxColor(w._color.SpecifiedColor, 76, 224, 246)
+                                approxColor(w._color.SpecifiedColor, 82, 174, 232)
                                 foundExp2Status = true
                             end
-                        elseif s.y >= 415 and s.y < 456 then
+                        elseif s.y >= 420 and s.y < 460 then
                             assert(not txt:find("SAN", 1, true), "expState=3 row must NOT render fake SAN: " .. txt)
                             if s.x == 1502 then
-                                approxColor(w._color.SpecifiedColor, 255, 204, 108)
+                                approxColor(w._color.SpecifiedColor, 236, 182, 76)
                                 foundExp3Status = true
                             end
-                        elseif s.y >= 456 and s.y < 497 and s.x == 1502 then
+                        elseif s.y >= 460 and s.y < 500 and s.x == 1502 then
                             assert(txt:find("SAN 88%%", 1) ~= nil, "normal work row should still render SAN 88%")
                             foundWorkSan = true
                         end
@@ -7711,10 +7711,10 @@ test("Healthy-vs-blocked goalMod.evaluate and Card 2 Red (error) vs Amber (warn)
             if s.x >= 1090 and s.x + s.w <= 1695 and s.y >= 618 and s.y <= 920 then
                 if w._cls:find("Border", 1, true) then
                     if s.x == 1092 and s.y == 620 and s.w == 600 and s.h == 296 then
-                        approxColor(w._brushColor, 255, 204, 108) -- palette.warning (amber)
+                        approxColor(w._brushColor, 236, 182, 76) -- palette.warning (amber)
                         foundAmberCardBorder = true
-                    elseif s.x == 1112 and s.y == 680 and s.w == 4 and s.h == 40 then
-                        approxColor(w._brushColor, 255, 204, 108)
+                    elseif s.x == 1112 and s.y == 680 and s.w == 3 and s.h == 40 then
+                        approxColor(w._brushColor, 236, 182, 76)
                         foundAmberStripe = true
                     end
                 elseif w._cls:find("Button", 1, true) then
@@ -7723,7 +7723,7 @@ test("Healthy-vs-blocked goalMod.evaluate and Card 2 Red (error) vs Amber (warn)
                     end
                     warnInteractives[#warnInteractives + 1] = s
                     if s.x == 1112 and s.y == 680 and s.w == 560 and s.h == 40 then
-                        approxColor(w._bgColor, 62, 46, 30) -- palette.warnBg
+                        approxColor(w._bgColor, 62, 48, 22) -- palette.warnBg
                         foundWarnBgBtn = true
                     end
                 elseif w._cls:find("TextBlock", 1, true) then
@@ -7732,7 +7732,7 @@ test("Healthy-vs-blocked goalMod.evaluate and Card 2 Red (error) vs Amber (warn)
                     end
                     warnLabels[#warnLabels + 1] = s
                     if s.x == 1112 and s.y == 634 then
-                        approxColor(w._color.SpecifiedColor, 255, 204, 108)
+                        approxColor(w._color.SpecifiedColor, 236, 182, 76)
                         foundAmberTitle = true
                     end
                 end
@@ -7772,13 +7772,13 @@ test("Healthy-vs-blocked goalMod.evaluate and Card 2 Red (error) vs Amber (warn)
             if s.x >= 1090 and s.x + s.w <= 1695 and s.y >= 618 and s.y <= 920 then
                 if w._cls:find("Border", 1, true) then
                     if s.x == 1092 and s.y == 620 and s.w == 600 and s.h == 296 then
-                        approxColor(w._brushColor, 250, 71, 82) -- palette.danger (red)
+                        approxColor(w._brushColor, 232, 84, 92) -- palette.danger (muted crimson)
                         foundRedCardBorder = true
-                    elseif s.x == 1112 and s.y == 680 and s.w == 4 and s.h == 40 then
-                        approxColor(w._brushColor, 250, 71, 82) -- error stripe red
+                    elseif s.x == 1112 and s.y == 680 and s.w == 3 and s.h == 40 then
+                        approxColor(w._brushColor, 232, 84, 92) -- error stripe muted crimson
                         foundErrRowStripe = true
-                    elseif s.x == 1112 and s.y == 726 and s.w == 4 and s.h == 40 then
-                        approxColor(w._brushColor, 255, 204, 108) -- warn stripe amber
+                    elseif s.x == 1112 and s.y == 726 and s.w == 3 and s.h == 40 then
+                        approxColor(w._brushColor, 236, 182, 76) -- warn stripe amber
                         foundWarnRowStripe = true
                     end
                 elseif w._cls:find("Button", 1, true) then
@@ -7787,10 +7787,10 @@ test("Healthy-vs-blocked goalMod.evaluate and Card 2 Red (error) vs Amber (warn)
                     end
                     mixInteractives[#mixInteractives + 1] = s
                     if s.x == 1112 and s.y == 680 and s.w == 560 and s.h == 40 then
-                        approxColor(w._bgColor, 61, 13, 20) -- palette.dangerBg
+                        approxColor(w._bgColor, 64, 24, 30) -- palette.dangerBg
                         foundErrRowBtn = true
                     elseif s.x == 1112 and s.y == 726 and s.w == 560 and s.h == 40 then
-                        approxColor(w._bgColor, 62, 46, 30) -- palette.warnBg
+                        approxColor(w._bgColor, 62, 48, 22) -- palette.warnBg
                         foundWarnRowBtn = true
                     end
                 elseif w._cls:find("TextBlock", 1, true) then
@@ -7800,13 +7800,13 @@ test("Healthy-vs-blocked goalMod.evaluate and Card 2 Red (error) vs Amber (warn)
                     end
                     mixLabels[#mixLabels + 1] = s
                     if s.x == 1112 and s.y == 634 then
-                        approxColor(w._color.SpecifiedColor, 250, 71, 82)
+                        approxColor(w._color.SpecifiedColor, 232, 84, 92)
                         foundRedTitle = true
                     elseif s.x == 1126 and s.y == 689 then
-                        approxColor(w._color.SpecifiedColor, 250, 71, 82)
+                        approxColor(w._color.SpecifiedColor, 232, 84, 92)
                         foundErrRowTitle = true
                     elseif s.x == 1126 and s.y == 735 then
-                        approxColor(w._color.SpecifiedColor, 255, 204, 108)
+                        approxColor(w._color.SpecifiedColor, 236, 182, 76)
                         foundWarnRowTitle = true
                     end
                 end
@@ -9240,7 +9240,7 @@ test("Main alerts on unchanged staged output at 90 seconds and clears it after v
         end
         assert(errorTitle, "expected pickup stall alert title")
         local tone = errorTitle._color.SpecifiedColor
-        assert(tone.R > 0.95 and tone.G < 0.3 and tone.B < 0.35, "expected red pickup stall alert")
+        assert(tone.R > 0.85 and tone.G < 0.4 and tone.B < 0.4, "expected red pickup stall alert")
         equal(assert(journal.read(h.ordersPath))[ingot].manual, false)
 
         output.StackCount = 1
@@ -13889,13 +13889,13 @@ test("P1.1 Main harness: goalToggleMode button, sustained goal submission (targe
             local goalRowEls = {}
             for _, s in ipairs(h.ph.activeWidgets()) do
                 local cls = s._widget._cls
-                if s.y >= 98 and s.y <= 140 then
+                if s.y >= 96 and s.y <= 140 then
                     if cls:find("EditableTextBox", 1, true) or cls:find("Button", 1, true)
-                        or (cls:find("TextBlock", 1, true) and s.x == 606) then
+                        or (cls:find("TextBlock", 1, true) and s.x == 604) then
                         row1Controls[#row1Controls + 1] = s
                     end
                 elseif s.y >= 260 and s.y <= 360 then
-                    if cls:find("Button", 1, true) or (cls:find("TextBlock", 1, true) and s.x >= 66 and s.x < 900) then
+                    if cls:find("Button", 1, true) or (cls:find("TextBlock", 1, true) and s.x >= 64 and s.x < 900) then
                         goalRowEls[#goalRowEls + 1] = s
                     end
                 end
@@ -15678,10 +15678,10 @@ test("P2.2 dashboard.formatEtaHint (zh-CN & en-US) & Main harness draw(): visibl
         local rowTextEls = {}
         for _, s in ipairs(h.ph.activeWidgets()) do
             local cls = s._widget._cls
-            if cls:find("TextBlock", 1, true) and s.x == 66 and s.w == 668 and s.h == 16 then
+            if cls:find("TextBlock", 1, true) and s.x == 64 and s.w == 698 and s.h == 16 then
                 etaSlots[#etaSlots + 1] = s
             end
-            if cls:find("TextBlock", 1, true) and s.y >= 260 and s.y <= 900 and s.x >= 66 and s.x < 900 then
+            if cls:find("TextBlock", 1, true) and s.y >= 260 and s.y <= 900 and s.x >= 64 and s.x < 900 then
                 rowTextEls[#rowTextEls + 1] = s
             end
         end

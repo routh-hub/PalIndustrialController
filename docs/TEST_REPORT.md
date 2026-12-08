@@ -1,5 +1,64 @@
 # PalIndustrialController 审查与测试报告
 
+## v1.0.0-rc.1（P5.5）L1–L3 验证与 P5.2 性能压力基准报告（2026-12-08，UTC+8）
+
+基于 `v0.8.0`（`35fb491`）完成 **PalIndustrialController v1.0.0** 18 模块架构重构、工业服务化（17 API + 23 事件 + `ModRef` JSON-RPC）、Journal v3 跨据点并发与部分交付、7 桶战略预留、据点 4 态分类、`abstractSimHook`、Neutral Dark Slate UI 设计系统重构，以及 P5.2/P5.4 自动化压力与兼容性验收。
+
+### 分级验证总览
+
+| 级别 | 状态与实证范围 |
+| --- | --- |
+| **L1 代码落盘** | ✅ **18 个纯 Lua 5.4 核心模块**（11 原有 + 7 新增：`industrial_json.lua`、`industrial_events.lua`、`industrial_demand.lua`、`industrial_reservation.lua`、`industrial_service.lua`、`industrial_runtime.lua`、`industrial_diagnostics.lua`），`main.lua` 由 `5,323` 行精简至 `~4,272` 行（约 `115 / 200` 顶层局部），0 协程、0 禁用 UE4SS 崩溃接口、100% 单线程 GameThread `TickWorldHUDs`。 |
+| **L2 静态检查** | ✅ `luac54 -p` **21 / 21 PASS**（18 个 MOD 脚本 + `tests/run.lua` + `tests/test_v1.lua` + `tests/bench.lua`）；`git diff --check` 退出码 `0`。 |
+| **L3 自动化测试** | ✅ `tests/run.lua` **160 / 160 PASS** + `tests/test_v1.lua` **16 / 16 PASS**（共 **176** 项自动化套件全绿），外加 `tests/bench.lua` P5.2 规模与性能压力基准全部通过。 |
+| **L4 实机运行** | ⏳ **待执行 v1.0.0 隔离存档 L4 实机终验**（当前未宣称 v1.0.0 已完成实机验收；下节列明待执行 L4 检查清单）。 |
+
+### `tests/test_v1.lua` 16 项 v1.0.0 专项回归清单（16 / 16 PASS）
+
+1. `1.1` JSON 嵌套对象/数组、UTF-8/CJK、转义与代理对编解码
+2. `1.2` JSON 拒绝循环引用、深度 `>16`、体积 `>64KB`、`NaN/±Inf`，`sanitize` 剥离函数/userdata/线程
+3. `2.1` EventBus 全 23 个主题、`2s` 非终态去重冷却与终态主题免去重
+4. `2.2` EventBus 重入保护、风暴上限、严格原始类型 `ModRef`、64 槽环形回绕与会话重置
+5. `3.1` Journal v1/v2 兼容读取、`__index` 垫片、v3 15 列往返读写及损坏 fail-closed
+6. `3.2` Journal 跨据点同物并发、同据点同物串行、调拨防重入锁与单调部分交付推进
+7. `4.1` 多来源需求 CRUD、3 来源竞争（PalWorld / PalEconomy / PalWar）、交付分摊、取消与 TSV 隔离（`player` 不落 `demands-*.tsv`）
+8. `5.1` 7 桶库存核算、部分预留、TTL 过期、提交核销、优先级抢占+原子回滚、`reconcile` 调和与规划器保护
+9. `6.1` 全部 17 个 Service API 方法直调 + 严格原始类型 `ModRef` JSON-RPC + 门控守卫 + 32KB 摘要截断
+10. `7.1` 据点 4 态可用性分类（`player_present` / `loaded_remote` / `temporarily_blocked` / `unloaded_or_inaccessible`）、未加载据点防调拨与 `abstractSimHook` 隔离
+11. `8.1` P5.4 兼容模式 1（单人独立零外部干预）与模式 2（第三方物品 / Lv.10 帕鲁 / 外部工位接管避让）
+12. `8.2` P5.4 兼容模式 3（PalWorld + PalEconomy + PalWar 同步 `ModRef` 协同）与模式 4（异常/恶意 RPC 与失联 MOD 故障隔离）
+13. `9.1` UI 单人零额外胶囊 vs 外部模式渐进式披露、引擎检视器中英双语零重叠、稳态 0 重建/0 构造及 DPI `SetRenderScale` 钳制
+14. `9.2` `diagnostics.buildDemandInspector -> panel.show` 契约（`completedQty`、`reservedQty/requestedQty`、4 态可用性标签渲染）
+15. `10.1` 连续 **20 轮 `LoadMapPreHook`** 切图重入压力：0 泄漏定时器、0 过期 RPC 串单、`PIC_STATE` 与 `sessionToken` 干净轮转
+16. `10.2` 确定性随机种子 100 步故障注入：严格库存守恒与零崩溃
+
+### P5.2 规模与性能压力基准（`tests/bench.lua`，Lua 5.4，对比 v0.8.0 基线）
+
+- **空闲 `onHudTick` 快速路径（10,000 ticks：`pumpRpc` + `events.flush` + `timerQueue:drain`）**：
+  - `P50 = 0.002 ms`、`P95 = 0.002 ms`、`P99 = 0.002 ms`（`833,333 ops/s`，`MemDelta = 0.62 KB`）。
+- **规模矩阵（`compilePlannerGoals + reconcile + getEffectiveReserves + nextForGoals` 对比 v0.8.0 `planner.nextForGoals`）**：
+
+| 规模 (`Demands × Bases`) | v0.8.0 基线 (`P95`) | v1.0.0 全管线 (`P95`) | v1.0.0 内存 (`Mem`) |
+| --- | ---: | ---: | ---: |
+| `10 demands × 3 bases` | `0.027 ms` | `0.055 ms` | `823 KB` |
+| `50 demands × 10 bases` | `0.043 ms` | `0.156 ms` | `899 KB` |
+| `100 demands × 20 bases` | `0.094 ms` | `0.250 ms` | `902 KB` |
+| `500 demands × 50 bases`（极限仿真） | `0.250 ms` | `0.812 ms` (`P99=0.812 ms`, `Max=0.812 ms`, `1,326 ops/s`) | `1,456 KB` |
+
+- **`ModRef` JSON-RPC 突发吞吐（`8 req/tick × 200 ticks = 1,600 RPCs`）**：
+  - 每 tick 往返 `P50 = 1.000 ms`、`P95 = 2.000 ms`、`P99 = 2.000 ms`（`5,614 RPC/s`）。
+- **200 轮长跑内存稳定性（完整提交/预留/调和/过期/取消 + 事件 + 规划闭环）**：
+  - `0.565 ms/iter`，内存轨迹 `Start = 755 KB -> Peak = 1,328 KB -> End = 1,084 KB`（无持续泄漏）。
+
+### ⏳ 待执行 v1.0.0 隔离存档 L4 实机终验清单
+
+在 `-UserDir` 隔离存档环境下部署全部 18 个脚本后，需逐项实测以下关键场景并归档 `UE4SS.log`：
+1. **返回标题与切图重入（`LoadMapPreHook`）**：同一游戏进程内多次进出隔离世界，确认面板/定时器干净重置、0 原生访问冲突崩溃、`PIC_STATE` 与 `PIC_SESSION_TOKEN` 正常轮转；
+2. **外部需求 + 玩家既有持续目标协同**：验证多来源需求合并调度、7 桶 `safetyReserve` 保护玩家库存不被外部需求透支，以及顶栏「工业引擎与据点状态检视器」弹窗正常展示；
+3. **跨据点同物并发生产**：两个已加载据点同时各自受理并完成同一物品订单，验证 Journal v3 15 列写入、各自基线独立核销与 `delivered` 部分交付进度；
+4. **流式卸载据点保护（`streamed_out`）**：玩家远离某据点使其结构流式卸载后，确认 `baseAvailability` 判定为 `unloaded_or_inaccessible` 并阻止非法调拨与错乱下单，靠近重新加载后恢复；
+5. **农田 / 牧场 / 自动远征 / 断电应急 / 90 秒停滞自愈检查点**：按受控条件核验农田选种到收获周期、牧场在岗掉落、自动远征派遣、低电量 `suit=4` 应急发电派工与 `90s` 停滞解派升级。
+
 ## v0.8.0 发布构建（2026-12-07，UTC+8）
 
 - **L1 代码**：基于 `22d4b26` 承接未提交的 `main.lua`，修复候选排序、ETA 据点范围与采集缺料刷新，补充三项回归。
