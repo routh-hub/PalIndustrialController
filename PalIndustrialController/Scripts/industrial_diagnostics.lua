@@ -673,6 +673,12 @@ end
 
 -- ============================================================================
 -- 2. Dispatched Pals & Expedition Summaries
+
+local function expeditionAutoCollecting(deps, expedition)
+    local cfg = deps.cfg or {}
+    return cfg.experimentalAutoExpedition == true and deps.automation == true and not deps.blocked
+        and not (expedition and cfg.disabledStations and cfg.disabledStations[expedition.id])
+end
 -- ============================================================================
 
 function M.buildDispatchedPals(deps, arg1, arg2, arg3)
@@ -740,7 +746,11 @@ function M.buildDispatchedPals(deps, arg1, arg2, arg3)
                 local targetText = previewSuffix and (missionName .. " · " .. previewSuffix) or missionName
                 local stateText
                 if e.state == 3 then
-                    stateText = en and "Claim at station" or "待领奖 (回所领)"
+                    if expeditionAutoCollecting(deps, e) then
+                        stateText = en and "Auto-claim pending" or "等待自动入库"
+                    else
+                        stateText = en and "Rewards ready" or "待领取奖励"
+                    end
                 elseif type(e.remainSeconds) == "number" then
                     local mins = math.max(1, math.ceil(e.remainSeconds / 60))
                     if type(e.progress) == "number" then
@@ -906,11 +916,12 @@ function M.buildExpeditionSummary(deps, arg1, arg2, arg3)
     local exps = snap and snap.expeditions
     if type(exps) ~= "table" or #exps == 0 then return nil, nil end
     local game = deps.game or {}
-    local ready, running, reward, minRemain = 0, 0, 0, nil
+    local ready, running, reward, autoReward, minRemain = 0, 0, 0, 0, nil
     local runningPals, singleRunning, singleReward = 0, nil, nil
     for _, e in ipairs(exps) do
         if e.state == 3 then
             reward = reward + 1
+            if expeditionAutoCollecting(deps, e) then autoReward = autoReward + 1 end
             singleReward = e
         elseif e.state == 2 then
             running = running + 1
@@ -931,10 +942,10 @@ function M.buildExpeditionSummary(deps, arg1, arg2, arg3)
     local parts = {}
     if reward > 0 then
         local mName = reward == 1 and missionText(singleReward) or nil
-        if mName then
-            parts[#parts + 1] = (en and "%s ready to claim" or "%s 待到远征所领奖"):format(mName)
+        if autoReward == reward then
+            parts[#parts + 1] = (en and "%s awaiting auto-claim" or "%s 等待奖励入库"):format(mName or tostring(reward))
         else
-            parts[#parts + 1] = (en and "%d to claim at station" or "%d 请到远征所领奖"):format(reward)
+            parts[#parts + 1] = (en and "%s rewards ready" or "%s 待领取奖励"):format(mName or tostring(reward))
         end
     end
     if running > 0 then
@@ -1066,7 +1077,17 @@ function M.describeResourceSupport(deps, arg1, arg2, arg3)
             end
         end
         local itemStr = itemId and resolveItemLabel(deps, context, itemId) or (en and "this material" or "该材料")
-        if lockedMatched and not matchedMission then
+        if reward > 0 then
+            expText = en and "An expedition has finished. The station can dispatch again when its rewards have been collected."
+                or "远征已完成，奖励领完后可开始下一轮。"
+            if expeditionAutoCollecting(deps) then
+                expStepHint = en and "Rewards are moved automatically to available storage at the expedition base."
+                    or "奖励会自动送入远征所所在据点有空间的仓库。"
+            else
+                expStepHint = en and "Claim at the station, or enable Auto-Expedition and resume automation."
+                    or "可在原版远征所领取，或开启「远征自动」并继续运行。"
+            end
+        elseif lockedMatched and not matchedMission then
             expText = (en and "Auto-expedition skipped: an expedition destination drops %s, but it is still locked (unlock it first)."
                 or "未自动派远征原因：存在可产出「%s」的远征目的地，但该目的地尚未解锁，系统无法自动派遣。"):format(itemStr)
             expStepHint = (en and "Unlock the required expedition destination first, or gather/farm %s manually."
@@ -1076,19 +1097,14 @@ function M.describeResourceSupport(deps, arg1, arg2, arg3)
                 or "未自动派远征原因：当前已解锁的 %d 个远征目的地奖励中均不含「%s」（可能未解锁对应目的地，或该材料无法通过远征产出）。"):format(totalMissions, itemStr)
             expStepHint = (en and "Unlock a higher-tier expedition destination that drops %s, or gather/farm it manually."
                 or "请先解锁可产出「%s」的远征目的地，或直接手动采集/讨伐获取。"):format(itemStr)
-        elseif reward > 0 then
-            expText = en and "Auto-expedition skipped: an expedition has finished and awaits reward collection at the vanilla Expedition Station."
-                or "未自动派远征原因：远征所已有完成任务待领奖，需先前往原版远征所领奖后才能派下一轮。"
-            expStepHint = en and "Claim the completed expedition reward at the vanilla station first, then keep Auto-Expedition ON."
-                or "请先前往原版远征所领取奖励，领完后保持「远征自动：开」即可自动派发。"
         elseif running > 0 then
             local remStr = minRemain
                 and ((en and " (~%dm left)" or "（约剩 %d 分钟）"):format(math.max(1, math.ceil(minRemain / 60))))
                 or ""
             expText = (en and "Auto-expedition skipped: your Expedition Station is currently busy on another mission%s; it cannot launch a new one until that finishes and rewards are claimed."
                 or "未自动派远征原因：远征所正在执行其他远征任务%s，需等当前任务结束并领奖后才能自动派遣。"):format(remStr)
-            expStepHint = en and "Wait for the active expedition to finish and claim rewards, or gather this material manually if urgent."
-                or "等待当前远征结束并到远征所领奖；若急需该材料，也可先手动采集/讨伐。"
+            expStepHint = en and "Wait for the expedition to finish. With Auto-Expedition running, rewards go to base storage."
+                or "等待当前远征完成。远征自动运行时，奖励会送入据点仓库。"
         elseif not cfg.experimentalAutoExpedition then
             expText = matchedMission
                 and (en and "Auto-expedition skipped: a matching unlocked destination exists, but Auto-Expedition is OFF."
@@ -1103,10 +1119,10 @@ function M.describeResourceSupport(deps, arg1, arg2, arg3)
             expStepHint = en and "Click 'Resume' at the top right to start automatic expedition dispatch."
                 or "点击上方「继续运行」即可触发自动远征派遣。"
         elseif totalMissions == 0 then
-            expText = en and "Auto-expedition skipped: unlocked expedition destinations have not been read yet (approach or open the Expedition Station UI once)."
-                or "未自动派远征原因：未能读取到已解锁的远征目的地列表（请靠近或打开一次远征所界面后再试）。"
-            expStepHint = en and "Approach or open your Expedition Station once, then click 'Re-plan & Retry'."
-                or "靠近或打开一次原版远征所界面以刷新任务列表，再点击「立即重规划并重试」。"
+            expText = en and "The unlocked destination list is currently unavailable."
+                or "当前还未读到已解锁的远征目的地列表。"
+            expStepHint = en and "Choose a destination at the vanilla station if you want to change the selected mission."
+                or "如需切换目的地，可在原版远征所里选择。"
         elseif rt.lastExpeditionError and rt.lastExpeditionError ~= "" then
             expText = (en and "Auto-expedition skipped: last native launch was rejected (%s; e.g. insufficient team firepower or not at expedition base)."
                 or "未自动派远征原因：上次自动派遣未通过原版校验（%s；常见原因：队伍战力不足或不在远征所据点）。"):format(rt.lastExpeditionError)
@@ -1822,6 +1838,10 @@ function M.reviewReasonCopy(deps, recOrCode, langOrEn)
         return en and "Cross-base transfer not confirmed" or "跨据点调拨未即时确认",
             en and "Check source/dest chests to confirm whether items moved, then confirm below."
                 or "核对来源与目标据点箱子库存是否已转移，确认无误后点击下方解除锁定。"
+    elseif reasonCode == "expedition_reward_unconfirmed" then
+        return en and "Expedition reward needs review" or "远征奖励待核验",
+            en and "Check the Expedition Station reward slots and the base chest before resuming."
+                or "核对远征所奖励槽和据点仓库后再继续运行。"
     elseif reasonCode == "chest_changed" then
         return en and "Base chests changed during order" or "生产期间据点箱子发生变动",
             en and "Check station queue and chest stock for finished items, then confirm below."
@@ -1898,13 +1918,25 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
             local srcStock = (srcObj and srcObj.stock and tonumber(srcObj.stock[pendingTransfer.item])) or 0
             local dstStock = (dstObj and dstObj.stock and tonumber(dstObj.stock[pendingTransfer.item])) or 0
             local qty = tonumber(pendingTransfer.count) or 0
-            local reasonLabel, checkHint = M.reviewReasonCopy(deps, pendingTransfer.reasonCode or "transfer_unconfirmed", en)
+            local reasonCode = pendingTransfer.reasonCode or "transfer_unconfirmed"
+            local reasonLabel, checkHint = M.reviewReasonCopy(deps, reasonCode, en)
             local evidence = (en and "Source stock %d · Dest stock %d" or "来源库存 %d · 目标库存 %d"):format(srcStock, dstStock)
+            local location = srcCamp .. " → " .. dstCamp
+            if reasonCode == "expedition_reward_unconfirmed" then
+                local station, chest = (pendingTransfer.storageKey or ""):match("^(%x+),%x+,(%x+)$")
+                location = dstCamp
+                if station and chest then
+                    evidence = (en and "Station %s → Chest %s · Before %d" or "远征所 %s → 仓库 %s · 原库存 %d")
+                        :format(station:sub(-6), chest:sub(-6), pendingTransfer.baseline or 0)
+                else
+                    evidence = en and "Expedition Station → Base storage" or "远征所 → 据点仓库"
+                end
+            end
             items[#items + 1] = {
                 kind = "transfer",
-                reasonCode = pendingTransfer.reasonCode or "transfer_unconfirmed",
+                reasonCode = reasonCode,
                 reasonLabel = reasonLabel,
-                camp = srcCamp .. " → " .. dstCamp,
+                camp = location,
                 item = ("%s ×%d"):format(resolveItemLabel(deps, context, pendingTransfer.item), qty),
                 evidence = evidence,
                 checkHint = checkHint,

@@ -6,7 +6,7 @@
 
 1. **备份与准备**：关闭游戏，备份 `%LOCALAPPDATA%\Pal\Saved\SaveGames` 和旧版 `PalIndustrialController` 整个目录（含所有 `*.tsv`）。
 2. **安装 UE4SS**：在 Steam 创意工坊或 GitHub 安装并启用 UE4SS Experimental (Palworld)。
-3. **部署 18 模块**：将 `PalIndustrialController` 放入游戏目录 `Mods/NativeMods/UE4SS/Mods/`，保留 `enabled.txt`（v1.0.0 包含 `Scripts/` 下 **18 个纯核心 `.lua` 脚本**：11 个原有模块 + 7 个新增工业引擎模块 `industrial_json.lua`、`industrial_events.lua`、`industrial_demand.lua`、`industrial_reservation.lua`、`industrial_service.lua`、`industrial_runtime.lua`、`industrial_diagnostics.lua`）。
+3. **部署 19 个脚本**。将 `PalIndustrialController` 放入游戏目录 `Mods/NativeMods/UE4SS/Mods/`，保留 `enabled.txt` 和 `Scripts/` 中的全部 Lua 文件。
 4. **无缝保留既有配置**：升级时直接保留原有的 `goals-*.tsv`、`config-*.tsv`、`orders-*.tsv`（及旧版 `targets-*.tsv`）：
    - `goals-*.tsv`（v1）与 `config-*.tsv`（v1）100% 兼容；
    - `orders-*.tsv` 自动兼容读取 v1/v2 并在写入时升级至 15 列 **Journal v3**；
@@ -21,7 +21,7 @@ v1.0.0 重构为 **中性深石板（Neutral Dark Slate）** 低疲劳配色，�
 - **渐进式披露「工业引擎检视器」**：纯单人模式顶栏保持极简（**0 额外按钮**）；当存在外部 MOD（如 PalWorld / PalEconomy / PalWar / PalEmpire）提交的需求或战略预留时，顶栏自动出现紫色胶囊按钮 **「外部需求 X · 预留 Y」**，点击打开池化 **「工业引擎与据点状态检视器」** 弹窗，直观查看外部需求进度、7 桶库存预留及全公会据点 4 态（当前据点 / 远程已加载 / 暂时受阻 / 未加载）。
 - **搜索与模糊匹配**：搜索框由 GameThread 每 `200 ms` 自动轮询检测文本变化（不劫持 `Space` 键、不覆写输入法文本），内置 6 级 UTF-8 容错模糊搜索。
 - **设定增量批次 / 维持库存目标**：默认「单次制造」填写增量数量（默认 `10`），可点击切换为「维持库存」，支持高 / 普通 / 低三档优先级、共用前置合批与实时 ETA 提示。
-- **卡片 1（据点生产与远征）**：显示当前据点坐标 `据点 (X, Y)`、运行/暂停状态、已派帕鲁中文名与对应设施、实时远征状态与 `FDateTime` 倒计时（自动远征默认关闭，奖励请在原版远征所手动领取）。
+- **卡片 1（据点生产与远征）**显示据点坐标、运行状态、已派帕鲁和对应设施，并自动刷新远征状态与倒计时。开启「远征自动」并点击「继续运行」后，奖励会尝试送入远征所所在据点的仓库。「远征自动」默认关闭，也可以在原版远征所手动领取。
 - **卡片 2（分级告警与 2 个就地弹窗）**：
   - 严格分离**红色硬故障/人工核对（`error`）**与**琥珀色提示（`warn`）**（含外部占用避让 `external_conflict`）。
   - 点击可核验条目或红色横幅打开 **「待核验订单与调拨 · 一键接管」** 弹窗；点击阻塞条目打开 **「异常详情」** 弹窗并支持「立即重规划并重试」。

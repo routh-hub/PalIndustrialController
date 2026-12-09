@@ -9,7 +9,7 @@
 ### 1.1 升级步骤
 
 1. **关闭游戏并备份**：备份游戏存档 `%LOCALAPPDATA%\Pal\Saved\SaveGames` 以及当前 MOD 文件夹 `Mods/NativeMods/UE4SS/Mods/PalIndustrialController/`（包含全部 `*.tsv`）。
-2. **更新脚本目录**：将新版 `PalIndustrialController/Scripts/`（共 **18 个 `.lua` 模块**）覆盖至 MOD 的 `Scripts/` 目录，确保保留 `enabled.txt`。
+2. **更新脚本目录**。将新版 `PalIndustrialController/Scripts/` 的 **19 个 Lua 脚本**覆盖至 MOD 的 `Scripts/`，确保保留 `enabled.txt`。
 3. **保留全部既有 TSV 数据**：无需删除或手工迁移原有的 `goals-*.tsv`、`orders-*.tsv`、`config-*.tsv`（也无需删除历史 `targets-*.tsv`）。
 4. **验证加载**：进入游戏世界后查看 `UE4SS.log`，确认出现：
    - `[PalIndustrialController] Input/timer driver: GameThread TickWorldHUDs hook (single-threaded)`

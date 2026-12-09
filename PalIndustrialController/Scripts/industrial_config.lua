@@ -1,23 +1,27 @@
-local journal = require("industrial_journal")
+local util = require("industrial_util")
 
 local M = {}
 
 local HEADER = "PalIndustrialConfig\t1"
 
 M.campRoles = { "general", "mining", "smelting", "manufacturing", "farming" }
+local VALID_ROLES = {}
+for i = 1, #M.campRoles do VALID_ROLES[M.campRoles[i]] = true end
+
+local BOOL_KEYS = {
+    { key = "palAutoDispatch", default = true },
+    { key = "remoteDispatch", default = true },
+    { key = "experimentalRemoteDispatch", default = false },
+    { key = "experimentalPalAutoAssign", default = false },
+    { key = "experimentalAutoExpedition", default = false },
+}
+local BOOL_DEFAULTS = {}
+for i = 1, #BOOL_KEYS do BOOL_DEFAULTS[BOOL_KEYS[i].key] = BOOL_KEYS[i].default end
 
 function M.defaults()
-    return {
-        language = "zh-CN",
-        goalHysteresisPct = 10,
-        palAutoDispatch = true,
-        remoteDispatch = true,
-        experimentalRemoteDispatch = false,
-        experimentalPalAutoAssign = false,
-        experimentalAutoExpedition = false,
-        campRoles = {},
-        disabledStations = {},
-    }
+    local cfg = { language = "zh-CN", goalHysteresisPct = 10, campRoles = {}, disabledStations = {} }
+    for i = 1, #BOOL_KEYS do cfg[BOOL_KEYS[i].key] = BOOL_KEYS[i].default end
+    return cfg
 end
 
 local function parseBool(v, fallback)
@@ -26,97 +30,64 @@ local function parseBool(v, fallback)
     return fallback
 end
 
-local function validChoice(list, value)
-    for _, v in ipairs(list) do
-        if v == value then return true end
-    end
-    return false
-end
-
 function M.read(path)
     local cfg = M.defaults()
-    local file = io.open(path, "rb") or io.open(path .. ".previous", "rb")
-    if not file then return cfg end
-    local header = file:read("*l")
-    if header then header = header:gsub("\r$", "") end
-    if header ~= HEADER then
-        file:close()
-        return cfg, "配置文件版本不兼容，已回退默认配置"
-    end
-    for rawLine in file:lines() do
-        local line = rawLine:gsub("\r$", "")
+    local lines, status = util.readTsvLines(path, true)
+    if status ~= "ok" then return cfg end
+    if lines[1] ~= HEADER then return cfg, "配置文件版本不兼容，已回退默认配置" end
+    for i = 2, #lines do
+        local line = lines[i]
         if line ~= "" then
-            local key, value = line:match("^([%w_%.:%-]+)\t(.*)$")
-            if not key then
-                file:close()
+            local cols = util.splitTabs(line)
+            local key = cols[1]
+            if #cols < 2 or not key:match("^[%w_%.:%-]+$") then
                 return M.defaults(), "配置文件格式损坏，已回退默认配置"
             end
+            local value = #cols == 2 and cols[2] or table.concat(cols, "\t", 2)
             if key == "language" and (value == "zh-CN" or value == "en-US") then
                 cfg.language = value
             elseif key == "goalHysteresisPct" then
-                local n = tonumber(value)
-                if type(n) == "number" and n == math.floor(n) then
-                    n = math.floor(n)
-                    if n < 0 then n = 0 elseif n > 50 then n = 50 end
-                    cfg.goalHysteresisPct = n
-                end
-            elseif key == "palAutoDispatch" then
-                cfg.palAutoDispatch = parseBool(value, true)
-            elseif key == "remoteDispatch" then
-                cfg.remoteDispatch = parseBool(value, true)
-            elseif key == "experimentalRemoteDispatch" then
-                cfg.experimentalRemoteDispatch = parseBool(value, false)
-            elseif key == "experimentalPalAutoAssign" then
-                cfg.experimentalPalAutoAssign = parseBool(value, false)
-            elseif key == "experimentalAutoExpedition" then
-                cfg.experimentalAutoExpedition = parseBool(value, false)
+                local n = util.parseStrictInt(value)
+                if n then cfg.goalHysteresisPct = util.clampInt(n, 0, 50, 10) end
+            elseif BOOL_DEFAULTS[key] ~= nil then
+                cfg[key] = parseBool(value, BOOL_DEFAULTS[key])
             else
-                -- Ignore legacy/unknown keys cleanly while preserving campRoles and disabledStations.
                 local campId = key:match("^role%.(%x+)$")
-                if campId and validChoice(M.campRoles, value) then
-                    cfg.campRoles[campId] = value
-                end
+                if campId and VALID_ROLES[value] then cfg.campRoles[campId] = value end
                 local stId = key:match("^disable%.(%x+)$")
-                if stId and parseBool(value, false) then
-                    cfg.disabledStations[stId] = true
-                end
+                if stId and parseBool(value, false) then cfg.disabledStations[stId] = true end
             end
         end
     end
-    file:close()
     return cfg
 end
 
 function M.write(path, cfg)
+    cfg = cfg or {}
     local lines = {
         HEADER,
         "language\t" .. tostring(cfg.language or "zh-CN"),
-        "goalHysteresisPct\t" .. tostring(math.max(0, math.min(50, math.floor(tonumber(cfg.goalHysteresisPct) or 10)))),
-        "palAutoDispatch\t" .. (cfg.palAutoDispatch ~= false and "1" or "0"),
-        "remoteDispatch\t" .. (cfg.remoteDispatch ~= false and "1" or "0"),
-        "experimentalRemoteDispatch\t" .. (cfg.experimentalRemoteDispatch == true and "1" or "0"),
-        "experimentalPalAutoAssign\t" .. (cfg.experimentalPalAutoAssign == true and "1" or "0"),
-        "experimentalAutoExpedition\t" .. (cfg.experimentalAutoExpedition == true and "1" or "0"),
+        "goalHysteresisPct\t" .. tostring(util.clampInt(cfg.goalHysteresisPct, 0, 50, 10)),
     }
-    local roleLines = {}
+    for i = 1, #BOOL_KEYS do
+        local b = BOOL_KEYS[i]
+        local enabled = b.default and (cfg[b.key] ~= false) or (cfg[b.key] == true)
+        lines[#lines + 1] = b.key .. "\t" .. (enabled and "1" or "0")
+    end
+    local roleLines, disLines = {}, {}
     for campId, role in pairs(cfg.campRoles or {}) do
-        if campId:match("^%x+$") and validChoice(M.campRoles, role) and role ~= "general" then
+        if campId:match("^%x+$") and VALID_ROLES[role] and role ~= "general" then
             roleLines[#roleLines + 1] = "role." .. campId .. "\t" .. role
         end
     end
-    table.sort(roleLines)
-    for _, l in ipairs(roleLines) do lines[#lines + 1] = l end
-
-    local disLines = {}
     for stId, disabled in pairs(cfg.disabledStations or {}) do
-        if disabled and stId:match("^%x+$") then
-            disLines[#disLines + 1] = "disable." .. stId .. "\t1"
-        end
+        if disabled and stId:match("^%x+$") then disLines[#disLines + 1] = "disable." .. stId .. "\t1" end
     end
+    table.sort(roleLines)
     table.sort(disLines)
-    for _, l in ipairs(disLines) do lines[#lines + 1] = l end
-
-    return journal.replace(path, lines)
+    for i = 1, #roleLines do lines[#lines + 1] = roleLines[i] end
+    for i = 1, #disLines do lines[#lines + 1] = disLines[i] end
+    return util.atomicReplace(path, lines)
 end
 
 return M

@@ -4762,12 +4762,11 @@ test("v0.7.0-rc.1 Expedition mission picker, UIModel start & unselect rollback, 
     local function boxesOverlap(a, b)
         return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
     end
-    assert(game.collectExpeditionRewards == nil, "reward transfer must stay in the native UI")
     for _, kind in ipairs({ "start", "reward" }) do
         local view = dashboard.goalConsole(snap, {}, {
             lang = "zh-CN", automation = true, campId = "c1", campLabel = "主基地",
             palPlanNote = "已调配 2 只帕鲁",
-            expeditionSummary = kind == "reward" and "远征：1 请到远征所领奖" or "远征：1 空闲",
+            expeditionSummary = kind == "reward" and "远征：1 等待奖励入库" or "远征：1 空闲",
             expeditionActionKind = kind == "start" and "start" or nil,
             autoExpedition = kind == "start",
             page = 1,
@@ -8395,7 +8394,7 @@ local function newMainHarness(opts)
             end
             return nil
         end,
-        FindModel = function() return { IsValid = valid } end,
+        FindModel = function() return { IsValid = valid, GroupIdBelongTo = world.guildGuid } end,
     }
     local itemNetwork = { IsValid = valid, RequestMoveToContainer_ToServer = function(...)
         assert(controls.moveRequest, "unexpected transfer request")
@@ -16715,6 +16714,111 @@ test("Gatherer collects a newly missing ingredient before the idle throttle expi
     end, debug.traceback)
     planner.nextForGoals = originalNext
     game.collectStationOutput = originalCollect
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("Expedition auto-claims in the background, verifies both inventories and reads native Ready without F", function()
+    local journal = require("industrial_journal")
+    local now = 1700550100
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = {} } },
+        fixedTime = function() return now end,
+        preSeed = function(paths)
+            local config = require("industrial_config")
+            local cfg = config.defaults()
+            cfg.palAutoDispatch = false
+            assert(config.write(paths.configPath, cfg))
+        end,
+    })
+    local ok, err = xpcall(function()
+        local camp = h.world.camps[1]
+        local function valid() return true end
+        local stationId = { A = 803, B = 0, C = 0, D = 0 }
+        local sourceId = { ID = { A = 804, B = 0, C = 0, D = 0 } }
+        local reward = {
+            IsValid = valid, StackCount = 4, ItemId = { StaticId = FName("Ore") },
+            GetSlotId = function() return { ContainerId = sourceId, SlotIndex = 0 } end,
+        }
+        local source = {
+            IsValid = valid, ItemSlotArray = { reward },
+            GetId = function() return sourceId end,
+            GetItemStackCount64 = function() return reward.StackCount end,
+        }
+        local model = {
+            _idA = stationId.A, _valid = true, IsValid = valid, State = 2,
+            GetBaseCampIdBelongTo = function() return camp.guid end,
+            GetInstanceId = function() return stationId end,
+            GetModelInstanceId = function() return stationId end,
+            GetItemContainerModule = function()
+                return { IsValid = valid, GetContainer = function() return source end }
+            end,
+        }
+        h.world.expeditions[1] = model
+        local moves, resultMode = 0, "partial"
+        h.controls.moveRequest = function(_, _, _, slots)
+            moves = moves + 1
+            local records = assert(journal.read(h.ordersPath))
+            assert(records[false] and records[false].manual, "intent must exist on disk before native movement")
+            equal(records[false].item, "Ore")
+            equal(records[false].first, camp.hex)
+            equal(records[false].second, camp.hex)
+            equal(records[false].count, slots[1].Num)
+            equal(records[false].baseline, h.world.stockByCamp[camp.hex].Ore or 0)
+            assert(records[false].storageKey:find(game.guid(sourceId.ID), 1, true))
+            equal(slots[1].SlotId.ContainerId, sourceId)
+            if resultMode == "uncertain" then return end
+            local moved = resultMode == "partial" and 2 or slots[1].Num
+            reward.StackCount = reward.StackCount - moved
+            local stock = h.world.stockByCamp[camp.hex]
+            stock.Ore = (stock.Ore or 0) + moved
+            if reward.StackCount == 0 then model.State = 1 end
+        end
+        local function tick(sec)
+            now = now + sec
+            h.advanceClock(sec)
+            h.fireLoop()
+            h.runAllDelays()
+        end
+        h.pressKey("F10")
+        h.runAllDelays()
+        h.clickButtonByText("继续运行")
+        model.State = 3
+        tick(25)
+        equal(moves, 0)
+        h.clickButtonByText("远征自动：关")
+        h.pressKey("F10")
+        assert(not h.panel.isOpen())
+        tick(8)
+        equal(moves, 1)
+        equal(reward.StackCount, 2)
+        equal(assert(journal.read(h.ordersPath))[false], nil)
+
+        resultMode = "finish"
+        tick(8)
+        equal(moves, 2)
+        equal(h.world.stockByCamp[camp.hex].Ore, 4)
+        tick(8)
+        h.pressKey("F10")
+        h.runAllDelays()
+        assert(h.hasActiveText("1 空闲"), "station should become Ready without a native panel interaction")
+
+        resultMode = "uncertain"
+        model.State, reward.StackCount = 3, 3
+        tick(25)
+        equal(moves, 3)
+        assert(assert(journal.read(h.ordersPath))[false], "uncertain requests must leave the durable intent")
+        assert(h.hasActiveText("远征奖励待核验"), "the pending transfer must be visible immediately")
+        h.fireLoadMapPre()
+        tick(25)
+        h.pressKey("F10")
+        h.runAllDelays()
+        tick(25)
+        equal(moves, 3)
+        assert(h.hasActiveText("远征奖励待核验"), "the pending transfer must be visible after reloading")
+        equal(h.world.stockByCamp[camp.hex].Ore, 4)
+        equal(reward.StackCount, 3)
+    end, debug.traceback)
     h.cleanup()
     if not ok then error(err, 0) end
 end)

@@ -1,90 +1,47 @@
 local M = {}
 
+local util = require("industrial_util")
+local okGameMod, gameMod = pcall(require, "industrial_game")
+local isFiniteNumber = util.isFiniteNumber
+local sortedKeys = util.sortedKeys
+
 -- Verified against CXXHeaderDump/Pal_enums.hpp (EPalWorkSuitability)
 M.suitabilityNames = {
-    [1] = "生火",
-    [2] = "浇水",
-    [3] = "播种",
-    [4] = "发电",
-    [5] = "手工作业",
-    [6] = "采集",
-    [7] = "伐木",
-    [8] = "采矿",
-    [9] = "采油",
-    [10] = "制药",
-    [11] = "冷却",
-    [12] = "搬运",
-    [13] = "牧场",
+    [1] = "生火", [2] = "浇水", [3] = "播种", [4] = "发电", [5] = "手工作业",
+    [6] = "采集", [7] = "伐木", [8] = "采矿", [9] = "采油", [10] = "制药",
+    [11] = "冷却", [12] = "搬运", [13] = "牧场",
 }
 
 M.suitabilityNamesEn = {
-    [1] = "Kindling",
-    [2] = "Watering",
-    [3] = "Planting",
-    [4] = "Generating Electricity",
-    [5] = "Handiwork",
-    [6] = "Gathering",
-    [7] = "Lumbering",
-    [8] = "Mining",
-    [9] = "Oil Extraction",
-    [10] = "Medicine Production",
-    [11] = "Cooling",
-    [12] = "Transporting",
-    [13] = "Farming",
+    [1] = "Kindling", [2] = "Watering", [3] = "Planting", [4] = "Generating Electricity",
+    [5] = "Handiwork", [6] = "Gathering", [7] = "Lumbering", [8] = "Mining",
+    [9] = "Oil Extraction", [10] = "Medicine Production", [11] = "Cooling",
+    [12] = "Transporting", [13] = "Farming",
 }
 
-local suitabilityShortNamesEn = {
-    [1] = "Kindling",
-    [2] = "Watering",
-    [3] = "Planting",
-    [4] = "Electricity",
-    [5] = "Handiwork",
-    [6] = "Gathering",
-    [7] = "Lumbering",
-    [8] = "Mining",
-    [9] = "Oil Extraction",
-    [10] = "Medicine",
-    [11] = "Cooling",
-    [12] = "Transporting",
-    [13] = "Farming",
-}
-
-local function isFiniteNumber(v)
-    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
-end
+local suitabilityShortEnOverride = { [4] = "Electricity", [10] = "Medicine" }
 
 local function stripControlChars(s)
     if type(s) ~= "string" or s == "" then return nil end
     local cleaned = s:gsub("[\r\n\t]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$")
-    if not cleaned or cleaned == "" then return nil end
-    return cleaned
+    return (cleaned and cleaned ~= "") and cleaned or nil
 end
 
 function M.suitabilityName(suitId, lang)
     local idx = isFiniteNumber(suitId) and math.floor(suitId) or nil
     if idx and idx == suitId and idx >= 1 and idx <= 13 then
         if lang == "en-US" then
-            return suitabilityShortNamesEn[idx] or ("Suit #" .. tostring(suitId))
+            return suitabilityShortEnOverride[idx] or M.suitabilityNamesEn[idx] or ("Suit #" .. tostring(suitId))
         end
         return M.suitabilityNames[idx] or ("工种#" .. tostring(suitId))
     end
-    if lang == "en-US" then
-        return "Suit #" .. tostring(suitId)
-    end
-    return "工种#" .. tostring(suitId)
+    return (lang == "en-US" and "Suit #" or "工种#") .. tostring(suitId)
 end
 
 -- Verified against CXXHeaderDump/Pal_enums.hpp (EPalBaseCampWorkerSickType)
 M.sickNames = {
-    [0] = "健康",
-    [1] = "感冒",
-    [2] = "扭伤",
-    [3] = "暴食",
-    [4] = "胃溃疡",
-    [5] = "骨折",
-    [6] = "虚弱",
-    [7] = "抑郁",
-    [8] = "不安",
+    [0] = "健康", [1] = "感冒", [2] = "扭伤", [3] = "暴食", [4] = "胃溃疡",
+    [5] = "骨折", [6] = "虚弱", [7] = "抑郁", [8] = "不安",
 }
 
 -- Verified vanilla Palworld base-suitability baseline (pure Lua read-only catalog).
@@ -128,34 +85,20 @@ end
 -- Pure-Lua read-only catalog of vanilla Palworld ranch Pal CharacterIDs -> dropped StaticItemIds.
 -- Avoids runtime MonsterParameterDataTable:ForEachRow traversal.
 M.ranchDrops = {
-    CowPal = { "Milk" },
-    ChickenPal = { "Egg" },
-    BeeKnight = { "Honey" },
-    CuteButterfly = { "Honey" },
-    SheepBall = { "Wool" },
-    Alpaca = { "Wool" },
-    WoolFox = { "Wool" },
-    SweetsSheep = { "CottonCandy" },
-    BerryGoat = { "Berries" },
-    Kelpie = { "PalFluid" },
-    Kelpie_Fire = { "FlameOrgan" },
-    LazyCatfish = { "HighQualityPalOil" },
-    LavaGirl = { "FlameOrgan" },
-    GhostBeast = { "Bone" },
-    GhostCandle = { "Bone" },
-    WhiteMoth = { "HighQualityCloth" },
+    CowPal = { "Milk" }, ChickenPal = { "Egg" }, BeeKnight = { "Honey" }, CuteButterfly = { "Honey" },
+    SheepBall = { "Wool" }, Alpaca = { "Wool" }, WoolFox = { "Wool" }, SweetsSheep = { "CottonCandy" },
+    BerryGoat = { "Berries" }, Kelpie = { "PalFluid" }, Kelpie_Fire = { "FlameOrgan" },
+    LazyCatfish = { "HighQualityPalOil" }, LavaGirl = { "FlameOrgan" }, GhostBeast = { "Bone" },
+    GhostCandle = { "Bone" }, WhiteMoth = { "HighQualityCloth" },
 }
 
 local function stripSpeciesPrefix(characterId)
+    if type(characterId) ~= "string" then return "" end
     local s = characterId
     while true do
-        local upper = s:upper()
-        if upper:sub(1, 5) == "BOSS_" then
-            s = s:sub(6)
-        elseif upper:sub(1, 9) == "PREDATOR_" then
-            s = s:sub(10)
-        elseif upper:sub(1, 4) == "GYM_" then
-            s = s:sub(5)
+        local stripped = util.stripSpeciesPrefix(s:upper())
+        if #stripped < #s then
+            s = s:sub(#s - #stripped + 1)
         else
             break
         end
@@ -203,6 +146,11 @@ end
 local function isPalNocturnal(pal)
     return pal.nocturnal == true or hasPalPassive(pal, "Nocturnal")
 end
+
+M.isPalSick = isPalSick
+M.isUnhealthy = isPalUnhealthy
+M.hasPassive = hasPalPassive
+M.isNocturnal = isPalNocturnal
 
 -- Returns { [itemId] = campId } for items actively produced by a workable non-disabled ranch
 -- in snapshot.ranches, or producible by an available healthy awake unfixed suit-13 Pal in a
@@ -254,12 +202,7 @@ function M.ranchSupplyItems(snapshot, workforce, disabledStations)
     end
 
     if type(workforce) == "table" and workforce.readable ~= false and type(workforce.camps) == "table" then
-        local campKeys = {}
-        for campId in pairs(campHasOpenRanch) do
-            campKeys[#campKeys + 1] = campId
-        end
-        table.sort(campKeys)
-        for _, campId in ipairs(campKeys) do
+        for _, campId in ipairs(sortedKeys(campHasOpenRanch)) do
             for _, pal in ipairs(workforce.camps[campId] or {}) do
                 local rank = pal.suitabilities and pal.suitabilities[13] or 0
                 if rank > 0
@@ -328,7 +271,7 @@ end
 
 -- Infers specialization roles ("general"|"mining"|"smelting"|"manufacturing"|"farming")
 -- for each camp in snapshot.camps, preserving explicit non-"general" roles.
-function M.inferCampRoles(snapshot, workforce, explicitRoles, disabledStationsArg)
+function M.inferCampRoles(snapshot, workforce, explicitRoles, disabledStationsArg, precomputedPower)
     local roles = {}
     local details = {}
     if type(snapshot) ~= "table" or type(snapshot.camps) ~= "table" then
@@ -398,7 +341,7 @@ function M.inferCampRoles(snapshot, workforce, explicitRoles, disabledStationsAr
     end
 
     -- 2. Add 0.5x live Pal suitability power per camp
-    local powerByCamp = M.campSuitabilityPower(workforce)
+    local powerByCamp = type(precomputedPower) == "table" and precomputedPower or M.campSuitabilityPower(workforce)
     for _, campId in ipairs(campOrder) do
         local cp = powerByCamp[campId]
         local sc = scoresByCamp[campId]
@@ -453,22 +396,10 @@ function M.inferCampRoles(snapshot, workforce, explicitRoles, disabledStationsAr
 end
 
 local ranchSpeciesZhNames = {
-    CowPal = "波霸牛",
-    ChickenPal = "皮皮鸡",
-    BeeKnight = "骑士蜂",
-    CuteButterfly = "幻悦蝶",
-    SheepBall = "棉悠悠",
-    Alpaca = "美露帕",
-    WoolFox = "玉藻狐",
-    SweetsSheep = "棉花糖",
-    BerryGoat = "灌木羊",
-    Kelpie = "水灵儿",
-    Kelpie_Fire = "火灵儿",
-    LazyCatfish = "趴趴鲶",
-    LavaGirl = "融焰娘",
-    WhiteMoth = "冰丝特",
-    GhostBeast = "噬魂兽",
-    GhostCandle = "冥灯鬼",
+    CowPal = "波霸牛", ChickenPal = "皮皮鸡", BeeKnight = "骑士蜂", CuteButterfly = "幻悦蝶",
+    SheepBall = "棉悠悠", Alpaca = "美露帕", WoolFox = "玉藻狐", SweetsSheep = "棉花糖",
+    BerryGoat = "灌木羊", Kelpie = "水灵儿", Kelpie_Fire = "火灵儿", LazyCatfish = "趴趴鲶",
+    LavaGirl = "融焰娘", WhiteMoth = "冰丝特", GhostBeast = "噬魂兽", GhostCandle = "冥灯鬼",
 }
 
 local function collectOwnedSpecies(workforce)
@@ -522,10 +453,7 @@ local function workersForCamp(workforce, campId)
                 return workforce.camps[campId]
             end
         else
-            local keys = {}
-            for k in pairs(workforce.camps) do keys[#keys + 1] = k end
-            table.sort(keys)
-            for _, k in ipairs(keys) do
+            for _, k in ipairs(sortedKeys(workforce.camps)) do
                 for _, pal in ipairs(workforce.camps[k] or {}) do
                     list[#list + 1] = pal
                 end
@@ -594,10 +522,7 @@ local function ranchSpeciesForItem(itemId)
     local out = {}
     if type(itemId) ~= "string" or itemId == "" then return out end
     local lower = itemId:lower()
-    local keys = {}
-    for k in pairs(M.ranchDrops) do keys[#keys + 1] = k end
-    table.sort(keys)
-    for _, spId in ipairs(keys) do
+    for _, spId in ipairs(sortedKeys(M.ranchDrops)) do
         local drops = M.ranchDrops[spId]
         if type(drops) == "table" then
             for _, d in ipairs(drops) do
@@ -684,38 +609,24 @@ function M.buildCapacityRecommendations(snapshot, workforce, ctx)
             addLine(en
                 and "No Power Generator built in this base; build a Power Generator and assign an Electricity Pal"
                 or "该据点尚未建造发电机，建议建造发电机并补充发电帕鲁")
-        elseif assigned == 0 then
-            local recs = topCatalogSpeciesForSuit(4, owned, en, 2)
-            local spText = table.concat(recs, ", ")
+        elseif assigned == 0 or ctx.code == "energy" then
+            local spText = table.concat(topCatalogSpeciesForSuit(4, owned, en, 2), ", ")
             recommendedSuit4Pal = true
-            addLine(en
-                and ("Power Generator has 0 workers; add/assign an Electricity Pal (%s)"):format(spText)
-                or ("发电机暂无发电帕鲁值守，建议补充或派遣发电帕鲁（%s）"):format(spText))
-        elseif ctx.code == "energy" then
-            local recs = topCatalogSpeciesForSuit(4, owned, en, 2)
-            local spText = table.concat(recs, ", ")
-            recommendedSuit4Pal = true
-            addLine(en
-                and ("Power capacity is overloaded; build another Power Generator or upgrade Electricity Pal (%s)"):format(spText)
-                or ("供电负荷偏高，建议增建发电机或提升发电帕鲁等级（%s）"):format(spText))
+            if assigned == 0 then
+                addLine(en
+                    and ("Power Generator has 0 workers; add/assign an Electricity Pal (%s)"):format(spText)
+                    or ("发电机暂无发电帕鲁值守，建议补充或派遣发电帕鲁（%s）"):format(spText))
+            else
+                addLine(en
+                    and ("Power capacity is overloaded; build another Power Generator or upgrade Electricity Pal (%s)"):format(spText)
+                    or ("供电负荷偏高，建议增建发电机或提升发电帕鲁等级（%s）"):format(spText))
+            end
         end
     end
 
     -- 3. Delivery stall check
     if #lines < 2 and ctx.code == "delivery_stall" then
-        local camp = nil
-        if type(snapshot) == "table" then
-            if type(snapshot.campById) == "table" and ctx.campId then
-                camp = snapshot.campById[ctx.campId]
-            elseif type(snapshot.camps) == "table" and ctx.campId then
-                for _, c in ipairs(snapshot.camps) do
-                    if type(c) == "table" and c.id == ctx.campId then
-                        camp = c
-                        break
-                    end
-                end
-            end
-        end
+        local camp = util.findCamp(snapshot, ctx.campId)
         local chestCount = camp and camp.chestCount or nil
         local transportCount = 0
         for _, pal in ipairs(workers) do
@@ -724,8 +635,7 @@ function M.buildCapacityRecommendations(snapshot, workforce, ctx)
                 transportCount = transportCount + 1
             end
         end
-        local recs = topCatalogSpeciesForSuit(12, owned, en, 2)
-        local spText = table.concat(recs, ", ")
+        local spText = table.concat(topCatalogSpeciesForSuit(12, owned, en, 2), ", ")
         if chestCount ~= nil and chestCount <= 0 then
             addLine(en
                 and "No storage chests in this base; build storage chests so Transport Pals can clear output"
@@ -747,18 +657,14 @@ function M.buildCapacityRecommendations(snapshot, workforce, ctx)
         local suitName = en
             and (M.suitabilityNamesEn[suitId] or ("Suitability " .. tostring(suitId)))
             or (M.suitabilityNames[suitId] or ("适应性" .. tostring(suitId)))
-        local disabledCount = 0
-        local enabledCount = 0
-        local maxEnabledRank = 0
+        local disabledCount, enabledCount, maxEnabledRank = 0, 0, 0
         for _, pal in ipairs(workers) do
             local rank = pal.suitabilities and pal.suitabilities[suitId] or 0
             if pal.disabled and pal.disabled[suitId] == true then
                 disabledCount = disabledCount + 1
             elseif rank > 0 then
                 enabledCount = enabledCount + 1
-                if rank > maxEnabledRank then
-                    maxEnabledRank = rank
-                end
+                if rank > maxEnabledRank then maxEnabledRank = rank end
             end
         end
         if disabledCount > 0 then
@@ -769,15 +675,11 @@ function M.buildCapacityRecommendations(snapshot, workforce, ctx)
             local recs, topRank = topCatalogSpeciesForSuit(suitId, owned, en, 2)
             local spText = table.concat(recs, ", ")
             if enabledCount == 0 then
-                if #recs > 0 then
-                    addLine(en
-                        and ("No %s Pal in this base; recommended: %s"):format(suitName, spText)
+                addLine(#recs > 0
+                    and (en and ("No %s Pal in this base; recommended: %s"):format(suitName, spText)
                         or ("据点缺少「%s」帕鲁，推荐补充：%s"):format(suitName, spText))
-                else
-                    addLine(en
-                        and ("No %s Pal available in this base"):format(suitName)
-                        or ("据点缺少「%s」帕鲁"):format(suitName))
-                end
+                    or (en and ("No %s Pal available in this base"):format(suitName)
+                        or ("据点缺少「%s」帕鲁"):format(suitName)))
             elseif maxEnabledRank <= 1 and #recs > 0 and topRank > maxEnabledRank then
                 addLine(en
                     and ("Low-Lv %s workforce (max Lv.%d); recommended upgrades: %s"):format(suitName, maxEnabledRank, spText)
@@ -786,10 +688,7 @@ function M.buildCapacityRecommendations(snapshot, workforce, ctx)
         end
     end
 
-    return {
-        lines = lines,
-        summary = lines[1],
-    }
+    return { lines = lines, summary = lines[1] }
 end
 
 function M.detectConflicts(modsParentDir, extraMods)
@@ -809,53 +708,37 @@ function M.detectConflicts(modsParentDir, extraMods)
     return found
 end
 
-local function callIsValid(obj)
-    return obj:IsValid()
-end
-
-local function readGuidFields(value)
-    return value.A, value.B, value.C, value.D
-end
-
-local function getElemGetter(elem)
-    return elem.get
-end
-
-local function callToString(value)
-    return value:ToString()
-end
-
+local function callIsValid(obj) return obj:IsValid() end
+local function readGuidFields(v) return v.A, v.B, v.C, v.D end
+local function getElemGetter(elem) return elem.get end
+local function callToString(v) return v:ToString() end
 local function callGetSuitRank(indiv, s)
-    if indiv.GetWorkSuitabilityRankWithCharacterRank then
-        return indiv:GetWorkSuitabilityRankWithCharacterRank(s)
-    end
-    return 0
+    return indiv.GetWorkSuitabilityRankWithCharacterRank and indiv:GetWorkSuitabilityRankWithCharacterRank(s) or 0
 end
-
 local function callGetCraftSpeed(indiv, s)
-    if indiv.GetCraftSpeed_withBuff_WorkSuitability then
-        return indiv:GetCraftSpeed_withBuff_WorkSuitability(s)
-    end
-    return 0
+    return indiv.GetCraftSpeed_withBuff_WorkSuitability and indiv:GetCraftSpeed_withBuff_WorkSuitability(s) or 0
 end
 
-local function isValid(obj)
+local isValid = (okGameMod and gameMod and gameMod.valid) or function(obj)
     if not obj then return false end
     local ok, valid = pcall(callIsValid, obj)
     return ok and valid == true
 end
 
-local function guidHex(value)
+local guidHex = (okGameMod and gameMod and gameMod.guid) or function(value)
     if not value then return nil end
     local ok, a, b, c, d = pcall(readGuidFields, value)
-    if not ok or not (a and b and c and d) or (a == 0 and b == 0 and c == 0 and d == 0) then
-        return nil
-    end
+    if not ok or not (a and b and c and d) or (a == 0 and b == 0 and c == 0 and d == 0) then return nil end
     return ("%08x%08x%08x%08x"):format(a & 0xffffffff, b & 0xffffffff, c & 0xffffffff, d & 0xffffffff)
 end
 
+local gameCopyGuid = okGameMod and gameMod and gameMod.copyGuid or nil
+local gameName = okGameMod and gameMod and gameMod.name or nil
+
 local function copyGuidRaw(value)
     if not value then return { A = 0, B = 0, C = 0, D = 0 } end
+    local copied = gameCopyGuid and gameCopyGuid(value)
+    if copied then return copied end
     local ok, a, b, c, d = pcall(readGuidFields, value)
     if not ok then return { A = 0, B = 0, C = 0, D = 0 } end
     return { A = a or 0, B = b or 0, C = c or 0, D = d or 0 }
@@ -873,23 +756,6 @@ local function unwrapParam(elem)
     return elem
 end
 
-local function toNameStr(value)
-    value = unwrapParam(value)
-    if value == nil then return nil end
-    local s
-    if type(value) == "string" then
-        s = value
-    else
-        local ok, raw = pcall(callToString, value)
-        if ok and type(raw) == "string" then s = raw end
-    end
-    s = stripControlChars(s)
-    if s and s ~= "None" and s ~= "NAME_None" then
-        return s
-    end
-    return nil
-end
-
 local function toNickStr(value)
     value = unwrapParam(value)
     if value == nil then return nil end
@@ -903,17 +769,246 @@ local function toNickStr(value)
     return stripControlChars(s)
 end
 
+local function toNameStr(value)
+    value = unwrapParam(value)
+    if value == nil then return nil end
+    local s = gameName and gameName(value) or toNickStr(value)
+    s = stripControlChars(s)
+    if s and s ~= "None" and s ~= "NAME_None" then return s end
+    return nil
+end
+
 local function emptyWorkforce()
     return {
-        at = os.time(),
-        camps = {},
-        palbox = {},
-        ownedSpecies = {},
-        totalWorkers = 0,
-        playerLevel = nil,
-        species = baselineSpecies,
-        readable = false,
+        at = os.time(), camps = {}, palbox = {}, ownedSpecies = {},
+        totalWorkers = 0, playerLevel = nil, species = baselineSpecies, readable = false,
     }
+end
+
+local function cmpByInstKey(a, b) return (a.instKey or "") < (b.instKey or "") end
+
+-- Hoisted zero-closure helpers for scanLiveWorkers
+local function readPalField(indiv, save, methodName, fieldName)
+    local v
+    if methodName and indiv[methodName] then v = indiv[methodName](indiv) end
+    if v == nil and save and fieldName then v = save[fieldName] end
+    return v
+end
+
+local function scanOneDirector(dir, campById, campByContainerId)
+    if not isValid(dir) then return end
+    local campKey = guidHex(dir.BaseCampId)
+    if not campKey or not campById[campKey] then return end
+    local container = dir.CharacterContainer
+    if not isValid(container) then return end
+    local containerHex = container.ID and guidHex(container.ID.ID)
+    if containerHex then campByContainerId[containerHex] = campKey end
+end
+
+local function readWorkCampHex(work) return guidHex(work.BaseCampIdBelongTo) end
+local function readWorkIdHex(work)
+    local wk = work.GetId and guidHex(work:GetId()) or nil
+    if not wk and work.GetWorkId then wk = guidHex(work:GetWorkId()) end
+    return wk or guidHex(work.ID)
+end
+
+local function scanOneWorkAssignItem(items, i, work, idState, fixedByPal)
+    local elem = unwrapParam(items[i])
+    local wa = elem and elem.WorkAssign
+    if not isValid(wa) then return end
+    if wa.IsAssigned and wa:IsAssigned() == true and wa.IsFixed and wa:IsFixed() == true then
+        local idObj = (wa.GetAssignedIndividualId and wa:GetAssignedIndividualId()) or wa.AssignedIndividualId
+        local instKey = idObj and guidHex(idObj.InstanceId)
+        if instKey then
+            if not idState.resolved then
+                idState.resolved = true
+                local okWk, wk = pcall(readWorkIdHex, work)
+                if okWk then idState.workKey = wk end
+            end
+            fixedByPal[instKey] = idState.workKey or ""
+        end
+    end
+end
+
+local function scanOneWorkBase(work, campById, fixedByPal)
+    if not isValid(work) then return end
+    local okBc, workCampHex = pcall(readWorkCampHex, work)
+    if okBc and workCampHex and not campById[workCampHex] then return end
+    local items = work.AssignRepInfoArray and work.AssignRepInfoArray.Items
+    if not items then return end
+    local idState = { resolved = false, workKey = nil }
+    for i = 1, math.min(#items, 16) do
+        pcall(scanOneWorkAssignItem, items, i, work, idState, fixedByPal)
+    end
+end
+
+local function readSlotContainerHex(save)
+    local cid = save and save.SlotId and save.SlotId.ContainerId
+    return cid and guidHex(cid.ID) or nil
+end
+
+local function readIndivBaseCampHex(indiv)
+    local rawBc = indiv.BaseCampId or (indiv.GetBaseCampId and indiv:GetBaseCampId())
+    return guidHex(rawBc)
+end
+
+local function checkIsOtomo(indiv)
+    local actor = indiv.IndividualActor
+    local cpc = isValid(actor) and actor.CharacterParameterComponent or nil
+    return isValid(cpc) and cpc.IsOtomo and cpc:IsOtomo() == true
+end
+
+local function readIndivId(indiv) return indiv.IndividualId or (indiv.GetPalId and indiv:GetPalId()) end
+local function readCharacterId(indiv, save)
+    return (save and toNameStr(save.CharacterID)) or (indiv.GetCharacterID and toNameStr(indiv:GetCharacterID())) or nil
+end
+local function readNickName(save) return save and toNickStr(save.NickName) or nil end
+
+local function readPassiveSkills(save, passives)
+    local list = save and save.PassiveSkillList
+    if not list then return end
+    for i = 1, math.min(#list, 16) do
+        local pName = toNameStr(list[i])
+        if pName then passives[#passives + 1] = pName end
+    end
+end
+
+local function readDisabledSuitabilities(save, disabled)
+    local offList = save and save.WorkSuitabilityOptionInfo and save.WorkSuitabilityOptionInfo.OffWorkSuitabilityList
+    if not offList then return end
+    for i = 1, math.min(#offList, 32) do
+        local val = unwrapParam(offList[i])
+        if isFiniteNumber(val) then
+            local idx = math.floor(val)
+            if idx == val and idx >= 1 and idx <= 13 then disabled[idx] = true end
+        end
+    end
+end
+
+local function readStomachRate(indiv, save)
+    if indiv.GetFullStomachRate then return indiv:GetFullStomachRate() end
+    if save and isFiniteNumber(save.FullStomach) and isFiniteNumber(save.MaxFullStomach) and save.MaxFullStomach > 0 then
+        return save.FullStomach / save.MaxFullStomach
+    end
+    return nil
+end
+
+local function readIsNocturnal(indiv)
+    return (indiv.IsNocturnal and indiv:IsNocturnal() == true)
+        or (indiv.IsNightOwl and indiv:IsNightOwl() == true)
+end
+
+local function scanOneWorker(indiv, campByContainerId, campById, fixedByPal, acc)
+    if not isValid(indiv) then return end
+    local save = indiv.SaveParameter
+    if save and save.IsPlayer == true then return end
+
+    local okSlot, slotContainerHex = pcall(readSlotContainerHex, save)
+    if not okSlot then slotContainerHex = nil end
+    local campKey = slotContainerHex and campByContainerId[slotContainerHex] or nil
+    if not campKey and (not slotContainerHex or next(campByContainerId) == nil) then
+        local okBc, bcHex = pcall(readIndivBaseCampHex, indiv)
+        if okBc and bcHex and campById[bcHex] then campKey = bcHex end
+    end
+    if not campKey then return end
+
+    local okExp, onExpedition = pcall(readPalField, indiv, nil, "IsAssignedToExpedition", nil)
+    if okExp and onExpedition == true then return end
+
+    local okOtomo, isOtomo = pcall(checkIsOtomo, indiv)
+    if okOtomo and isOtomo == true then return end
+
+    local okId, rawId = pcall(readIndivId, indiv)
+    local instKey = okId and rawId and guidHex(rawId.InstanceId) or nil
+    if not instKey or acc.seenPal[instKey] then return end
+    acc.seenPal[instKey] = true
+
+    local palIdTable = {
+        PlayerUId = copyGuidRaw(rawId.PlayerUId),
+        InstanceId = copyGuidRaw(rawId.InstanceId),
+        DebugName = "",
+    }
+
+    local okChar, characterId = pcall(readCharacterId, indiv, save)
+    characterId = (okChar and characterId) or "Unknown"
+
+    local okNick, nick = pcall(readNickName, save)
+    if not okNick then nick = nil end
+
+    local suitabilities, craftSpeeds = {}, {}
+    for s = 1, 13 do
+        local okRank, rank = pcall(callGetSuitRank, indiv, s)
+        if okRank and isFiniteNumber(rank) then
+            local r = math.floor(rank)
+            if r >= 1 then
+                if r > 10 then r = 10 end
+                suitabilities[s] = r
+                local okSpd, spd = pcall(callGetCraftSpeed, indiv, s)
+                if okSpd and isFiniteNumber(spd) then
+                    craftSpeeds[s] = math.max(0, math.min(100000, spd))
+                end
+            end
+        end
+    end
+
+    local passives, disabled = {}, {}
+    pcall(readPassiveSkills, save, passives)
+    pcall(readDisabledSuitabilities, save, disabled)
+
+    local okSan, rawSan = pcall(readPalField, indiv, save, "GetSanityValue", "SanityValue")
+    local sanity = (okSan and isFiniteNumber(rawSan)) and math.max(0, math.min(100, rawSan)) or 100
+
+    local okStom, rawStom = pcall(readStomachRate, indiv, save)
+    local stomachRate = (okStom and isFiniteNumber(rawStom)) and math.max(0, math.min(1, rawStom)) or 1.0
+
+    local okSick, rawSick = pcall(readPalField, indiv, save, "GetWorkerSick", "WorkerSick")
+    local sickType = (okSick and isFiniteNumber(rawSick) and rawSick >= 0) and math.floor(rawSick) or 0
+
+    local okSlp, rawSlp = pcall(readPalField, indiv, nil, "IsSleeping", nil)
+    local sleeping = okSlp and rawSlp == true
+
+    local okDead, rawDead = pcall(readPalField, indiv, nil, "IsDead", nil)
+    local dead = okDead and rawDead == true
+
+    local okNoc, rawNoc = pcall(readIsNocturnal, indiv)
+    local nocturnal = okNoc and rawNoc == true
+
+    local currentSuitability = 0
+    local okSuit, rawSuit = pcall(readPalField, indiv, save, "GetCurrentWorkSuitability", "CurrentWorkSuitability")
+    if okSuit and isFiniteNumber(rawSuit) then
+        local iv = math.floor(rawSuit)
+        if iv == rawSuit and iv >= 0 and iv <= 13 then currentSuitability = iv end
+    end
+
+    local fixedEntry = fixedByPal[instKey]
+    local pal = {
+        instKey = instKey,
+        palIdTable = palIdTable,
+        camp = campKey,
+        characterId = characterId,
+        name = nick or characterId,
+        hasCustomNick = (nick ~= nil),
+        suitabilities = suitabilities,
+        craftSpeeds = craftSpeeds,
+        passives = passives,
+        disabled = disabled,
+        sanity = sanity,
+        stomachRate = stomachRate,
+        sickType = sickType,
+        sick = sickType ~= 0,
+        sleeping = sleeping,
+        dead = dead,
+        nocturnal = nocturnal,
+        currentSuitability = currentSuitability,
+        isFixed = fixedEntry ~= nil,
+        fixedWorkId = (type(fixedEntry) == "string" and fixedEntry ~= "") and fixedEntry or nil,
+    }
+
+    local list = acc.camps[campKey]
+    if not list then list = {}; acc.camps[campKey] = list end
+    list[#list + 1] = pal
+    acc.ownedSpecies[characterId] = (acc.ownedSpecies[characterId] or 0) + 1
+    acc.totalWorkers = acc.totalWorkers + 1
 end
 
 -- Safe full-guild live base-Pal enumeration (L4-verified on Palworld 1.0.5 + UE4SS 2281fa31).
@@ -932,18 +1027,7 @@ function M.scanLiveWorkers(context, snapshot)
     local okDirs, directors = pcall(FindAllOf, "PalBaseCampWorkerDirector")
     if okDirs and type(directors) == "table" then
         for _, dir in ipairs(directors) do
-            pcall(function()
-                if not isValid(dir) then return end
-                local campKey = guidHex(dir.BaseCampId)
-                if not campKey or not campById[campKey] then return end
-                local container = dir.CharacterContainer
-                if not isValid(container) then return end
-                local cid = container.ID
-                local containerHex = cid and guidHex(cid.ID)
-                if containerHex then
-                    campByContainerId[containerHex] = campKey
-                end
-            end)
+            pcall(scanOneDirector, dir, campById, campByContainerId)
         end
     end
 
@@ -952,296 +1036,27 @@ function M.scanLiveWorkers(context, snapshot)
     local okWorks, works = pcall(FindAllOf, "PalWorkBase")
     if okWorks and type(works) == "table" then
         for _, work in ipairs(works) do
-            pcall(function()
-                if not isValid(work) then return end
-                local okBc, workCampHex = pcall(function() return guidHex(work.BaseCampIdBelongTo) end)
-                if okBc and workCampHex and not campById[workCampHex] then return end
-                local repArr = work.AssignRepInfoArray
-                local items = repArr and repArr.Items
-                if not items then return end
-                local count = math.min(#items, 16)
-                local workKey = nil
-                local workKeyResolved = false
-                for i = 1, count do
-                    pcall(function()
-                        local elem = unwrapParam(items[i])
-                        local wa = elem and elem.WorkAssign
-                        if not isValid(wa) then return end
-                        local assigned = wa.IsAssigned and wa:IsAssigned() == true
-                        local fixed = wa.IsFixed and wa:IsFixed() == true
-                        if assigned and fixed then
-                            local idObj = (wa.GetAssignedIndividualId and wa:GetAssignedIndividualId()) or wa.AssignedIndividualId
-                            local instKey = idObj and guidHex(idObj.InstanceId)
-                            if instKey then
-                                if not workKeyResolved then
-                                    workKeyResolved = true
-                                    pcall(function()
-                                        if work.GetId then workKey = guidHex(work:GetId()) end
-                                        if not workKey and work.GetWorkId then workKey = guidHex(work:GetWorkId()) end
-                                        if not workKey then workKey = guidHex(work.ID) end
-                                    end)
-                                end
-                                fixedByPal[instKey] = workKey or ""
-                            end
-                        end
-                    end)
-                end
-            end)
+            pcall(scanOneWorkBase, work, campById, fixedByPal)
         end
     end
 
     -- 3. Enumerate UPalIndividualCharacterParameter and join with campByContainerId
-    local camps = {}
-    local ownedSpecies = {}
-    local seenPal = {}
-    local totalWorkers = 0
+    local acc = { camps = {}, ownedSpecies = {}, seenPal = {}, totalWorkers = 0 }
     local okParams, params = pcall(FindAllOf, "PalIndividualCharacterParameter")
     if okParams and type(params) == "table" then
         for _, indiv in ipairs(params) do
-            pcall(function()
-                if not isValid(indiv) then return end
-                local save = indiv.SaveParameter
-                if save and save.IsPlayer == true then return end
-
-                local slotContainerHex = nil
-                pcall(function()
-                    local slotId = save and save.SlotId
-                    local cid = slotId and slotId.ContainerId
-                    if cid then slotContainerHex = guidHex(cid.ID) end
-                end)
-                local campKey = slotContainerHex and campByContainerId[slotContainerHex] or nil
-                if not campKey and (not slotContainerHex or next(campByContainerId) == nil) then
-                    local okBc, bcHex = pcall(function()
-                        local rawBc = indiv.BaseCampId
-                        if not rawBc and indiv.GetBaseCampId then rawBc = indiv:GetBaseCampId() end
-                        return guidHex(rawBc)
-                    end)
-                    if okBc and bcHex and campById[bcHex] then
-                        campKey = bcHex
-                    end
-                end
-                if not campKey then return end
-
-                -- Skip Pals currently assigned to an expedition
-                local onExpedition = false
-                pcall(function()
-                    if indiv.IsAssignedToExpedition and indiv:IsAssignedToExpedition() == true then
-                        onExpedition = true
-                    end
-                end)
-                if onExpedition then return end
-
-                -- Skip party Pals (Otomo) if actor is currently spawned
-                local isOtomo = false
-                pcall(function()
-                    local actor = indiv.IndividualActor
-                    if isValid(actor) then
-                        local cpc = actor.CharacterParameterComponent
-                        if isValid(cpc) and cpc.IsOtomo and cpc:IsOtomo() == true then
-                            isOtomo = true
-                        end
-                    end
-                end)
-                if isOtomo then return end
-
-                local rawId = nil
-                pcall(function()
-                    rawId = indiv.IndividualId
-                    if not rawId and indiv.GetPalId then rawId = indiv:GetPalId() end
-                end)
-                local instKey = rawId and guidHex(rawId.InstanceId)
-                if not instKey or seenPal[instKey] then return end
-                seenPal[instKey] = true
-
-                local palIdTable = {
-                    PlayerUId = copyGuidRaw(rawId.PlayerUId),
-                    InstanceId = copyGuidRaw(rawId.InstanceId),
-                    DebugName = "",
-                }
-
-                local characterId = nil
-                pcall(function()
-                    characterId = save and toNameStr(save.CharacterID)
-                    if not characterId and indiv.GetCharacterID then
-                        characterId = toNameStr(indiv:GetCharacterID())
-                    end
-                end)
-                characterId = characterId or "Unknown"
-
-                local nick = nil
-                pcall(function()
-                    nick = save and toNickStr(save.NickName)
-                end)
-                local name = nick or characterId
-
-                local suitabilities = {}
-                local craftSpeeds = {}
-                for s = 1, 13 do
-                    local okRank, rank = pcall(callGetSuitRank, indiv, s)
-                    if okRank and isFiniteNumber(rank) then
-                        local r = math.floor(rank)
-                        if r >= 1 then
-                            if r > 10 then r = 10 end
-                            suitabilities[s] = r
-                            local okSpd, spd = pcall(callGetCraftSpeed, indiv, s)
-                            if okSpd and isFiniteNumber(spd) then
-                                craftSpeeds[s] = math.max(0, math.min(100000, spd))
-                            end
-                        end
-                    end
-                end
-
-                local passives = {}
-                pcall(function()
-                    local list = save and save.PassiveSkillList
-                    if list then
-                        local n = math.min(#list, 16)
-                        for i = 1, n do
-                            local pName = toNameStr(list[i])
-                            if pName then
-                                passives[#passives + 1] = pName
-                            end
-                        end
-                    end
-                end)
-
-                local disabled = {}
-                pcall(function()
-                    local optInfo = save and save.WorkSuitabilityOptionInfo
-                    local offList = optInfo and optInfo.OffWorkSuitabilityList
-                    if offList then
-                        local n = math.min(#offList, 32)
-                        for i = 1, n do
-                            local val = unwrapParam(offList[i])
-                            if isFiniteNumber(val) then
-                                local idx = math.floor(val)
-                                if idx == val and idx >= 1 and idx <= 13 then
-                                    disabled[idx] = true
-                                end
-                            end
-                        end
-                    end
-                end)
-
-                local sanity = 100
-                pcall(function()
-                    local v = nil
-                    if indiv.GetSanityValue then
-                        v = indiv:GetSanityValue()
-                    end
-                    if v == nil and save then
-                        v = save.SanityValue
-                    end
-                    if isFiniteNumber(v) then
-                        sanity = math.max(0, math.min(100, v))
-                    end
-                end)
-
-                local stomachRate = 1.0
-                pcall(function()
-                    local v = nil
-                    if indiv.GetFullStomachRate then
-                        v = indiv:GetFullStomachRate()
-                    elseif save and isFiniteNumber(save.FullStomach)
-                        and isFiniteNumber(save.MaxFullStomach) and save.MaxFullStomach > 0 then
-                        v = save.FullStomach / save.MaxFullStomach
-                    end
-                    if isFiniteNumber(v) then
-                        stomachRate = math.max(0, math.min(1, v))
-                    end
-                end)
-
-                local sickType = 0
-                pcall(function()
-                    local v = nil
-                    if indiv.GetWorkerSick then
-                        v = indiv:GetWorkerSick()
-                    end
-                    if v == nil and save then
-                        v = save.WorkerSick
-                    end
-                    if isFiniteNumber(v) and v >= 0 then
-                        sickType = math.floor(v)
-                    end
-                end)
-
-                local sleeping = false
-                pcall(function()
-                    if indiv.IsSleeping then sleeping = indiv:IsSleeping() == true end
-                end)
-
-                local dead = false
-                pcall(function()
-                    if indiv.IsDead then dead = indiv:IsDead() == true end
-                end)
-
-                local nocturnal = false
-                pcall(function()
-                    local n1 = indiv.IsNocturnal and indiv:IsNocturnal() == true
-                    local n2 = indiv.IsNightOwl and indiv:IsNightOwl() == true
-                    nocturnal = n1 or n2
-                end)
-
-                local currentSuitability = 0
-                pcall(function()
-                    local v = nil
-                    if indiv.GetCurrentWorkSuitability then
-                        v = indiv:GetCurrentWorkSuitability()
-                    end
-                    if v == nil and save then
-                        v = save.CurrentWorkSuitability
-                    end
-                    if isFiniteNumber(v) then
-                        local iv = math.floor(v)
-                        if iv == v and iv >= 0 and iv <= 13 then
-                            currentSuitability = iv
-                        end
-                    end
-                end)
-
-                local fixedEntry = fixedByPal[instKey]
-                local isFixed = fixedEntry ~= nil
-                local fixedWorkId = (type(fixedEntry) == "string" and fixedEntry ~= "") and fixedEntry or nil
-
-                local pal = {
-                    instKey = instKey,
-                    palIdTable = palIdTable,
-                    camp = campKey,
-                    characterId = characterId,
-                    name = name,
-                    hasCustomNick = (nick ~= nil),
-                    suitabilities = suitabilities,
-                    craftSpeeds = craftSpeeds,
-                    passives = passives,
-                    disabled = disabled,
-                    sanity = sanity,
-                    stomachRate = stomachRate,
-                    sickType = sickType,
-                    sick = sickType ~= 0,
-                    sleeping = sleeping,
-                    dead = dead,
-                    nocturnal = nocturnal,
-                    currentSuitability = currentSuitability,
-                    isFixed = isFixed,
-                    fixedWorkId = fixedWorkId,
-                }
-
-                camps[campKey] = camps[campKey] or {}
-                camps[campKey][#camps[campKey] + 1] = pal
-                ownedSpecies[characterId] = (ownedSpecies[characterId] or 0) + 1
-                totalWorkers = totalWorkers + 1
-            end)
+            pcall(scanOneWorker, indiv, campByContainerId, campById, fixedByPal, acc)
         end
     end
 
-    for _, list in pairs(camps) do
-        table.sort(list, function(a, b) return (a.instKey or "") < (b.instKey or "") end)
+    for _, list in pairs(acc.camps) do
+        table.sort(list, cmpByInstKey)
     end
 
-    result.camps = camps
-    result.ownedSpecies = ownedSpecies
-    result.totalWorkers = totalWorkers
-    result.readable = totalWorkers > 0
+    result.camps = acc.camps
+    result.ownedSpecies = acc.ownedSpecies
+    result.totalWorkers = acc.totalWorkers
+    result.readable = acc.totalWorkers > 0
     return result
 end
 

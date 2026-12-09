@@ -1,170 +1,64 @@
 local M = {}
 
-local okJournal, journal = pcall(require, "industrial_journal")
-if not okJournal or type(journal) ~= "table" then
-    journal = nil
-end
+local util = require("industrial_util")
 
-local okGoal, goalMod = pcall(require, "industrial_goal")
-if not okGoal or type(goalMod) ~= "table" then
-    goalMod = nil
-end
+local okJournal, journal = pcall(require, "industrial_journal")
+if not okJournal or type(journal) ~= "table" then journal = nil end
 
 local HEADER = "PalIndustrialReservations\t1"
 local CORRUPT_MSG = "预留配置文件损坏"
 local MAX_QUANTITY = 1000000
-local MIN_TTL_SEC = 30
-local MAX_TTL_SEC = 3600
-local DEFAULT_TTL_SEC = 300
+local MAX_TS = 999999999999
+local MIN_TTL_SEC, MAX_TTL_SEC, DEFAULT_TTL_SEC = 30, 3600, 300
 
 local VALID_STATUS = {
-    active = true,
-    partial = true,
-    committed = true,
-    released = true,
-    expired = true,
-    preempted = true,
-    conflict = true,
+    active = true, partial = true, committed = true,
+    released = true, expired = true, preempted = true, conflict = true,
 }
-
-local LIVE_STATUS = {
-    active = true,
-    partial = true,
-}
-
-local function exists(path)
-    local file = io.open(path, "rb")
-    if not file then return false end
-    file:close()
-    return true
-end
-
-local function fallbackReplace(path, lines)
-    local temp, backup = path .. ".tmp", path .. ".previous"
-    local file, reason = io.open(temp, "wb")
-    if not file then return nil, reason end
-    local written, writeError = file:write(table.concat(lines, "\n"), #lines > 0 and "\n" or "")
-    local closed, closeError = file:close()
-    if not written or not closed then return nil, writeError or closeError end
-    if os.rename(temp, path) then return true end
-    if not exists(path) then return nil, "无法写入 " .. path end
-    os.remove(backup)
-    local backedUp, backupError = os.rename(path, backup)
-    if not backedUp then return nil, backupError end
-    local moved, moveError = os.rename(temp, path)
-    if not moved then os.rename(backup, path) end
-    return moved, moveError
-end
+local LIVE_STATUS = { active = true, partial = true }
 
 local function replaceFile(path, lines, replaceFn)
-    if type(replaceFn) == "function" then
-        return replaceFn(path, lines)
-    end
-    if journal and type(journal.replace) == "function" then
-        return journal.replace(path, lines)
-    end
-    return fallbackReplace(path, lines)
+    if type(replaceFn) == "function" then return replaceFn(path, lines) end
+    if journal and type(journal.replace) == "function" then return journal.replace(path, lines) end
+    return util.atomicReplace(path, #lines > 0 and (table.concat(lines, "\n") .. "\n") or "")
 end
 
-local function isFiniteNumber(v)
-    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
-end
-
-local function parseStrictInt(value, minVal, maxVal)
-    local n = tonumber(value)
-    if not isFiniteNumber(n) or n ~= math.floor(n) then return nil end
-    n = math.floor(n)
-    if minVal ~= nil and n < minVal then return nil end
-    if maxVal ~= nil and n > maxVal then return nil end
-    return n
-end
-
-local function clampInt(value, minVal, maxVal, fallback)
-    local n = tonumber(value)
-    if not isFiniteNumber(n) then return fallback end
-    n = math.floor(n)
-    if n < minVal then return minVal end
-    if n > maxVal then return maxVal end
-    return n
-end
-
-local function parseTimestamp(now)
+local function nowTs(now)
     local n = tonumber(now)
-    if isFiniteNumber(n) and n >= 0 then
-        return math.floor(n)
-    end
-    return os.time()
+    return (util.isFiniteNumber(n) and n >= 0) and math.floor(n) or os.time()
 end
 
-local function normalizeCampId(campId)
-    if goalMod and type(goalMod.normalizeCampId) == "function" then
-        return goalMod.normalizeCampId(campId)
+local function isValidIdent(s, maxLen, pattern)
+    return type(s) == "string" and #s > 0 and #s <= maxLen and s:match(pattern) ~= nil
+end
+
+local function isValidSafeStr(s, maxLen)
+    return type(s) == "string" and #s > 0 and #s <= maxLen and not util.hasControlOrTab(s)
+end
+
+local function iterSnapshotCamps(snapshot, fn)
+    if type(snapshot) ~= "table" then return end
+    if type(snapshot.campById) == "table" and next(snapshot.campById) ~= nil then
+        for cid, camp in pairs(snapshot.campById) do
+            if type(camp) == "table" then fn(cid, camp) end
+        end
+    elseif type(snapshot.camps) == "table" then
+        for i = 1, #snapshot.camps do
+            local camp = snapshot.camps[i]
+            if type(camp) == "table" and camp.id then fn(camp.id, camp) end
+        end
     end
-    if campId == nil or campId == "" or campId == "*" then
-        return "*"
-    end
-    return tostring(campId)
 end
 
 local function campStock(snapshot, campId, itemId)
-    if not snapshot or not itemId then return 0 end
-    local normCamp = normalizeCampId(campId)
-    if goalMod and type(goalMod.campStock) == "function" then
-        if normCamp ~= "*" or snapshot.stock ~= nil then
-            return goalMod.campStock(snapshot, normCamp, itemId)
-        end
-    end
-    if normCamp == "*" then
-        if snapshot.stock and snapshot.stock[itemId] ~= nil then
-            return snapshot.stock[itemId] or 0
-        end
-        local total = 0
-        if type(snapshot.campById) == "table" then
-            for _, camp in pairs(snapshot.campById) do
-                if type(camp) == "table" and type(camp.stock) == "table" then
-                    total = total + (camp.stock[itemId] or 0)
-                end
-            end
-        elseif type(snapshot.camps) == "table" then
-            for _, camp in ipairs(snapshot.camps) do
-                if type(camp) == "table" and type(camp.stock) == "table" then
-                    total = total + (camp.stock[itemId] or 0)
-                end
-            end
-        end
-        return total
-    end
-    if snapshot.campById and snapshot.campById[normCamp] then
-        local camp = snapshot.campById[normCamp]
-        return (camp and camp.stock and camp.stock[itemId]) or 0
-    end
-    if type(snapshot.camps) == "table" then
-        for _, camp in ipairs(snapshot.camps) do
-            if type(camp) == "table" and camp.id == normCamp then
-                return (camp.stock and camp.stock[itemId]) or 0
-            end
-        end
-    end
-    return 0
-end
-
-local function hasControlOrTab(s)
-    return s:find("[\t\r\n%z]") ~= nil
-end
-
-local function splitTabs(line)
-    local cols = {}
-    local start = 1
-    while true do
-        local pos = line:find("\t", start, true)
-        if not pos then
-            cols[#cols + 1] = line:sub(start)
-            break
-        end
-        cols[#cols + 1] = line:sub(start, pos - 1)
-        start = pos + 1
-    end
-    return cols
+    if type(snapshot) ~= "table" or not itemId then return 0 end
+    local normCamp = util.normalizeCampId(campId)
+    if normCamp ~= "*" or snapshot.stock ~= nil then return util.campStock(snapshot, normCamp, itemId) end
+    local total = 0
+    iterSnapshotCamps(snapshot, function(_, camp)
+        if type(camp.stock) == "table" then total = total + (camp.stock[itemId] or 0) end
+    end)
+    return total
 end
 
 local function isLiveReservation(r)
@@ -174,22 +68,12 @@ end
 local function copyReservation(r)
     if type(r) ~= "table" then return nil end
     local copy = {
-        reservationId = r.reservationId,
-        demandId = r.demandId,
-        sourceMod = r.sourceMod,
-        owner = r.owner,
-        itemId = r.itemId,
-        campId = r.campId,
-        requestedQty = r.requestedQty,
-        reservedQty = r.reservedQty,
-        committedQty = r.committedQty,
-        priority = r.priority,
-        status = r.status,
-        createdAt = r.createdAt,
-        expiresAt = r.expiresAt,
-        updatedAt = r.updatedAt,
-        idempotencyKey = r.idempotencyKey,
-        conflictQty = r.conflictQty or 0,
+        reservationId = r.reservationId, demandId = r.demandId, sourceMod = r.sourceMod,
+        owner = r.owner, itemId = r.itemId, campId = r.campId,
+        requestedQty = r.requestedQty, reservedQty = r.reservedQty, committedQty = r.committedQty,
+        priority = r.priority, status = r.status, createdAt = r.createdAt,
+        expiresAt = r.expiresAt, updatedAt = r.updatedAt,
+        idempotencyKey = r.idempotencyKey, conflictQty = r.conflictQty or 0,
     }
     if r.status == "partial" then
         copy.shortfall = math.max(0, (r.requestedQty or 0) - (r.reservedQty or 0) - (r.committedQty or 0))
@@ -201,12 +85,8 @@ local function ensureStore(store)
     if type(store) ~= "table" then return nil end
     store.byId = type(store.byId) == "table" and store.byId or {}
     store.idempotency = type(store.idempotency) == "table" and store.idempotency or {}
-    if type(store.nextSeq) ~= "number" or store.nextSeq < 1 then
-        store.nextSeq = 1
-    end
-    if type(store.maxReservations) ~= "number" or store.maxReservations < 1 then
-        store.maxReservations = 500
-    end
+    if type(store.nextSeq) ~= "number" or store.nextSeq < 1 then store.nextSeq = 1 end
+    if type(store.maxReservations) ~= "number" or store.maxReservations < 1 then store.maxReservations = 500 end
     if type(store.defaultTtlSec) ~= "number" or store.defaultTtlSec < MIN_TTL_SEC then
         store.defaultTtlSec = DEFAULT_TTL_SEC
     end
@@ -216,9 +96,7 @@ end
 local function countLiveReservations(store)
     local count = 0
     for _, r in pairs(store.byId) do
-        if isLiveReservation(r) then
-            count = count + 1
-        end
+        if isLiveReservation(r) then count = count + 1 end
     end
     return count
 end
@@ -241,48 +119,45 @@ local function compareReductionOrder(a, b)
     return tostring(a.reservationId or "") > tostring(b.reservationId or "")
 end
 
+local function campSpecificSafetyFloor(safetyFloors, campId, itemId)
+    local byCamp = type(safetyFloors) == "table" and safetyFloors.byCamp
+    local val = type(byCamp) == "table" and type(byCamp[campId]) == "table" and byCamp[campId][itemId]
+    return util.isFiniteNumber(val) and math.max(0, math.floor(val)) or 0
+end
+
 local function resolveSafetyFloor(safetyFloors, campId, itemId)
     if type(safetyFloors) ~= "table" or not itemId then return 0 end
-    local floor = 0
-    if isFiniteNumber(safetyFloors[itemId]) then
-        floor = math.max(floor, math.max(0, math.floor(safetyFloors[itemId])))
+    local floor = util.isFiniteNumber(safetyFloors[itemId]) and math.max(0, math.floor(safetyFloors[itemId])) or 0
+    if type(safetyFloors.global) == "table" and util.isFiniteNumber(safetyFloors.global[itemId]) then
+        floor = math.max(floor, math.max(0, math.floor(safetyFloors.global[itemId])))
     end
     if campId == "*" then
-        if type(safetyFloors.global) == "table" and isFiniteNumber(safetyFloors.global[itemId]) then
-            floor = math.max(floor, math.max(0, math.floor(safetyFloors.global[itemId])))
-        end
         if type(safetyFloors.byCamp) == "table" then
             local campSum = 0
             for _, items in pairs(safetyFloors.byCamp) do
-                if type(items) == "table" and isFiniteNumber(items[itemId]) then
+                if type(items) == "table" and util.isFiniteNumber(items[itemId]) then
                     campSum = campSum + math.max(0, math.floor(items[itemId]))
                 end
             end
             floor = math.max(floor, campSum)
         end
     else
-        if type(safetyFloors.byCamp) == "table"
-            and type(safetyFloors.byCamp[campId]) == "table"
-            and isFiniteNumber(safetyFloors.byCamp[campId][itemId]) then
-            floor = math.max(floor, math.max(0, math.floor(safetyFloors.byCamp[campId][itemId])))
-        end
-        if type(safetyFloors.global) == "table" and isFiniteNumber(safetyFloors.global[itemId]) then
-            floor = math.max(floor, math.max(0, math.floor(safetyFloors.global[itemId])))
-        end
+        floor = math.max(floor, campSpecificSafetyFloor(safetyFloors, campId, itemId))
     end
     return floor
 end
 
-local function resolveUnconfirmedDelivery(snapshot, campId, itemId)
+local function resolveScopedMetric(snapshot, campId, itemId, byCampField, globalField, fallbackIfUnmapped)
     if type(snapshot) ~= "table" or not itemId then return 0 end
+    local byCamp, global = snapshot[byCampField], snapshot[globalField]
     if campId == "*" then
-        if type(snapshot.unconfirmedDelivery) == "table" and isFiniteNumber(snapshot.unconfirmedDelivery[itemId]) then
-            return math.max(0, math.floor(snapshot.unconfirmedDelivery[itemId]))
+        if type(global) == "table" and util.isFiniteNumber(global[itemId]) then
+            return math.max(0, math.floor(global[itemId]))
         end
-        if type(snapshot.unconfirmedDeliveryByCamp) == "table" then
+        if type(byCamp) == "table" then
             local sum = 0
-            for _, items in pairs(snapshot.unconfirmedDeliveryByCamp) do
-                if type(items) == "table" and isFiniteNumber(items[itemId]) then
+            for _, items in pairs(byCamp) do
+                if type(items) == "table" and util.isFiniteNumber(items[itemId]) then
                     sum = sum + math.max(0, math.floor(items[itemId]))
                 end
             end
@@ -290,72 +165,46 @@ local function resolveUnconfirmedDelivery(snapshot, campId, itemId)
         end
         return 0
     end
-    if type(snapshot.unconfirmedDeliveryByCamp) == "table"
-        and type(snapshot.unconfirmedDeliveryByCamp[campId]) == "table"
-        and isFiniteNumber(snapshot.unconfirmedDeliveryByCamp[campId][itemId]) then
-        return math.max(0, math.floor(snapshot.unconfirmedDeliveryByCamp[campId][itemId]))
+    if type(byCamp) == "table" and type(byCamp[campId]) == "table" and util.isFiniteNumber(byCamp[campId][itemId]) then
+        return math.max(0, math.floor(byCamp[campId][itemId]))
     end
-    if type(snapshot.unconfirmedDelivery) == "table" then
-        if type(snapshot.unconfirmedDelivery[campId]) == "table"
-            and isFiniteNumber(snapshot.unconfirmedDelivery[campId][itemId]) then
-            return math.max(0, math.floor(snapshot.unconfirmedDelivery[campId][itemId]))
+    if type(global) == "table" then
+        if type(global[campId]) == "table" and util.isFiniteNumber(global[campId][itemId]) then
+            return math.max(0, math.floor(global[campId][itemId]))
         end
-        if isFiniteNumber(snapshot.unconfirmedDelivery[itemId]) then
+        if util.isFiniteNumber(global[itemId]) and global[itemId] > 0 then
             local awaitingCamp = snapshot.awaitingCampByItem and snapshot.awaitingCampByItem[itemId]
-            if awaitingCamp == nil or awaitingCamp == campId then
-                return math.max(0, math.floor(snapshot.unconfirmedDelivery[itemId]))
+            if not awaitingCamp and not fallbackIfUnmapped and snapshot.awaiting and snapshot.stationIds then
+                local st = snapshot.awaiting[itemId] and snapshot.stationIds[snapshot.awaiting[itemId]]
+                awaitingCamp = st and st.camp
+            end
+            if awaitingCamp == campId or (fallbackIfUnmapped and awaitingCamp == nil) then
+                return math.max(0, math.floor(global[itemId]))
             end
         end
     end
     return 0
+end
+
+local function resolveUnconfirmedDelivery(snapshot, campId, itemId)
+    return resolveScopedMetric(snapshot, campId, itemId, "unconfirmedDeliveryByCamp", "unconfirmedDelivery", true)
 end
 
 local function resolveInTransit(snapshot, campId, itemId)
-    if type(snapshot) ~= "table" or not itemId then return 0 end
-    if campId == "*" then
-        if type(snapshot.inTransit) == "table" and isFiniteNumber(snapshot.inTransit[itemId]) then
-            return math.max(0, math.floor(snapshot.inTransit[itemId]))
-        end
-        if type(snapshot.inTransitByCamp) == "table" then
-            local sum = 0
-            for _, items in pairs(snapshot.inTransitByCamp) do
-                if type(items) == "table" and isFiniteNumber(items[itemId]) then
-                    sum = sum + math.max(0, math.floor(items[itemId]))
-                end
-            end
-            return sum
-        end
-        return 0
-    end
-    if type(snapshot.inTransitByCamp) == "table"
-        and type(snapshot.inTransitByCamp[campId]) == "table"
-        and isFiniteNumber(snapshot.inTransitByCamp[campId][itemId]) then
-        return math.max(0, math.floor(snapshot.inTransitByCamp[campId][itemId]))
-    end
-    if type(snapshot.inTransit) == "table" and isFiniteNumber(snapshot.inTransit[itemId])
-        and snapshot.inTransit[itemId] > 0 then
-        local awaitingCamp = snapshot.awaitingCampByItem and snapshot.awaitingCampByItem[itemId]
-        if not awaitingCamp and snapshot.awaiting and snapshot.stationIds then
-            local stId = snapshot.awaiting[itemId]
-            local st = stId and snapshot.stationIds[stId]
-            awaitingCamp = st and st.camp
-        end
-        if awaitingCamp == campId then
-            return math.max(0, math.floor(snapshot.inTransit[itemId]))
-        end
-    end
-    return 0
+    return resolveScopedMetric(snapshot, campId, itemId, "inTransitByCamp", "inTransit", false)
 end
 
 local function resolveStationBuffered(snapshot, campId, itemId)
-    if type(snapshot) ~= "table" or not itemId then return 0 end
+    local stations = type(snapshot) == "table" and itemId and snapshot.stations
+    if type(stations) ~= "table" then return 0 end
     local total = 0
-    for _, st in ipairs(snapshot.stations or {}) do
+    for i = 1, #stations do
+        local st = stations[i]
         if type(st) == "table" and (campId == "*" or st.camp == campId) then
-            if st.queueItem == itemId and isFiniteNumber(st.queueCount) and st.queueCount > 0 then
+            if st.queueItem == itemId and util.isFiniteNumber(st.queueCount) and st.queueCount > 0 then
                 total = total + math.floor(st.queueCount)
             end
-            if st.outputItem == itemId and isFiniteNumber(st.outputCount) and st.outputCount > 0 then
+            if st.outputItem == itemId and util.isFiniteNumber(st.outputCount) and st.outputCount > 0 then
                 total = total + math.floor(st.outputCount)
             end
         end
@@ -366,123 +215,59 @@ end
 function M.newStore(opts)
     opts = type(opts) == "table" and opts or {}
     return {
-        byId = {},
-        idempotency = {},
-        nextSeq = 1,
-        maxReservations = parseStrictInt(opts.maxReservations, 1, 100000) or 500,
-        defaultTtlSec = parseStrictInt(opts.defaultTtlSec, MIN_TTL_SEC, MAX_TTL_SEC) or DEFAULT_TTL_SEC,
-        dirty = false,
+        byId = {}, idempotency = {}, nextSeq = 1, dirty = false,
+        maxReservations = util.parseStrictInt(opts.maxReservations, 1, 100000) or 500,
+        defaultTtlSec = util.parseStrictInt(opts.defaultTtlSec, MIN_TTL_SEC, MAX_TTL_SEC) or DEFAULT_TTL_SEC,
     }
 end
 
 function M.read(path)
     local store = M.newStore()
-    if type(path) ~= "string" or path == "" then
-        return store, nil
-    end
-    local file, _, openCode = io.open(path, "rb")
-    if not file and openCode == 2 then
-        file, _, openCode = io.open(path .. ".previous", "rb")
-    end
-    if not file then
-        if openCode == 2 then
-            return store, nil
-        end
-        return M.newStore(), CORRUPT_MSG
-    end
+    local lines, status = util.readTsvLines(path)
+    if status == "missing" then return store, nil end
+    if status ~= "ok" or not lines or lines[1] ~= HEADER then return M.newStore(), CORRUPT_MSG end
 
-    local header = file:read("*l")
-    if header then header = header:gsub("\r$", "") end
-    if header ~= HEADER then
-        file:close()
-        return M.newStore(), CORRUPT_MSG
-    end
-
-    for rawLine in file:lines() do
-        local line = rawLine:gsub("\r$", "")
+    for i = 2, #lines do
+        local line = lines[i]
         if line ~= "" then
-            local cols = splitTabs(line)
-            if #cols ~= 14 then
-                file:close()
-                return M.newStore(), CORRUPT_MSG
-            end
-            local reservationId = cols[1]
-            local demandRaw = cols[2]
-            local sourceMod = cols[3]
-            local owner = cols[4]
-            local itemId = cols[5]
-            local campId = cols[6]
-            local requestedQty = parseStrictInt(cols[7], 1, MAX_QUANTITY)
-            local reservedQty = parseStrictInt(cols[8], 0, MAX_QUANTITY)
-            local committedQty = parseStrictInt(cols[9], 0, MAX_QUANTITY)
-            local priority = parseStrictInt(cols[10], -1, 2)
-            local status = cols[11]
-            local createdAt = parseStrictInt(cols[12], 0, 999999999999)
-            local expiresRaw = parseStrictInt(cols[13], 0, 999999999999)
+            local cols = util.splitTabs(line)
+            if #cols ~= 14 then return M.newStore(), CORRUPT_MSG end
+            local resId, demandRaw, sourceMod, owner, itemId, campId =
+                cols[1], cols[2], cols[3], cols[4], cols[5], cols[6]
+            local reqQty = util.parseStrictInt(cols[7], 1, MAX_QUANTITY)
+            local resQty = util.parseStrictInt(cols[8], 0, MAX_QUANTITY)
+            local comQty = util.parseStrictInt(cols[9], 0, MAX_QUANTITY)
+            local prio, st = util.parseStrictInt(cols[10], -1, 2), cols[11]
+            local createdAt = util.parseStrictInt(cols[12], 0, MAX_TS)
+            local expiresRaw = util.parseStrictInt(cols[13], 0, MAX_TS)
             local idemRaw = cols[14]
 
-            local valid = reservationId ~= "" and reservationId:match("^[%w_%-%.:]+$") ~= nil
-                and store.byId[reservationId] == nil
-                and demandRaw ~= "" and #demandRaw <= 96 and not hasControlOrTab(demandRaw)
-                and sourceMod ~= "" and #sourceMod <= 48 and sourceMod:match("^[%w_%-]+$") ~= nil
-                and owner ~= "" and #owner <= 64 and not hasControlOrTab(owner)
-                and itemId ~= "" and #itemId <= 96 and itemId:match("^[%w_%-]+$") ~= nil
-                and campId ~= "" and #campId <= 64 and campId:match("^[%w_%-%*]+$") ~= nil
-                and requestedQty ~= nil
-                and reservedQty ~= nil
-                and committedQty ~= nil
-                and priority ~= nil
-                and VALID_STATUS[status] == true
-                and createdAt ~= nil
-                and expiresRaw ~= nil
-                and idemRaw ~= "" and #idemRaw <= 128 and not hasControlOrTab(idemRaw)
+            local valid = isValidIdent(resId, 128, "^[%w_%-%.:]+$") and store.byId[resId] == nil
+                and isValidSafeStr(demandRaw, 96) and isValidIdent(sourceMod, 48, "^[%w_%-]+$")
+                and isValidSafeStr(owner, 64) and isValidIdent(itemId, 96, "^[%w_%-]+$")
+                and isValidIdent(campId, 64, "^[%w_%-%*]+$")
+                and reqQty ~= nil and resQty ~= nil and comQty ~= nil and prio ~= nil
+                and VALID_STATUS[st] == true and createdAt ~= nil and expiresRaw ~= nil
+                and isValidSafeStr(idemRaw, 128)
+            if not valid then return M.newStore(), CORRUPT_MSG end
 
-            if not valid then
-                file:close()
-                return M.newStore(), CORRUPT_MSG
-            end
-
-            local demandId = demandRaw ~= "-" and demandRaw or nil
-            local expiresAt = expiresRaw > 0 and expiresRaw or nil
             local idempotencyKey = idemRaw ~= "-" and idemRaw or nil
-            local normCamp = normalizeCampId(campId)
-
-            local rec = {
-                reservationId = reservationId,
-                demandId = demandId,
-                sourceMod = sourceMod,
-                owner = owner,
-                itemId = itemId,
-                campId = normCamp,
-                requestedQty = requestedQty,
-                reservedQty = reservedQty,
-                committedQty = committedQty,
-                priority = priority,
-                status = status,
-                createdAt = createdAt,
-                expiresAt = expiresAt,
-                updatedAt = createdAt,
-                idempotencyKey = idempotencyKey,
-                conflictQty = 0,
+            store.byId[resId] = {
+                reservationId = resId, demandId = demandRaw ~= "-" and demandRaw or nil,
+                sourceMod = sourceMod, owner = owner, itemId = itemId,
+                campId = util.normalizeCampId(campId),
+                requestedQty = reqQty, reservedQty = resQty, committedQty = comQty,
+                priority = prio, status = st, createdAt = createdAt, updatedAt = createdAt,
+                expiresAt = expiresRaw > 0 and expiresRaw or nil,
+                idempotencyKey = idempotencyKey, conflictQty = 0,
             }
-
-            store.byId[reservationId] = rec
-
-            local seqStr = reservationId:match("^res_(%d+)_")
-            if seqStr then
-                local seqNum = tonumber(seqStr)
-                if seqNum and seqNum >= store.nextSeq then
-                    store.nextSeq = seqNum + 1
-                end
-            end
-
-            if idempotencyKey then
-                store.idempotency[sourceMod .. "|" .. idempotencyKey] = reservationId
-            end
+            -- Terminal rows preserve idempotency receipts and the sequence used to issue new IDs.
+            local seqNum = tonumber(resId:match("^res_(%d+)_"))
+            if seqNum and seqNum >= store.nextSeq then store.nextSeq = seqNum + 1 end
+            if idempotencyKey then store.idempotency[sourceMod .. "|" .. idempotencyKey] = resId end
         end
     end
 
-    file:close()
     store.dirty = false
     return store, nil
 end
@@ -490,374 +275,324 @@ end
 function M.write(path, store, replaceFn)
     store = ensureStore(store)
     if not store then return nil, "invalid_store" end
-    if type(path) ~= "string" or path == "" then
-        return nil, "invalid_path"
-    end
+    if type(path) ~= "string" or path == "" then return nil, "invalid_path" end
 
     local rows = {}
-    for _, r in pairs(store.byId) do
-        if type(r) == "table" then
-            rows[#rows + 1] = r
-        end
-    end
-    table.sort(rows, function(a, b)
-        return tostring(a.reservationId or "") < tostring(b.reservationId or "")
-    end)
+    for _, r in pairs(store.byId) do if type(r) == "table" then rows[#rows + 1] = r end end
+    table.sort(rows, function(a, b) return tostring(a.reservationId or "") < tostring(b.reservationId or "") end)
 
     local lines = { HEADER }
     for i = 1, #rows do
         local r = rows[i]
         local owner = (type(r.owner) == "string" and r.owner ~= "") and r.owner or r.sourceMod
-        local camp = normalizeCampId(r.campId)
+        local camp = util.normalizeCampId(r.campId)
         local dem = (type(r.demandId) == "string" and r.demandId ~= "") and r.demandId or "-"
         local idem = (type(r.idempotencyKey) == "string" and r.idempotencyKey ~= "") and r.idempotencyKey or "-"
-        if type(r.reservationId) ~= "string" or hasControlOrTab(r.reservationId)
-            or hasControlOrTab(dem)
-            or type(r.sourceMod) ~= "string" or not r.sourceMod:match("^[%w_%-]+$")
-            or hasControlOrTab(owner)
-            or type(r.itemId) ~= "string" or not r.itemId:match("^[%w_%-]+$")
-            or not camp:match("^[%w_%-%*]+$")
-            or hasControlOrTab(idem) then
+        if util.hasControlOrTab(r.reservationId) or util.hasControlOrTab(dem)
+            or not isValidIdent(r.sourceMod, 48, "^[%w_%-]+$") or util.hasControlOrTab(owner)
+            or not isValidIdent(r.itemId, 96, "^[%w_%-]+$") or not camp:match("^[%w_%-%*]+$")
+            or util.hasControlOrTab(idem) then
             return nil, "invalid_reservation_record"
         end
         lines[#lines + 1] = table.concat({
-            r.reservationId,
-            dem,
-            r.sourceMod,
-            owner,
-            r.itemId,
-            camp,
-            tostring(clampInt(r.requestedQty, 1, MAX_QUANTITY, 1)),
-            tostring(clampInt(r.reservedQty, 0, MAX_QUANTITY, 0)),
-            tostring(clampInt(r.committedQty, 0, MAX_QUANTITY, 0)),
-            tostring(clampInt(r.priority, -1, 2, 0)),
+            r.reservationId, dem, r.sourceMod, owner, r.itemId, camp,
+            tostring(util.clampInt(r.requestedQty, 1, MAX_QUANTITY, 1)),
+            tostring(util.clampInt(r.reservedQty, 0, MAX_QUANTITY, 0)),
+            tostring(util.clampInt(r.committedQty, 0, MAX_QUANTITY, 0)),
+            tostring(util.clampInt(r.priority, -1, 2, 0)),
             VALID_STATUS[r.status] and r.status or "released",
-            tostring(clampInt(r.createdAt, 0, 999999999999, 0)),
-            tostring(r.expiresAt and clampInt(r.expiresAt, 1, 999999999999, 0) or 0),
-            idem,
+            tostring(util.clampInt(r.createdAt, 0, MAX_TS, 0)),
+            tostring(r.expiresAt and util.clampInt(r.expiresAt, 1, MAX_TS, 0) or 0), idem,
         }, "\t")
     end
 
     local ok, err = replaceFile(path, lines, replaceFn)
-    if ok then
-        store.dirty = false
-    end
+    if ok then store.dirty = false end
     return ok, err
 end
 
-local function campSpecificSafetyFloor(safetyFloors, campId, itemId)
-    if type(safetyFloors) ~= "table" or not itemId or not campId then return 0 end
-    if type(safetyFloors.byCamp) == "table"
-        and type(safetyFloors.byCamp[campId]) == "table"
-        and isFiniteNumber(safetyFloors.byCamp[campId][itemId]) then
-        return math.max(0, math.floor(safetyFloors.byCamp[campId][itemId]))
+-- Pre-aggregates live reservations by (itemId, campId), station buffers, and camps in ONE O(R + S + K) pass.
+function M.buildStockContext(store, snapshot, safetyFloors)
+    store = ensureStore(store)
+    local resByItem, camps = {}, {}
+    if store then
+        for _, r in pairs(store.byId) do
+            if isLiveReservation(r) and r.itemId then
+                local b = resByItem[r.itemId]
+                if not b then b = { total = 0, global = 0, byCamp = {} }; resByItem[r.itemId] = b end
+                local qty = r.reservedQty or 0
+                b.total = b.total + qty
+                if r.campId == "*" then b.global = b.global + qty
+                else b.byCamp[r.campId] = (b.byCamp[r.campId] or 0) + qty end
+            end
+        end
     end
-    return 0
+    iterSnapshotCamps(snapshot, function(cid, camp) camps[#camps + 1] = { id = cid, camp = camp } end)
+    return {
+        resByItem = resByItem,
+        stationBuffered = util.buildStationBufferedIndex(snapshot),
+        camps = camps,
+        safetyFloors = safetyFloors,
+        itemCache = {},
+    }
 end
 
-function M.getStockBreakdown(store, snapshot, itemId, campId, safetyFloors)
+local function computeBreakdown(store, snapshot, itemId, campId, safetyFloors, stockCtx)
     store = ensureStore(store)
-    local normCamp = normalizeCampId(campId)
+    local normCamp = util.normalizeCampId(campId)
     local actual = campStock(snapshot, normCamp, itemId)
     local safetyReserve = resolveSafetyFloor(safetyFloors, normCamp, itemId)
     local unconfirmedDelivery = resolveUnconfirmedDelivery(snapshot, normCamp, itemId)
     local inTransit = resolveInTransit(snapshot, normCamp, itemId)
-    local stationBuffered = resolveStationBuffered(snapshot, normCamp, itemId)
 
-    local campRes = {}
-    local globalRes = 0
-    local totalAllRes = 0
+    local stationBuffered
+    if type(stockCtx) == "table" and type(stockCtx.stationBuffered) == "table" then
+        local sb = stockCtx.stationBuffered
+        stationBuffered = math.floor(normCamp == "*"
+            and ((sb.global and sb.global[itemId]) or 0)
+            or ((sb.byCamp and sb.byCamp[normCamp] and sb.byCamp[normCamp][itemId]) or 0))
+    else
+        stationBuffered = resolveStationBuffered(snapshot, normCamp, itemId)
+    end
 
-    if store and itemId then
-        for _, r in pairs(store.byId) do
-            if isLiveReservation(r) and r.itemId == itemId then
-                local qty = r.reservedQty or 0
-                totalAllRes = totalAllRes + qty
-                if r.campId == "*" then
-                    globalRes = globalRes + qty
-                else
-                    campRes[r.campId] = (campRes[r.campId] or 0) + qty
+    local campRes, globalRes, totalAllRes
+    if type(stockCtx) == "table" and type(stockCtx.resByItem) == "table" then
+        local b = itemId and stockCtx.resByItem[itemId]
+        campRes, globalRes, totalAllRes = (b and b.byCamp) or {}, (b and b.global) or 0, (b and b.total) or 0
+    else
+        campRes, globalRes, totalAllRes = {}, 0, 0
+        if store and itemId then
+            for _, r in pairs(store.byId) do
+                if isLiveReservation(r) and r.itemId == itemId then
+                    local qty = r.reservedQty or 0
+                    totalAllRes = totalAllRes + qty
+                    if r.campId == "*" then globalRes = globalRes + qty
+                    else campRes[r.campId] = (campRes[r.campId] or 0) + qty end
                 end
             end
         end
     end
 
-    local reserved
-    local available
+    local localRes = normCamp ~= "*" and (campRes[normCamp] or 0) or 0
+    local otherFree, globalActual, globalSafety, globalUnconfirmed = 0, actual, safetyReserve, unconfirmedDelivery
+    local reserved, available
+
     if normCamp == "*" then
         reserved = totalAllRes
         available = math.max(0, actual - safetyReserve - reserved - unconfirmedDelivery)
     else
-        local localRes = campRes[normCamp] or 0
-        local otherFree = 0
-        local campStockSum = actual
-        if type(snapshot) == "table" then
-            if type(snapshot.campById) == "table" and next(snapshot.campById) ~= nil then
-                for cid, camp in pairs(snapshot.campById) do
-                    if cid ~= normCamp and type(camp) == "table" then
-                        local st = (camp.stock and camp.stock[itemId]) or 0
-                        campStockSum = campStockSum + st
-                        local otherSafety = campSpecificSafetyFloor(safetyFloors, cid, itemId)
-                        local otherUnconf = resolveUnconfirmedDelivery(snapshot, cid, itemId)
-                        otherFree = otherFree + math.max(0, st - otherSafety - (campRes[cid] or 0) - otherUnconf)
-                    end
+        local useCache = type(stockCtx) == "table" and type(stockCtx.itemCache) == "table"
+            and stockCtx.safetyFloors == safetyFloors and itemId ~= nil
+        if useCache then
+            local ic = stockCtx.itemCache[itemId]
+            if not ic then
+                local sumStock, sumFree, freeByCamp = 0, 0, {}
+                for i = 1, #(stockCtx.camps or {}) do
+                    local entry = stockCtx.camps[i]
+                    local cid, st = entry.id, (entry.camp.stock and entry.camp.stock[itemId]) or 0
+                    local f = math.max(0, st - campSpecificSafetyFloor(safetyFloors, cid, itemId)
+                        - (campRes[cid] or 0) - resolveUnconfirmedDelivery(snapshot, cid, itemId))
+                    sumStock, sumFree, freeByCamp[cid] = sumStock + st, sumFree + f, (freeByCamp[cid] or 0) + f
                 end
-            elseif type(snapshot.camps) == "table" and #snapshot.camps > 0 then
-                for _, camp in ipairs(snapshot.camps) do
-                    if type(camp) == "table" and camp.id and camp.id ~= normCamp then
-                        local st = (camp.stock and camp.stock[itemId]) or 0
-                        campStockSum = campStockSum + st
-                        local otherSafety = campSpecificSafetyFloor(safetyFloors, camp.id, itemId)
-                        local otherUnconf = resolveUnconfirmedDelivery(snapshot, camp.id, itemId)
-                        otherFree = otherFree + math.max(0, st - otherSafety - (campRes[camp.id] or 0) - otherUnconf)
-                    end
-                end
+                ic = {
+                    sumFree = sumFree, freeByCamp = freeByCamp,
+                    globalActual = math.max(campStock(snapshot, "*", itemId), sumStock),
+                    globalSafety = resolveSafetyFloor(safetyFloors, "*", itemId),
+                    globalUnconfirmed = resolveUnconfirmedDelivery(snapshot, "*", itemId),
+                }
+                stockCtx.itemCache[itemId] = ic
             end
+            otherFree = ic.sumFree - (ic.freeByCamp[normCamp] or 0)
+            globalActual, globalSafety, globalUnconfirmed = ic.globalActual, ic.globalSafety, ic.globalUnconfirmed
+        else
+            local campStockSum = actual
+            iterSnapshotCamps(snapshot, function(cid, camp)
+                if cid ~= normCamp then
+                    local st = (camp.stock and camp.stock[itemId]) or 0
+                    campStockSum = campStockSum + st
+                    otherFree = otherFree + math.max(0, st - campSpecificSafetyFloor(safetyFloors, cid, itemId)
+                        - (campRes[cid] or 0) - resolveUnconfirmedDelivery(snapshot, cid, itemId))
+                end
+            end)
+            globalActual = math.max(campStock(snapshot, "*", itemId), campStockSum)
+            globalSafety = resolveSafetyFloor(safetyFloors, "*", itemId)
+            globalUnconfirmed = resolveUnconfirmedDelivery(snapshot, "*", itemId)
         end
-        local globalSpill = math.max(0, globalRes - otherFree)
-        reserved = localRes + globalSpill
+
+        reserved = localRes + math.max(0, globalRes - otherFree)
         local localAvail = math.max(0, actual - safetyReserve - reserved - unconfirmedDelivery)
-        local globalActual = math.max(campStock(snapshot, "*", itemId), campStockSum)
-        local globalSafety = resolveSafetyFloor(safetyFloors, "*", itemId)
-        local globalUnconfirmed = resolveUnconfirmedDelivery(snapshot, "*", itemId)
-        local globalAvailable = math.max(0, globalActual - globalSafety - totalAllRes - globalUnconfirmed)
-        available = math.min(localAvail, globalAvailable)
+        local globalAvail = math.max(0, globalActual - globalSafety - totalAllRes - globalUnconfirmed)
+        available = math.min(localAvail, globalAvail)
     end
 
     return {
-        itemId = itemId,
-        campId = normCamp,
-        actual = actual,
-        safetyReserve = safetyReserve,
-        reserved = reserved,
-        unconfirmedDelivery = unconfirmedDelivery,
-        available = available,
-        inTransit = inTransit,
-        stationBuffered = stationBuffered,
+        itemId = itemId, campId = normCamp, actual = actual, safetyReserve = safetyReserve,
+        reserved = reserved, unconfirmedDelivery = unconfirmedDelivery,
+        available = available, inTransit = inTransit, stationBuffered = stationBuffered,
+    }, {
+        localRes = localRes, globalRes = globalRes, totalAllRes = totalAllRes,
+        otherFree = otherFree, globalActual = globalActual,
+        globalSafety = globalSafety, globalUnconfirmed = globalUnconfirmed,
     }
+end
+
+function M.getStockBreakdown(store, snapshot, itemId, campId, safetyFloors, stockCtx)
+    local breakdown = computeBreakdown(store, snapshot, itemId, campId, safetyFloors, stockCtx)
+    return breakdown
+end
+
+-- Single source of truth for transferable stock with optional caller-owned reservation.
+function M.getTransferableWithReservation(store, snapshot, sourceCamp, itemId, sourceMod, reservationId, safetyFloors, stockCtx)
+    store = ensureStore(store)
+    local normSource = util.normalizeCampId(sourceCamp)
+    local bd, sc = computeBreakdown(store, snapshot, itemId, normSource, safetyFloors, stockCtx)
+    if reservationId == nil or reservationId == "" then return bd.available or 0, nil, nil end
+
+    local r = store and store.byId[reservationId] or nil
+    if type(r) ~= "table" then return nil, "reservation_not_found", "reservation not found: " .. tostring(reservationId) end
+    if r.sourceMod ~= sourceMod then return nil, "forbidden_reservation", "reservation does not belong to sourceMod: " .. tostring(sourceMod) end
+    if not isLiveReservation(r) then return nil, "reservation_not_active", "reservation is not active: " .. tostring(reservationId) end
+    if r.itemId ~= itemId then return nil, "reservation_mismatch", "reservation item mismatch" end
+    if r.campId ~= normSource and r.campId ~= "*" then return nil, "reservation_mismatch", "reservation camp mismatch" end
+
+    local ownQty = r.reservedQty or 0
+    local otherCampReservedAtSource = math.max(0, sc.localRes - (r.campId == normSource and ownQty or 0))
+    local actualAtSource, safetyAtSource = bd.actual or 0, bd.safetyReserve or 0
+    local reservedAtSource, unconfAtSource = bd.reserved or 0, bd.unconfirmedDelivery or 0
+    local maxPhysicalAtSource = math.max(0, actualAtSource - safetyAtSource - otherCampReservedAtSource - unconfAtSource)
+    local ownContrib = r.campId == normSource
+        and math.min(ownQty, reservedAtSource)
+        or math.min(ownQty, math.max(0, reservedAtSource - otherCampReservedAtSource), maxPhysicalAtSource)
+    local usableAtSource = math.max(0, actualAtSource - safetyAtSource - math.max(0, reservedAtSource - ownContrib) - unconfAtSource)
+    return math.min(usableAtSource, maxPhysicalAtSource), nil, nil
 end
 
 function M.reserve(store, snapshot, req, now, safetyFloors)
     store = ensureStore(store)
     if not store then return nil, {}, "invalid_store" end
-    if type(snapshot) ~= "table" or snapshot.incomplete == true then
-        return nil, {}, "snapshot_incomplete"
-    end
+    if type(snapshot) ~= "table" or snapshot.incomplete == true then return nil, {}, "snapshot_incomplete" end
     if type(req) ~= "table" then return nil, {}, "invalid_request" end
 
     local sourceMod = req.sourceMod
-    if type(sourceMod) ~= "string" or #sourceMod == 0 or #sourceMod > 48
-        or not sourceMod:match("^[%w_%-]+$") then
-        return nil, {}, "invalid_source_mod"
-    end
-
+    if not isValidIdent(sourceMod, 48, "^[%w_%-]+$") then return nil, {}, "invalid_source_mod" end
     local owner = req.owner == nil and sourceMod or req.owner
-    if type(owner) ~= "string" or #owner == 0 or #owner > 64 or hasControlOrTab(owner) then
-        return nil, {}, "invalid_owner"
-    end
-
+    if not isValidSafeStr(owner, 64) then return nil, {}, "invalid_owner" end
     local itemId = req.itemId
-    if type(itemId) ~= "string" or #itemId == 0 or #itemId > 96
-        or not itemId:match("^[%w_%-]+$") then
-        return nil, {}, "invalid_item_id"
-    end
+    if not isValidIdent(itemId, 96, "^[%w_%-]+$") then return nil, {}, "invalid_item_id" end
+    local quantity = util.parseStrictInt(req.quantity, 1, MAX_QUANTITY)
+    if not quantity then return nil, {}, "invalid_quantity" end
+    local campId = util.normalizeCampId(req.campId)
+    if not isValidIdent(campId, 64, "^[%w_%-%*]+$") then return nil, {}, "invalid_camp_id" end
+    local priority = req.priority == nil and 0 or util.parseStrictInt(req.priority, -1, 2)
+    if priority == nil then return nil, {}, "invalid_priority" end
+    if sourceMod ~= "player" and priority > 1 and req.allowCritical ~= true then priority = 1 end
+    local ttlSec = req.ttlSec == nil and store.defaultTtlSec or util.parseStrictInt(req.ttlSec, MIN_TTL_SEC, MAX_TTL_SEC)
+    if ttlSec == nil then return nil, {}, "invalid_ttl" end
 
-    local quantity = parseStrictInt(req.quantity, 1, MAX_QUANTITY)
-    if not quantity then
-        return nil, {}, "invalid_quantity"
-    end
-
-    local campId = normalizeCampId(req.campId)
-    if #campId == 0 or #campId > 64 or not campId:match("^[%w_%-%*]+$") then
-        return nil, {}, "invalid_camp_id"
-    end
-
-    local priority = req.priority == nil and 0 or parseStrictInt(req.priority, -1, 2)
-    if priority == nil then
-        return nil, {}, "invalid_priority"
-    end
-    if sourceMod ~= "player" and priority > 1 and req.allowCritical ~= true then
-        priority = 1
-    end
-
-    local ttlSec = req.ttlSec == nil and store.defaultTtlSec or parseStrictInt(req.ttlSec, MIN_TTL_SEC, MAX_TTL_SEC)
-    if ttlSec == nil then
-        return nil, {}, "invalid_ttl"
-    end
-
-    local allowPartial = req.allowPartial == true
-    local allowPreempt = req.allowPreempt == true
-
-    local demandId = nil
+    local demandId
     if req.demandId ~= nil and req.demandId ~= "" then
-        if type(req.demandId) ~= "string" or #req.demandId > 96
-            or req.demandId == "-" or hasControlOrTab(req.demandId) then
-            return nil, {}, "invalid_demand_id"
-        end
+        if not isValidSafeStr(req.demandId, 96) or req.demandId == "-" then return nil, {}, "invalid_demand_id" end
         demandId = req.demandId
     end
-
-    local idempotencyKey = nil
+    local idempotencyKey
     if req.idempotencyKey ~= nil and req.idempotencyKey ~= "" then
-        if type(req.idempotencyKey) ~= "string" or #req.idempotencyKey > 128
-            or req.idempotencyKey == "-" or hasControlOrTab(req.idempotencyKey) then
+        if not isValidSafeStr(req.idempotencyKey, 128) or req.idempotencyKey == "-" then
             return nil, {}, "invalid_idempotency_key"
         end
         idempotencyKey = req.idempotencyKey
         local existingId = store.idempotency[sourceMod .. "|" .. idempotencyKey]
-        if existingId and store.byId[existingId] then
-            return copyReservation(store.byId[existingId]), {}, nil
-        end
+        if existingId and store.byId[existingId] then return copyReservation(store.byId[existingId]), {}, nil end
     end
+    if countLiveReservations(store) >= store.maxReservations then return nil, {}, "max_reservations_exceeded" end
 
-    if countLiveReservations(store) >= store.maxReservations then
-        return nil, {}, "max_reservations_exceeded"
-    end
-
-    now = parseTimestamp(now)
-    local breakdown = M.getStockBreakdown(store, snapshot, itemId, campId, safetyFloors)
-    local events = {}
-    local grantedQty = 0
-    local status = nil
+    local allowPartial, allowPreempt = req.allowPartial == true, req.allowPreempt == true
+    now = nowTs(now)
+    local breakdown, sc = computeBreakdown(store, snapshot, itemId, campId, safetyFloors)
+    local events, grantedQty, status = {}, 0, nil
 
     if breakdown.available >= quantity then
-        grantedQty = quantity
-        status = "active"
+        grantedQty, status = quantity, "active"
     elseif allowPreempt then
         local candidates = {}
         for _, r in pairs(store.byId) do
-            if isLiveReservation(r)
-                and r.itemId == itemId
-                and (r.priority or 0) < priority
+            if isLiveReservation(r) and r.itemId == itemId and (r.priority or 0) < priority
                 and (campId == "*" or r.campId == campId or r.campId == "*") then
                 candidates[#candidates + 1] = r
             end
         end
         table.sort(candidates, compareReductionOrder)
 
-        local rollbacks = {}
-        local function rollbackAll()
-            for i = #rollbacks, 1, -1 do
-                local rb = rollbacks[i]
-                rb.rec.reservedQty = rb.reservedQty
-                rb.rec.status = rb.status
-                rb.rec.updatedAt = rb.updatedAt
-            end
-            events = {}
-        end
+        -- O(1) closed-form preemption per candidate (0 temporary mutations, 0 breakdown re-scans).
+        local capLocal = breakdown.actual - breakdown.safetyReserve - breakdown.unconfirmedDelivery
+        local capGlobal = sc.globalActual - sc.globalSafety - sc.globalUnconfirmed
+        local localRes, globalRes, totalAllRes, otherFree = sc.localRes, sc.globalRes, sc.totalAllRes, sc.otherFree
+        local curAvail, plans = breakdown.available, {}
 
         for i = 1, #candidates do
-            local curAvail = M.getStockBreakdown(store, snapshot, itemId, campId, safetyFloors).available
-            local deficit = quantity - curAvail
-            if deficit <= 0 then break end
-
+            if curAvail >= quantity then break end
             local r = candidates[i]
             local probeMax = r.reservedQty
             if probeMax > 0 then
-                local oldReserved = r.reservedQty
-                local oldStatus = r.status
-                local oldUpdatedAt = r.updatedAt
-
-                -- Verify how much availability reducing r can unlock in target scope.
-                r.reservedQty = 0
-                local probeAvail = M.getStockBreakdown(store, snapshot, itemId, campId, safetyFloors).available
-                r.reservedQty = oldReserved
-
-                local targetAvail = math.min(probeAvail, quantity)
+                local baseVal, ceilVal
+                if campId == "*" then
+                    baseVal, ceilVal = capGlobal - totalAllRes, math.huge
+                elseif r.campId == campId then
+                    baseVal = math.min(capLocal - localRes - math.max(0, globalRes - otherFree), capGlobal - totalAllRes)
+                    ceilVal = math.huge
+                else
+                    ceilVal = capLocal - localRes
+                    baseVal = math.min(capLocal - localRes - globalRes + otherFree, capGlobal - totalAllRes)
+                end
+                local targetAvail = math.min(math.max(0, math.min(ceilVal, baseVal + probeMax)), quantity)
                 if targetAvail > curAvail then
-                    local lo, hi = 1, probeMax
-                    while lo < hi do
-                        local mid = math.floor((lo + hi) / 2)
-                        r.reservedQty = oldReserved - mid
-                        local midAvail = M.getStockBreakdown(store, snapshot, itemId, campId, safetyFloors).available
-                        if midAvail >= targetAvail then
-                            hi = mid
-                        else
-                            lo = mid + 1
-                        end
+                    local actualTake = targetAvail - baseVal
+                    totalAllRes = totalAllRes - actualTake
+                    if campId ~= "*" then
+                        if r.campId == campId then localRes = localRes - actualTake
+                        else globalRes = globalRes - actualTake end
                     end
-                    r.reservedQty = oldReserved
-                    local actualTake = lo
-                    rollbacks[#rollbacks + 1] = {
-                        rec = r,
-                        reservedQty = oldReserved,
-                        status = oldStatus,
-                        updatedAt = oldUpdatedAt,
-                    }
-                    r.reservedQty = oldReserved - actualTake
-                    r.updatedAt = now
-                    if r.reservedQty <= 0 then
-                        r.reservedQty = 0
-                        r.status = "preempted"
-                    end
-                    events[#events + 1] = {
-                        kind = "preempted",
-                        reservationId = r.reservationId,
-                        demandId = r.demandId,
-                        sourceMod = r.sourceMod,
-                        owner = r.owner,
-                        itemId = r.itemId,
-                        campId = r.campId,
-                        preemptedQty = actualTake,
-                        remainingQty = r.reservedQty,
-                        status = r.status,
-                        preemptedBy = sourceMod,
-                    }
+                    curAvail = targetAvail
+                    plans[#plans + 1] = { rec = r, take = actualTake }
                 end
             end
         end
 
-        local finalAvail = M.getStockBreakdown(store, snapshot, itemId, campId, safetyFloors).available
-        if finalAvail >= quantity then
-            grantedQty = quantity
-            status = "active"
-        elseif allowPartial and finalAvail > 0 then
-            grantedQty = finalAvail
-            status = "partial"
-        else
-            rollbackAll()
-            return nil, {}, "insufficient_stock"
+        if curAvail >= quantity then grantedQty, status = quantity, "active"
+        elseif allowPartial and curAvail > 0 then grantedQty, status = curAvail, "partial"
+        else return nil, {}, "insufficient_stock" end
+
+        for i = 1, #plans do
+            local r, take = plans[i].rec, plans[i].take
+            r.reservedQty, r.updatedAt = r.reservedQty - take, now
+            if r.reservedQty <= 0 then
+                r.reservedQty, r.status = 0, "preempted"
+            end
+            events[#events + 1] = {
+                kind = "preempted", reservationId = r.reservationId, demandId = r.demandId,
+                sourceMod = r.sourceMod, owner = r.owner, itemId = r.itemId, campId = r.campId,
+                preemptedQty = take, remainingQty = r.reservedQty, status = r.status, preemptedBy = sourceMod,
+            }
         end
     elseif allowPartial and breakdown.available > 0 then
-        grantedQty = breakdown.available
-        status = "partial"
+        grantedQty, status = breakdown.available, "partial"
     else
         return nil, {}, "insufficient_stock"
     end
 
     local seq = store.nextSeq
     local reservationId = "res_" .. seq .. "_" .. sourceMod
-    while store.byId[reservationId] do
-        seq = seq + 1
-        reservationId = "res_" .. seq .. "_" .. sourceMod
-    end
+    while store.byId[reservationId] do seq = seq + 1; reservationId = "res_" .. seq .. "_" .. sourceMod end
     store.nextSeq = seq + 1
 
     local rec = {
-        reservationId = reservationId,
-        demandId = demandId,
-        sourceMod = sourceMod,
-        owner = owner,
-        itemId = itemId,
-        campId = campId,
-        requestedQty = quantity,
-        reservedQty = grantedQty,
-        committedQty = 0,
-        priority = priority,
-        status = status,
-        createdAt = now,
-        expiresAt = now + ttlSec,
-        updatedAt = now,
-        idempotencyKey = idempotencyKey,
-        conflictQty = 0,
+        reservationId = reservationId, demandId = demandId, sourceMod = sourceMod, owner = owner,
+        itemId = itemId, campId = campId, requestedQty = quantity, reservedQty = grantedQty,
+        committedQty = 0, priority = priority, status = status, createdAt = now,
+        expiresAt = now + ttlSec, updatedAt = now, idempotencyKey = idempotencyKey, conflictQty = 0,
     }
-
     store.byId[reservationId] = rec
-    if idempotencyKey then
-        store.idempotency[sourceMod .. "|" .. idempotencyKey] = reservationId
-    end
+    if idempotencyKey then store.idempotency[sourceMod .. "|" .. idempotencyKey] = reservationId end
     store.dirty = true
-
     return copyReservation(rec), events, nil
 end
 
@@ -866,41 +601,35 @@ function M.release(store, reservationId, now)
     if not store then return nil, "invalid_store" end
     local r = store.byId[reservationId]
     if not r then return nil, "reservation_not_found" end
-    if not LIVE_STATUS[r.status] then
-        return nil, "reservation_not_active"
-    end
-    r.reservedQty = 0
-    r.status = "released"
-    r.updatedAt = parseTimestamp(now)
+    if not LIVE_STATUS[r.status] then return nil, "reservation_not_active" end
+    r.reservedQty, r.status, r.updatedAt = 0, "released", nowTs(now)
     store.dirty = true
-    return copyReservation(r), nil
+    local out = copyReservation(r)
+    return out, nil
+end
+
+local function bulkTransition(store, now, targetStatus, predicate)
+    store = ensureStore(store)
+    if not store then return {} end
+    now = nowTs(now)
+    local targets = {}
+    for _, r in pairs(store.byId) do
+        if LIVE_STATUS[r.status] and predicate(r) then targets[#targets + 1] = r end
+    end
+    table.sort(targets, function(a, b) return tostring(a.reservationId or "") < tostring(b.reservationId or "") end)
+    local out = {}
+    for i = 1, #targets do
+        local r = targets[i]
+        r.reservedQty, r.status, r.updatedAt = 0, targetStatus, now
+        store.dirty = true
+        out[i] = copyReservation(r)
+    end
+    return out
 end
 
 function M.releaseByDemand(store, demandId, now)
-    store = ensureStore(store)
-    if not store or type(demandId) ~= "string" or demandId == "" then
-        return {}
-    end
-    now = parseTimestamp(now)
-    local targets = {}
-    for _, r in pairs(store.byId) do
-        if LIVE_STATUS[r.status] and r.demandId == demandId then
-            targets[#targets + 1] = r
-        end
-    end
-    table.sort(targets, function(a, b)
-        return tostring(a.reservationId or "") < tostring(b.reservationId or "")
-    end)
-    local released = {}
-    for i = 1, #targets do
-        local r = targets[i]
-        r.reservedQty = 0
-        r.status = "released"
-        r.updatedAt = now
-        store.dirty = true
-        released[#released + 1] = copyReservation(r)
-    end
-    return released
+    if type(demandId) ~= "string" or demandId == "" then return {} end
+    return bulkTransition(store, now, "released", function(r) return r.demandId == demandId end)
 end
 
 function M.commit(store, reservationId, amount, now)
@@ -908,186 +637,93 @@ function M.commit(store, reservationId, amount, now)
     if not store then return nil, "invalid_store" end
     local r = store.byId[reservationId]
     if not r then return nil, "reservation_not_found" end
-    if not LIVE_STATUS[r.status] then
-        return nil, "reservation_not_active"
-    end
-    if (r.reservedQty or 0) <= 0 then
-        return nil, "reservation_empty"
-    end
+    if not LIVE_STATUS[r.status] then return nil, "reservation_not_active" end
+    if (r.reservedQty or 0) <= 0 then return nil, "reservation_empty" end
 
-    local commitAmt
+    local commitAmt = r.reservedQty
     if amount ~= nil then
         local n = tonumber(amount)
-        if not isFiniteNumber(n) or n <= 0 then
-            return nil, "invalid_amount"
-        end
+        if not util.isFiniteNumber(n) or n <= 0 then return nil, "invalid_amount" end
         commitAmt = math.min(r.reservedQty, math.floor(n))
-        if commitAmt <= 0 then
-            return nil, "invalid_amount"
-        end
-    else
-        commitAmt = r.reservedQty
+        if commitAmt <= 0 then return nil, "invalid_amount" end
     end
 
-    r.committedQty = (r.committedQty or 0) + commitAmt
-    r.reservedQty = r.reservedQty - commitAmt
-    r.updatedAt = parseTimestamp(now)
-    if r.reservedQty <= 0 then
-        r.reservedQty = 0
-        r.status = "committed"
-    end
+    r.committedQty, r.reservedQty, r.updatedAt = (r.committedQty or 0) + commitAmt, r.reservedQty - commitAmt, nowTs(now)
+    if r.reservedQty <= 0 then r.reservedQty, r.status = 0, "committed" end
     store.dirty = true
-    return copyReservation(r), nil
+    local out = copyReservation(r)
+    return out, nil
 end
 
 function M.expire(store, now)
-    store = ensureStore(store)
-    if not store then return {} end
-    now = parseTimestamp(now)
-    local targets = {}
-    for _, r in pairs(store.byId) do
-        if LIVE_STATUS[r.status] and r.expiresAt ~= nil and now >= r.expiresAt then
-            targets[#targets + 1] = r
-        end
-    end
-    table.sort(targets, function(a, b)
-        return tostring(a.reservationId or "") < tostring(b.reservationId or "")
-    end)
-    local expired = {}
-    for i = 1, #targets do
-        local r = targets[i]
-        r.reservedQty = 0
-        r.status = "expired"
-        r.updatedAt = now
-        store.dirty = true
-        expired[#expired + 1] = copyReservation(r)
-    end
-    return expired
+    local ts = nowTs(now)
+    return bulkTransition(store, ts, "expired", function(r) return r.expiresAt ~= nil and ts >= r.expiresAt end)
 end
 
 function M.reconcile(store, snapshot, now)
     store = ensureStore(store)
-    if not store or type(snapshot) ~= "table" or snapshot.incomplete == true then
-        return {}
-    end
-    now = parseTimestamp(now)
+    if not store or type(snapshot) ~= "table" or snapshot.incomplete == true then return {} end
+    now = nowTs(now)
 
-    local byItem = {}
-    local itemOrder = {}
+    local byItem, itemOrder = {}, {}
     for _, r in pairs(store.byId) do
         if isLiveReservation(r) then
             local list = byItem[r.itemId]
-            if not list then
-                list = {}
-                byItem[r.itemId] = list
-                itemOrder[#itemOrder + 1] = r.itemId
-            end
+            if not list then list = {}; byItem[r.itemId] = list; itemOrder[#itemOrder + 1] = r.itemId end
             list[#list + 1] = r
         end
     end
     table.sort(itemOrder)
 
-    local conflicts = {}
-    local conflictById = {}
-
-    local function recordLoss(r, lost, actualStock)
-        r.reservedQty = r.reservedQty - lost
-        r.conflictQty = (r.conflictQty or 0) + lost
-        r.updatedAt = now
-        if r.reservedQty <= 0 then
-            r.reservedQty = 0
-            r.status = "conflict"
-        end
-        store.dirty = true
-        local existing = conflictById[r.reservationId]
-        if existing then
-            existing.lostQty = existing.lostQty + lost
-            existing.remainingQty = r.reservedQty
-            existing.actualStock = actualStock
-        else
-            local entry = {
-                reservationId = r.reservationId,
-                demandId = r.demandId,
-                sourceMod = r.sourceMod,
-                itemId = r.itemId,
-                campId = r.campId,
-                lostQty = lost,
-                remainingQty = r.reservedQty,
-                actualStock = actualStock,
-            }
-            conflictById[r.reservationId] = entry
-            conflicts[#conflicts + 1] = entry
+    local conflicts, conflictById = {}, {}
+    local function trimList(list, actualStock)
+        local sum = 0
+        for j = 1, #list do sum = sum + (list[j].reservedQty or 0) end
+        local excess = sum - actualStock
+        if excess <= 0 then return end
+        table.sort(list, compareReductionOrder)
+        for j = 1, #list do
+            if excess <= 0 then break end
+            local r = list[j]
+            local lost = math.min(r.reservedQty or 0, excess)
+            if lost > 0 then
+                r.reservedQty, r.conflictQty, r.updatedAt = r.reservedQty - lost, (r.conflictQty or 0) + lost, now
+                if r.reservedQty <= 0 then r.reservedQty, r.status = 0, "conflict" end
+                store.dirty = true
+                local existing = conflictById[r.reservationId]
+                if existing then
+                    existing.lostQty, existing.remainingQty, existing.actualStock = existing.lostQty + lost, r.reservedQty, actualStock
+                else
+                    local entry = {
+                        reservationId = r.reservationId, demandId = r.demandId, sourceMod = r.sourceMod,
+                        itemId = r.itemId, campId = r.campId, lostQty = lost,
+                        remainingQty = r.reservedQty, actualStock = actualStock,
+                    }
+                    conflictById[r.reservationId] = entry
+                    conflicts[#conflicts + 1] = entry
+                end
+                excess = excess - lost
+            end
         end
     end
 
     for i = 1, #itemOrder do
-        local itemId = itemOrder[i]
-        local list = byItem[itemId]
-
-        -- Step 1: enforce per-camp conservation for camp-specific reservations.
-        local byCamp = {}
-        local campOrder = {}
+        local itemId, list = itemOrder[i], byItem[itemOrder[i]]
+        local byCamp, campOrder = {}, {}
         for j = 1, #list do
             local r = list[j]
             if r.campId ~= "*" then
                 local cList = byCamp[r.campId]
-                if not cList then
-                    cList = {}
-                    byCamp[r.campId] = cList
-                    campOrder[#campOrder + 1] = r.campId
-                end
+                if not cList then cList = {}; byCamp[r.campId] = cList; campOrder[#campOrder + 1] = r.campId end
                 cList[#cList + 1] = r
             end
         end
         table.sort(campOrder)
+        for cIdx = 1, #campOrder do trimList(byCamp[campOrder[cIdx]], campStock(snapshot, campOrder[cIdx], itemId)) end
 
-        for cIdx = 1, #campOrder do
-            local cid = campOrder[cIdx]
-            local cList = byCamp[cid]
-            local actualCamp = campStock(snapshot, cid, itemId)
-            local sumCamp = 0
-            for j = 1, #cList do
-                sumCamp = sumCamp + (cList[j].reservedQty or 0)
-            end
-            if sumCamp > actualCamp then
-                local excess = sumCamp - actualCamp
-                table.sort(cList, compareReductionOrder)
-                for j = 1, #cList do
-                    if excess <= 0 then break end
-                    local r = cList[j]
-                    local lost = math.min(r.reservedQty or 0, excess)
-                    if lost > 0 then
-                        recordLoss(r, lost, actualCamp)
-                        excess = excess - lost
-                    end
-                end
-            end
-        end
-
-        -- Step 2: enforce global conservation across all remaining live reservations for itemId.
-        local actualGlobal = campStock(snapshot, "*", itemId)
         local liveAll = {}
-        local totalReserved = 0
-        for j = 1, #list do
-            local r = list[j]
-            if isLiveReservation(r) then
-                liveAll[#liveAll + 1] = r
-                totalReserved = totalReserved + (r.reservedQty or 0)
-            end
-        end
-        if totalReserved > actualGlobal then
-            local excess = totalReserved - actualGlobal
-            table.sort(liveAll, compareReductionOrder)
-            for j = 1, #liveAll do
-                if excess <= 0 then break end
-                local r = liveAll[j]
-                local lost = math.min(r.reservedQty or 0, excess)
-                if lost > 0 then
-                    recordLoss(r, lost, actualGlobal)
-                    excess = excess - lost
-                end
-            end
-        end
+        for j = 1, #list do if isLiveReservation(list[j]) then liveAll[#liveAll + 1] = list[j] end end
+        trimList(liveAll, campStock(snapshot, "*", itemId))
     end
 
     return conflicts
@@ -1095,23 +731,15 @@ end
 
 function M.getEffectiveReserves(store, excludeDemandIds)
     store = ensureStore(store)
-    local byCamp = {}
-    local global = {}
-    if not store then
-        return { byCamp = byCamp, global = global }
-    end
-
+    local byCamp, global = {}, {}
+    if not store then return { byCamp = byCamp, global = global } end
     local excludeSet = {}
     if type(excludeDemandIds) == "table" then
         for k, v in pairs(excludeDemandIds) do
-            if type(v) == "string" then
-                excludeSet[v] = true
-            elseif v == true and type(k) == "string" then
-                excludeSet[k] = true
-            end
+            if type(v) == "string" then excludeSet[v] = true
+            elseif v == true and type(k) == "string" then excludeSet[k] = true end
         end
     end
-
     for _, r in pairs(store.byId) do
         if isLiveReservation(r) and not (r.demandId and excludeSet[r.demandId]) then
             local qty = r.reservedQty or 0
@@ -1119,49 +747,35 @@ function M.getEffectiveReserves(store, excludeDemandIds)
                 global[r.itemId] = (global[r.itemId] or 0) + qty
             else
                 local campMap = byCamp[r.campId]
-                if not campMap then
-                    campMap = {}
-                    byCamp[r.campId] = campMap
-                end
+                if not campMap then campMap = {}; byCamp[r.campId] = campMap end
                 campMap[r.itemId] = (campMap[r.itemId] or 0) + qty
             end
         end
     end
-
-    return {
-        byCamp = byCamp,
-        global = global,
-    }
+    return { byCamp = byCamp, global = global }
 end
 
 function M.list(store, filter)
     store = ensureStore(store)
     if not store then return {} end
     filter = type(filter) == "table" and filter or {}
-    local filterCamp = filter.campId ~= nil and normalizeCampId(filter.campId) or nil
-
+    local filterCamp = filter.campId ~= nil and util.normalizeCampId(filter.campId) or nil
     local matched = {}
     for _, r in pairs(store.byId) do
-        if type(r) == "table" then
-            local ok = true
-            if filter.sourceMod ~= nil and r.sourceMod ~= filter.sourceMod then ok = false end
-            if ok and filter.owner ~= nil and r.owner ~= filter.owner then ok = false end
-            if ok and filter.status ~= nil and r.status ~= filter.status then ok = false end
-            if ok and filter.itemId ~= nil and r.itemId ~= filter.itemId then ok = false end
-            if ok and filterCamp ~= nil and r.campId ~= filterCamp then ok = false end
-            if ok and filter.demandId ~= nil and r.demandId ~= filter.demandId then ok = false end
-            if ok and filter.activeOnly == true and not LIVE_STATUS[r.status] then ok = false end
-            if ok then
-                matched[#matched + 1] = r
-            end
+        if type(r) == "table"
+            and (filter.sourceMod == nil or r.sourceMod == filter.sourceMod)
+            and (filter.owner == nil or r.owner == filter.owner)
+            and (filter.status == nil or r.status == filter.status)
+            and (filter.itemId == nil or r.itemId == filter.itemId)
+            and (filterCamp == nil or r.campId == filterCamp)
+            and (filter.demandId == nil or r.demandId == filter.demandId)
+            and (filter.activeOnly ~= true or LIVE_STATUS[r.status]) then
+            matched[#matched + 1] = r
         end
     end
-
     table.sort(matched, compareListOrder)
     local out = {}
-    for i = 1, #matched do
-        out[i] = copyReservation(matched[i])
-    end
+    for i = 1, #matched do out[i] = copyReservation(matched[i]) end
     return out
 end
 

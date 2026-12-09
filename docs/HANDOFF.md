@@ -1,5 +1,17 @@
 # PalIndustrialController 开发交接（v0.7.0-rc.1 → Codex 接手）
 
+## 2026-12-09 v1.0.0 发布构建
+
+- 自动远征开启并继续运行时，后台读取远征所原版状态，并将待领物资送入远征所所在据点的仓库。每次请求先原子写入调拨账本，再检查源容器扣减和目标仓库增加。结果不明会暂停并保留待核验记录，重启后仍可查看。
+- 隔离存档中，前一构建已加载 `v1.0.0` 并读取远征所。原版因可用帕鲁或属性战力不足拒绝启动并释放预选队伍。自然完成、自动领奖和返回空闲仍待实机覆盖。详见[测试报告](TEST_REPORT.md)。
+
+## 2026-12-09 v1.0.0 隔离实机准备
+
+- 本轮以 `b58eb37` 加工作区重构为基线，保留 Antigravity 的源码改动。修复了跨据点在途量误计、配方索引下的工种需求、配置主文件不可读时的备份回读，以及旧调拨记录槽位。撤回会丢失幂等记录和导致重启后编号复用的终态裁剪，继续保留原 TSV 格式。
+- 最终候选 19 个 Lua 脚本都已放入 `.local/v1.0.0-l4-20261209/candidate/PalIndustrialController/`，含新增的 `industrial_util.lua`。语法 22/22、回归 180/180、`git diff --check` 和独立复审通过，新增 UMG 符号已核对本机 SDK。详见 [测试报告](TEST_REPORT.md)。
+- 固定隔离目录为 `C:\Users\sunyi\AppData\Local\Temp\PalIndustrialP0Acceptance`，其中唯一顶层世界的目录 ID 为 `0F9F4305C0D44909BE7642DAA3401981`，显示名 `Palpagos Islands`。阶段目录含隔离世界副本、隔离档案 TSV、安装脚本备份及正式存档哈希基线。游戏仍关闭，候选未安装。
+- 开测时先核对候选哈希、启动命令行和实机世界 ID，再测 F10、中文输入与同进程退标题重入。原版订单核验、多据点同物并发与外部需求随后分场景进行，参考测试报告既有 L4 清单。
+
 ## 2026-12-08 v1.0.0-rc.1（P5.5）L1–L3 工程收尾与交接
 
 - **架构与版本状态**：基于 `35fb491`（`v0.8.0`）完成 **PalIndustrialController v1.0.0** 全量开发与文档同步。模块架构由 11 模块扩展为 **18 个纯 Lua 5.4 核心模块**（新增 `industrial_json.lua`、`industrial_events.lua`、`industrial_demand.lua`、`industrial_reservation.lua`、`industrial_service.lua`、`industrial_runtime.lua`、`industrial_diagnostics.lua`），`main.lua` 从 `5,323` 行精简至 `~4,272` 行（约 `115 / 200` 顶层局部），保持 0 禁用 UE4SS 接口、0 Lua 协程、100% 单线程 GameThread `TickWorldHUDs` + `RegisterLoadMapPreHook`。

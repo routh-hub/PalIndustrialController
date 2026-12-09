@@ -2081,6 +2081,115 @@ test("10.2 Deterministic seeded randomized fault injection (100 steps): strict s
     end
 end)
 
+test("11.1 Journal v3 retains the legacy transfer slot beside modern transfers", function()
+    local path = makeTempPath("_mixed_transfers.tsv")
+    local source, destination, key = makeGuid(1), makeGuid(2), makeGuid(901)
+    local function transfer(orderId, item)
+        return { orderId = orderId, kind = "T", item = item, first = source, second = destination,
+            count = 10, delivered = 0, baseline = 0, recipe = "-", storageKey = key }
+    end
+    assert(journal.write(path, {
+        [false] = transfer("legacyT_ore", "Ore"),
+        T_wood = transfer("T_wood", "Wood"),
+    }))
+    local records = assert(journal.read(path))
+    equal(rawget(records, false).item, "Ore")
+    records[false] = nil
+    equal(records.T_wood.item, "Wood")
+end)
+
+test("11.2 Long-running demand and reservation history prevents replay and ID reuse after reload", function()
+    local demandPath = makeTempPath("_keyed_demand.tsv")
+    local demandStore = demand.newStore()
+    local request = { sourceMod = "pal_economy", itemId = "Ingot", quantity = 2, idempotencyKey = "delivery_1" }
+    local order = assert(demand.submit(demandStore, request, 1000))
+    local unkeyedDemands = {}
+    for i = 1, 257 do
+        local unkeyed = assert(demand.submit(demandStore, { sourceMod = "pal_economy", itemId = "Ore", quantity = 1 }, 1000))
+        unkeyedDemands[i] = unkeyed.demandId
+    end
+    local deliveries = demand.allocateDelivery(demandStore, "Ingot", "*", 2, { order.demandId }, 1001)
+    equal(deliveries[1].completed, true)
+    local lastDemandId = unkeyedDemands[#unkeyedDemands]
+    assert(demand.cancel(demandStore, lastDemandId, 1002))
+    for i = 1, #unkeyedDemands - 1 do assert(demand.cancel(demandStore, unkeyedDemands[i], 1003)) end
+    assert(demand.write(demandPath, demandStore))
+    local loadedDemands = assert(demand.read(demandPath))
+    local duplicate, deduplicated = demand.submit(loadedDemands, request, 1004)
+    equal(deduplicated, true)
+    equal(duplicate.demandId, order.demandId)
+    equal(duplicate.status, "completed")
+    local laterDemand = assert(demand.submit(loadedDemands, { sourceMod = "pal_economy", itemId = "Bullet", quantity = 1 }, 1005))
+    assert(laterDemand.demandId ~= lastDemandId, "a retired demand ID was reissued")
+    equal(demand.cancel(loadedDemands, lastDemandId, 1006), nil)
+
+    local reservationPath = makeTempPath("_keyed_reservation.tsv")
+    local snapshot, ids = makeRichSnapshot()
+    local reserveStore = reservation.newStore()
+    local reserveRequest = { sourceMod = "pal_economy", itemId = "Ingot", campId = ids.c1,
+        quantity = 1, idempotencyKey = "reserve_1" }
+    local held = assert(reservation.reserve(reserveStore, snapshot, reserveRequest, 1000))
+    local unkeyedReservations = {}
+    for i = 1, 257 do
+        local unkeyed = assert(reservation.reserve(reserveStore, snapshot,
+            { sourceMod = "pal_economy", itemId = "Ingot", campId = ids.c1, quantity = 1 }, 1000))
+        unkeyedReservations[i] = unkeyed.reservationId
+    end
+    assert(reservation.release(reserveStore, held.reservationId, 1001))
+    local lastReservationId = unkeyedReservations[#unkeyedReservations]
+    assert(reservation.release(reserveStore, lastReservationId, 1002))
+    for i = 1, #unkeyedReservations - 1 do assert(reservation.release(reserveStore, unkeyedReservations[i], 1003)) end
+    assert(reservation.write(reservationPath, reserveStore))
+    local loadedReservations = assert(reservation.read(reservationPath))
+    local retried = assert(reservation.reserve(loadedReservations, snapshot, reserveRequest, 1004))
+    equal(retried.reservationId, held.reservationId)
+    equal(retried.status, "released")
+    local laterReservation = assert(reservation.reserve(loadedReservations, snapshot,
+        { sourceMod = "pal_economy", itemId = "Ore", campId = ids.c1, quantity = 1 }, 1005))
+    assert(laterReservation.reservationId ~= lastReservationId, "a retired reservation ID was reissued")
+    equal(reservation.release(loadedReservations, lastReservationId, 1006), nil)
+end)
+
+test("11.3 Locked primary configuration preserves opt-outs through the backup", function()
+    local config = require("industrial_config")
+    local path = makeTempPath("_locked_config.tsv")
+    local cfg = config.defaults()
+    cfg.palAutoDispatch, cfg.remoteDispatch = false, false
+    assert(config.write(path .. ".previous", cfg))
+    local open = io.open
+    io.open = function(filename, mode)
+        if filename == path and mode == "rb" then return nil, "sharing violation", 13 end
+        return open(filename, mode)
+    end
+    local ok, loaded = pcall(config.read, path)
+    io.open = open
+    assert(ok, loaded)
+    equal(loaded.palAutoDispatch, false)
+    equal(loaded.remoteDispatch, false)
+end)
+
+test("11.4 Goal evaluation isolates scoped transit and supports the planner recipe index", function()
+    local goal = require("industrial_goal")
+    local util = require("industrial_util")
+    local alpha, beta = makeGuid(1), makeGuid(2)
+    local stA, stB = makeGuid(101), makeGuid(102)
+    local recipe = { id = "make_ingot", output = "Ingot" }
+    local station = { id = stA, camp = alpha, queueItem = "Ingot", queueCount = 3,
+        workSuitability = 2, recipes = { make_ingot = true } }
+    local snapshot = { stations = { station }, recipes = { make_ingot = recipe },
+        recipesByOutput = { Ingot = { { recipe = recipe, station = station } } },
+        pending = { Ingot = 10 }, inTransit = { Ingot = 7 }, inTransitByCamp = { [beta] = { Ingot = 7 } },
+        awaitingByCamp = { [alpha] = { Ingot = stA }, [beta] = { Ingot = stB } } }
+    equal(util.campPending(snapshot, alpha, "Ingot"), 3)
+    equal(util.campPending(snapshot, beta, "Ingot"), 7)
+    equal(util.campPending(snapshot, "*", "Ingot"), 10)
+    local assessment = goal.evaluate(snapshot, { { campId = alpha, itemId = "Ingot", target = 20 } })
+    equal(assessment.rows[1].pending, 3)
+    equal(assessment.suitabilityDemands[2], 1)
+    snapshot.inTransitByCamp = nil
+    equal(util.campPending(snapshot, alpha, "Ingot"), 10)
+end)
+
 if failed > 0 then
     error(("%d passed, %d failed in v1.0.0 P5.1/P5.4 suite"):format(passed, failed), 0)
 end

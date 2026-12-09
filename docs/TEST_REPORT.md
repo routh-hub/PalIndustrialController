@@ -1,5 +1,19 @@
 # PalIndustrialController 审查与测试报告
 
+## v1.0.0 发布前远征检查（2026-12-09，UTC+8）
+
+- **L1 代码**。远征领奖、后台调度和人工核验分别落在 `industrial_game.lua`、`main.lua` 和 `industrial_diagnostics.lua`。发布包包含 19 个 Lua 脚本。
+- **L2 静态**。本机 `Pal.hpp` 和 `Pal_enums.hpp` 已核对远征状态、原生奖励容器、物品槽／仓库标识与移动请求接口。
+- **L3 自动化**。`tests/run.lua` 161/161，`tests/test_v1.lua` 20/20。覆盖关闭自动时不搬运、关闭面板后自动部分入库、奖励领完后读取原版空闲、搬运结果不明时的当前会话及重载核验入口。
+- **L4 实机**。隔离进程的完整 `-UserDir` 指向 `PalIndustrialP0Acceptance`，世界 ID 为 `0F9F4305C0D44909BE7642DAA3401981`。前一构建在 19:05:45 日志记录 `Loaded v1.0.0`，随后读取远征所并由原版拒绝队伍战力不足的派遣。发布构建未进行完整远征自动领奖实测。
+
+## v1.0.0 当前工作树实机前检查（2026-12-09，UTC+8）
+
+- **L1 代码与候选包**。在 `b58eb37` 和 Antigravity 工作区改动之上修复 `industrial_config.lua`、`industrial_util.lua`、`industrial_goal.lua`、`industrial_journal.lua`、`industrial_demand.lua`、`industrial_reservation.lua` 与 `tests/test_v1.lua`。19 个暂存脚本和启用文件与当前工作区 SHA-256 一致，清单位于 `.local/v1.0.0-l4-20261209/evidence/`。
+- **L2 静态与审查**。`luac54 -p` 22/22，`git diff --check` 通过。已在 `UMG.hpp` 核对 `SetRenderScale`、`GetViewportSize` 和 `GetViewportScale`，两位独立审查员复审通过。
+- **L3 回归与模拟压力**。常规 160/160，v1 专项 20/20。新增用例覆盖旧账本调拨槽位、258 条外部请求持久化后的幂等与编号继承、配置备份回读，以及跨据点在途量和工种评估。模拟 `500` 个需求 × `50` 个据点的规划 P95 为 `0.938 ms`，1,600 次模拟 RPC 的吞吐为约 `7,273/s`。
+- **L4 环境准备**。确认游戏进程已关闭、隔离目录唯一世界 ID 与记录一致。隔离世界 56 个文件已备份并核对哈希，已记录 35 个正式 `Level.sav` 及正式 MOD 档案哈希。此次候选尚未部署或实机验证。此前日志中的 `Loaded v1.0.0` 来自本机旧的 18 脚本构建。
+
 ## v1.0.0-rc.1（P5.5）L1–L3 验证与 P5.2 性能压力基准报告（2026-12-08，UTC+8）
 
 基于 `v0.8.0`（`35fb491`）完成 **PalIndustrialController v1.0.0** 18 模块架构重构、工业服务化（17 API + 23 事件 + `ModRef` JSON-RPC）、Journal v3 跨据点并发与部分交付、7 桶战略预留、据点 4 态分类、`abstractSimHook`、Neutral Dark Slate UI 设计系统重构，以及 P5.2/P5.4 自动化压力与兼容性验收。

@@ -1074,6 +1074,13 @@ function p3Ops.applyDeliveryAllocations(record, deltaDelivered, now)
     p3Ops.persistDemandsIfDirty()
 end
 
+function rtOps.transferReviewBlock(record)
+    local rewardTransfer = type(record.orderId) == "string" and record.orderId:match("^T_%d+_expedition_%d+$")
+    record.reasonCode = record.reasonCode or (rewardTransfer and "expedition_reward_unconfirmed" or "transfer_unconfirmed")
+    return record.reasonCode == "expedition_reward_unconfirmed"
+        and "远征奖励待核验 · 补货已暂停" or "调拨待核验 · 补货已暂停"
+end
+
 local function reconcileDeliveries(nextSnapshot)
     blocked = rt.journalError or rt.goalError
     nextSnapshot.manualReview = {}
@@ -1097,9 +1104,9 @@ local function reconcileDeliveries(nextSnapshot)
         if type(record) == "table" then
             if record.kind == "T" then
                 record.manual = true
-                record.reasonCode = record.reasonCode or "transfer_unconfirmed"
+                local transferBlock = rtOps.transferReviewBlock(record)
                 nextSnapshot.manualReview[record.item] = true
-                blocked = blocked or "调拨待核验 · 补货已暂停"
+                blocked = blocked or transferBlock
             else
                 local receivedDone = false
                 if not nextSnapshot.incomplete then
@@ -1941,6 +1948,11 @@ local function backgroundScanInterval()
     if hasInFlightDelivery() or next(modManagedPals) ~= nil or #p3.pendingServiceTransfers > 0 then
         return 8
     end
+    if automation and not blocked and cfg.experimentalAutoExpedition == true then
+        for _, expedition in ipairs(snapshot and snapshot.expeditions or {}) do
+            if expedition.state == 2 or expedition.state == 3 then return 8 end
+        end
+    end
     if automation and hasActiveUnmetGoal() then
         if isAllUnmetBlocked() then
             return panel.isOpen() and 15 or 20
@@ -2537,6 +2549,55 @@ local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
     return true
 end
 
+function rtOps.collectExpeditionReward(context, nextSnapshot)
+    if not game.collectExpeditionReward or deliveries[false] then return false end
+    local now = nextSnapshot.at or os.time()
+    local remote = isRemoteDispatchEnabled()
+    for _, exp in ipairs(nextSnapshot.expeditions or {}) do
+        if exp.state == 3 and (exp.camp == context.currentCamp or remote)
+            and not (cfg.disabledStations and cfg.disabledStations[exp.id]) then
+            local intent
+            local ok, received, item = pcall(game.collectExpeditionReward, context, nextSnapshot, exp, function(itemId, amount, baseline, sourceKey, destKey)
+                p3.nextOrderSeq = p3.nextOrderSeq + 1
+                intent = {
+                    orderId = journal.makeOrderId("T", "expedition_" .. p3.nextOrderSeq, now),
+                    kind = "T", item = itemId, first = exp.camp, second = exp.camp,
+                    count = amount, delivered = 0, baseline = baseline, startedAt = now,
+                    storageKey = table.concat({ exp.id, sourceKey, destKey }, ","),
+                    manual = true, reasonCode = "expedition_reward_unconfirmed", demandIds = {},
+                }
+                deliveries[false] = intent
+                saveJournal()
+            end, { remoteDispatch = remote, experimentalRemoteDispatch = remote })
+            if intent then
+                if ok and type(received) == "number" and received > 0 and item == intent.item then
+                    deliveries[false] = nil
+                    local cleared, err = pcall(saveJournal)
+                    if cleared then
+                        local camp = nextSnapshot.campById[exp.camp]
+                        camp.stock[item] = (camp.stock[item] or 0) + received
+                        nextSnapshot.stock[item] = (nextSnapshot.stock[item] or 0) + received
+                        selfHealState.expSkipCount, selfHealState.expBackoffUntil = 0, 0
+                        rt.lastExpeditionError = nil
+                        log(("Expedition reward stored: station=%s camp=%s item=%s count=%d")
+                            :format(exp.id, exp.camp, item, received))
+                        return true
+                    end
+                    deliveries[false] = intent
+                    received = err
+                end
+                automation = false
+                nextSnapshot.manualReview[intent.item] = true
+                blocked = rt.journalError or rtOps.transferReviewBlock(intent)
+                log(("Expedition reward needs review: containers=%s order=%s result=%s")
+                    :format(intent.storageKey, intent.orderId, tostring(received or item)))
+                return false
+            end
+        end
+    end
+    return false
+end
+
 local function runExpeditionCycle(context, nextSnapshot, missingMaterials, forceRunNow)
     if forceRunNow then
         selfHealState.expSkipCount = 0
@@ -2628,7 +2689,7 @@ local function runExpeditionCycle(context, nextSnapshot, missingMaterials, force
                     log(("Expedition skipped (%s): %s"):format(tostring(exp.id), lastErr))
                 end
             elseif forceRunNow then
-                lastErr = "未检测到可选远征任务（请靠近或打开一次远征所界面）"
+                lastErr = "当前未读到可选目的地，也没有已选定的远征任务"
             end
         end
     end
@@ -2802,6 +2863,11 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
     end
     local awaitingSubmission = reconcileDeliveries(nextSnapshot)
     p3Ops.runHousekeeping(context, nextSnapshot)
+    local expeditionRewardMoved = false
+    if automation and scheduled and not blocked and not nextSnapshot.incomplete
+        and cfg.experimentalAutoExpedition == true then
+        expeditionRewardMoved = rtOps.collectExpeditionReward(context, nextSnapshot)
+    end
     if automation and scheduled and not blocked and not nextSnapshot.incomplete then
         pcall(rtOps.probeBlockedStationChests, nextSnapshot)
         local collectedAny, collectFailed = collectReadyOutputs(context, nextSnapshot)
@@ -2946,7 +3012,7 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
     local workforceMs = (os.clock() - wfStart) * 1000
     local expeditionMs = 0
     local nowExpSec = nextSnapshot.at or os.time()
-    if not deferHeavySteps
+    if not deferHeavySteps and not blocked and not expeditionRewardMoved
         and (forceExpedition or (automation and scheduled and cfg.experimentalAutoExpedition == true and nowExpSec >= (selfHealState.expBackoffUntil or 0)))
         and not nextSnapshot.incomplete then
         local expStart = os.clock()
@@ -3256,7 +3322,8 @@ function p3Ops.switchProfile(context, profile)
     blocked = rt.journalError or rt.goalError
     for _, record in pairs(deliveries) do
         if record.kind == "T" then
-            blocked = blocked or "调拨待核验 · 补货已暂停"
+            local transferBlock = rtOps.transferReviewBlock(record)
+            blocked = blocked or transferBlock
         elseif record.manual then
             blocked = blocked or ("订单待核验 · " .. record.item)
         end
@@ -3554,9 +3621,9 @@ local function handle(action, step)
                 selfHealState.expSkipCount = 0
                 selfHealState.expBackoffUntil = 0
             end
-            rt.lastPalDispatchNote = "远征自动派遣已开启（缺料时自动选任务和选队，奖励请到远征所领取）。"
+            rt.lastPalDispatchNote = "远征自动已开启。缺料时尝试派遣，完成后将奖励送入本据点仓库。"
         else
-            rt.lastPalDispatchNote = "远征自动派遣已关闭。"
+            rt.lastPalDispatchNote = "远征自动派遣和领奖已关闭。"
         end
     elseif action == "runExpeditionNow" then
         refresh(context, false, false, false, true)

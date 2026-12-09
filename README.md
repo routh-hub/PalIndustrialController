@@ -1,14 +1,15 @@
 # 帕鲁工业总控 · Pal Industrial Controller
 
-《幻兽帕鲁》的 UE4SS Lua 工业引擎与总控 MOD（**18 个高内聚纯 Lua 5.4 模块**，**100% 单线程 GameThread 运行时**）。在保持 `v0.8.0` 极简单屏体验的基础上，**v1.0.0（P5.5 候选基线，基于 `v0.8.0` `35fb491`）** 演进为面向全生态的工业服务平台：提供 **17 个版本化工业服务 API**、**23 主题事件总线**、**跨 MOD 原始类型 `ModRef` JSON-RPC 桥**、**7 桶库存战略预留与多来源需求竞争**、**Journal v3 跨据点并发与部分交付核销**、**据点 4 态可用性与 `abstractSimHook` 扩展点**，以及 **Neutral Dark Slate 设计系统 + 渐进式披露引擎检视器**。
+《幻兽帕鲁》的 UE4SS Lua 工业总控 MOD。**v1.0.0** 提供 17 个工业服务 API、23 个事件主题、跨 MOD 需求与库存预留、跨据点同物并发生产、部分交付核验及据点状态检视器。
 
-> **当前验证边界（v1.0.0-rc.1）**：已完成 **L1–L3 全通（`luac54 -p` 21/21 PASS、`git diff --check` 0、176 项自动化回归 `160 + 16` 全绿）** 与 **P5.2 规模/压力基准测试**；**`⏳ 待执行 v1.0.0 隔离存档 L4 实机终验`**（不虚报已通过 v1.0.0 实机）。
+> 19 个发布脚本通过静态检查，181 项自动化回归通过。隔离存档已观察到原版远征队伍校验，完整自动领奖流程仍待实机验证。详见[测试报告](docs/TEST_REPORT.md)。
 
 ---
 
 ## v1.0.0 核心特性
 
-- **18 模块纯 Lua 5.4 架构与单线程 GameThread**：在原有 11 个核心模块基础上新增 7 个专注模块（`industrial_json.lua`、`industrial_events.lua`、`industrial_demand.lua`、`industrial_reservation.lua`、`industrial_service.lua`、`industrial_runtime.lua`、`industrial_diagnostics.lua`），`main.lua` 从 `5,323` 行精简至 `~4,272` 行（约 `115 / 200` 顶层局部），`0` 禁用崩溃 UE4SS API、`0` 协程、100% 由 `TickWorldHUDs` + `RegisterLoadMapPreHook` 驱动。详见 [系统架构](docs/ARCHITECTURE.md)。
+- **19 个 Lua 5.4 模块**在 GameThread 上运行。界面刷新与切图清理由 `TickWorldHUDs` 和 `RegisterLoadMapPreHook` 驱动。详见[系统架构](docs/ARCHITECTURE.md)。
+- **自动远征**会后台刷新远征所状态。开启选项并继续运行后，完成奖励会尝试送入远征所所在据点的仓库。派遣仍须通过游戏的目的地和队伍战力检查。
 - **版本化工业服务与 `ModRef` JSON-RPC**：通过 `_G.PalIndustrialService` 与 16 槽位全原始类型 `ModRef` JSON-RPC（`json-modref-v1`）暴露 17 个标准方法与 23 个事件主题（64 槽位环形缓冲），支持 **PalWorld / PalEconomy / PalWar / PalEmpire** 等外部 MOD 零强依赖协同与热插拔降级。详见 [服务 API 参考](docs/SERVICE_API.md) 与 [外部 MOD 接入指南](docs/EXTERNAL_MOD_GUIDE.md)。
 - **多来源需求竞争与 7 桶战略预留**：`industrial_demand.lua` 统一编排玩家目标与外部 MOD 需求（零活跃外部需求时直通 `v0.8.0` 快速路径）；`industrial_reservation.lua` 按 `actual / safetyReserve / reserved / unconfirmedDelivery / available / inTransit / stationBuffered` 7 桶严谨核算，支持部分预留、优先级抢占与原子回滚、TTL 过期与实物减损调和（`reconcile`）。
 - **Journal v3 跨据点并发与部分交付**：`orders-<profile>.tsv` 升级至 15 列 `PalIndustrialJournal\t3`（无缝兼容读取 v1/v2），允许不同据点并发生产同一物品，同时严格保持同工位互斥与同据点同物串行，支持大批量订单单调部分交付推进需求进度。
@@ -21,7 +22,7 @@
 ## 文档导航
 
 - [安装、操作、快捷键与回滚（MOD 内置说明）](PalIndustrialController/README.md)
-- [系统架构文档（18 模块、Journal v3、7 桶核算、UI 设计系统）](docs/ARCHITECTURE.md)
+- [系统架构文档（Journal v3、库存核算、UI 设计系统）](docs/ARCHITECTURE.md)
 - [工业服务 API 参考（17 方法、错误码、23 事件、`ModRef` JSON-RPC）](docs/SERVICE_API.md)
 - [外部 MOD 接入指南（发现、客户端、事件轮询、降级）](docs/EXTERNAL_MOD_GUIDE.md)
 - [升级、TSV 兼容与故障排查](docs/UPGRADE_AND_TROUBLESHOOTING.md)
@@ -43,17 +44,15 @@
 
 ## English
 
-**PalIndustrialController v1.0.0** (Release Candidate P5.5, built on `v0.8.0` `35fb491`) evolves the mod into an **18-module pure Lua 5.4** industrial engine and cross-MOD service platform running on a **100% single-threaded GameThread runtime** (0 coroutines, 0 banned UE4SS APIs, `main.lua` slimmed from 5,323 to ~4,272 lines).
+**PalIndustrialController v1.0.0** is a 19-module Lua 5.4 industrial controller and cross-mod service for Palworld. The mod runs on the GameThread.
 
 - **Versioned Service API & `ModRef` JSON-RPC**: Exposes **17 methods**, **23 EventBus topics** (64-slot ring buffer), and a **16-slot primitive-only `ModRef` JSON-RPC bridge** (`json-modref-v1`) alongside `_G.PalIndustrialService`, enabling zero-hard-dependency integration with external ecosystem mods (PalWorld, PalEconomy, PalWar, PalEmpire). See [docs/SERVICE_API.md](docs/SERVICE_API.md) and [docs/EXTERNAL_MOD_GUIDE.md](docs/EXTERNAL_MOD_GUIDE.md).
 - **Multi-Source Demands & 7-Bucket Reservations**: Competes player goals and external demands cleanly (preserving exact `v0.8.0` fast-path when no external demands are active), while `industrial_reservation.lua` enforces 7-bucket accounting (`actual`, `safetyReserve`, `reserved`, `unconfirmedDelivery`, `available`, `inTransit`, `stationBuffered`), priority preemption with atomic rollback, TTL expiry, and physical stock reconciliation.
 - **Journal v3 Cross-Camp Concurrency & Partial Delivery**: `PalIndustrialJournal\t3` (15 columns, seamlessly reading v1/v2) supports concurrent crafting of the same item across different bases while serializing same-camp same-item orders and reporting monotonic partial deliveries.
 - **4-State Base Availability & `abstractSimHook`**: Classifies bases into `player_present`, `loaded_remote`, `temporarily_blocked`, and `unloaded_or_inaccessible` (`streamed_out` detection), with an isolated sanitized `abstractSimHook` registry.
 - **Neutral Dark Slate UI & Progressive Disclosure**: Refactored `industrial_panel.lua` with calm semantic-only accents, zero extra header clutter in solo mode, an on-demand pooled Engine Inspector modal when external demands/reservations exist, zero steady-state rebuilds, and clamped DPI `SetRenderScale`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/UPGRADE_AND_TROUBLESHOOTING.md](docs/UPGRADE_AND_TROUBLESHOOTING.md).
-- **Truthful Verification Status (v1.0.0-rc.1)**:
-  - **L2 Static**: `luac54 -p` **21/21 PASS** (18 scripts + `tests/run.lua` + `tests/test_v1.lua` + `tests/bench.lua`), `git diff --check` exit `0`.
-  - **L3 Automated**: `tests/run.lua` **160/160 PASS** + `tests/test_v1.lua` **16/16 PASS** (total **176** automated suites), plus `tests/bench.lua` stress benchmarks (`0.002 ms` idle tick P95, `0.812 ms` P95 at `500 demands × 50 bases`, `5,614 RPC/s` ModRef burst).
-  - **L4 Live Runtime**: **`⏳ 待执行 v1.0.0 隔离存档 L4 实机终验`** (live v1.0.0 isolated-save verification is pending; historical v0.8.0 / v0.7.0 L4 results remain documented in [docs/TEST_REPORT.md](docs/TEST_REPORT.md)).
+- **Auto-Expedition** refreshes station status in the background and attempts to store completed rewards at the station's base while automation is running. It is off by default, and game-native destination and team requirements still apply.
+- **Verification**. All 181 Lua regression cases passed. The earlier isolated build reached the game's team-strength check. Automatic reward collection still awaits a complete in-game run. See the [test report](docs/TEST_REPORT.md).
 
 ## 许可证 · License
 
