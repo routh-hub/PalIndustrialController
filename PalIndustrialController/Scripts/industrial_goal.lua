@@ -3,6 +3,7 @@ local util = require("industrial_util")
 local M = {}
 
 local HEADER = "PalIndustrialGoals\t1"
+local BATCH_HEADER = "PalIndustrialGoals\t2"
 local CORRUPT_MSG = "目标配置文件损坏 · 补货已暂停"
 local BACKOFF_DELAYS = { 15, 30, 60 }
 local NEXT_PRIORITY = { [0] = 1, [1] = -1, [-1] = 0 }
@@ -14,6 +15,25 @@ M.campPending = util.campPending
 
 function M.makeId(campId, itemId) return M.normalizeCampId(campId) .. ":" .. tostring(itemId) end
 function M.isSustained(goal) return type(goal) == "table" and goal.batchCount == nil end
+function M.playerDemandId(goal)
+    local id = "plr:" .. (goal.id or M.makeId(goal.campId, goal.itemId))
+    return goal.batchId and (id .. ":" .. goal.batchId) or id
+end
+
+function M.applyDelivery(goalList, allocation)
+    for _, goal in ipairs(goalList) do
+        if goal.batchCount and M.playerDemandId(goal) == allocation.demandId then
+            goal.deliveredQty = math.max(goal.deliveredQty or 0, math.min(allocation.completedQty, goal.batchCount))
+            if allocation.completed and goal.deliveredQty >= goal.batchCount then goal.completed = true end
+            return true
+        end
+    end
+    return false
+end
+
+local function newBatchId()
+    return ("%x-%08x-%08x"):format(os.time(), math.random(0, 0x7fffffff), math.random(0, 0x7fffffff))
+end
 
 local function sortGoals(list)
     table.sort(list, function(a, b)
@@ -51,15 +71,28 @@ end
 function M.read(path, readLegacyTargets)
     local goals, seen = {}, {}
     if path then
-        local lines, status = util.readTsvLines(path)
+        local lines, status, _, source = util.readTsvLines(path)
         if status == "open_error" then return {}, CORRUPT_MSG end
         if status == "ok" then
-            if lines[1] ~= HEADER then return {}, CORRUPT_MSG end
-            for i = 2, #lines do
+            local withProgress = lines[1] == BATCH_HEADER
+            local last = #lines
+            if withProgress then
+                if source == "previous" or lines[last] ~= ("END\t" .. (last - 2)) then return {}, CORRUPT_MSG end
+                last = last - 1
+            elseif lines[1] ~= HEADER then return {}, CORRUPT_MSG end
+            for i = 2, last do
                 local line = lines[i]
                 if line ~= "" then
                     local cols = util.splitTabs(line)
                     local n, priority = #cols, 0
+                    local batchId, deliveredQty
+                    if withProgress and n >= 10 then
+                        batchId = cols[n - 1]:match("^b:([%x%-]+)$")
+                        deliveredQty = parseStrictInt(cols[n], 0, 1000000)
+                        if not batchId or #batchId > 48 or deliveredQty == nil then return {}, CORRUPT_MSG end
+                        if batchId == "-" then batchId = nil end
+                        n = n - 2
+                    end
                     if n == 6 or n == 9 then
                         local pStr = cols[n]
                         if pStr == "p1" then priority = 1
@@ -79,6 +112,7 @@ function M.read(path, readLegacyTargets)
                     local parsed = hyst and validateGoalFields(cols[1], cols[2], cols[3], priority,
                         isBatch and cols[7] or nil, isBatch and cols[6] or nil, true) or nil
                     if not parsed then return {}, CORRUPT_MSG end
+                    if deliveredQty ~= nil and (not parsed.batchCount or deliveredQty > parsed.batchCount) then return {}, CORRUPT_MSG end
                     local id = M.makeId(parsed.campId, parsed.itemId)
                     if seen[id] then return {}, CORRUPT_MSG end
                     seen[id] = true
@@ -88,6 +122,7 @@ function M.read(path, readLegacyTargets)
                         id = id, campId = parsed.campId, itemId = parsed.itemId, target = parsed.target,
                         enabled = enabledStr == "1", priority = parsed.priority, hysteresisPct = hyst,
                         baseStock = parsed.baseStock, batchCount = parsed.batchCount, completed = completed,
+                        batchId = batchId, deliveredQty = deliveredQty,
                     }
                 end
             end
@@ -123,28 +158,41 @@ local UPSERT_ERR = {
 
 function M.write(path, goalList, replaceFn)
     local writer = replaceFn or require("industrial_journal").replace
-    local sorted = {}
+    local sorted, withProgress = {}, false
     for _, g in ipairs(goalList or {}) do
         local parsed, errField = validateGoalFields(g.campId, g.itemId, g.target, g.priority, g.batchCount, g.baseStock, false)
         if not parsed then return nil, (WRITE_ERR[errField] or "无效的目标字段: ") .. tostring(g[errField]) end
         local completed = nil
         if parsed.batchCount ~= nil then completed = (g.completed == true) end
+        local batchId, deliveredQty
+        if parsed.batchCount ~= nil then
+            batchId, deliveredQty = g.batchId, g.deliveredQty
+            if batchId ~= nil and (type(batchId) ~= "string" or #batchId > 48 or batchId == "-"
+                or not batchId:match("^[%x%-]+$")) then return nil, "invalid_batch_id" end
+            if deliveredQty ~= nil and not parseStrictInt(deliveredQty, 0, parsed.batchCount) then return nil, "invalid_batch_progress" end
+            withProgress = withProgress or batchId ~= nil or deliveredQty ~= nil
+        end
         sorted[#sorted + 1] = {
             campId = parsed.campId, itemId = parsed.itemId, target = parsed.target, enabled = g.enabled ~= false,
             priority = parsed.priority, hysteresisPct = clampInt(g.hysteresisPct, 0, 50, 0),
             baseStock = parsed.baseStock, batchCount = parsed.batchCount, completed = completed,
+            batchId = batchId, deliveredQty = deliveredQty,
         }
     end
     sortGoals(sorted)
-    local lines = { HEADER }
+    local lines = { withProgress and BATCH_HEADER or HEADER }
     for _, g in ipairs(sorted) do
         local fields = { g.campId, g.itemId, tostring(g.target), g.enabled and "1" or "0", tostring(g.hysteresisPct) }
         if g.batchCount ~= nil then
             fields[6], fields[7], fields[8] = tostring(g.baseStock or 0), tostring(g.batchCount), g.completed and "1" or "0"
         end
         if g.priority ~= 0 then fields[#fields + 1] = "p" .. g.priority end
+        if g.batchId ~= nil or g.deliveredQty ~= nil then
+            fields[#fields + 1], fields[#fields + 2] = "b:" .. (g.batchId or "-"), tostring(g.deliveredQty or 0)
+        end
         lines[#lines + 1] = table.concat(fields, "\t")
     end
+    if withProgress then lines[#lines + 1] = "END\t" .. (#lines - 1) end
     return writer(path, lines)
 end
 
@@ -160,9 +208,16 @@ function M.upsert(goalList, campId, itemId, target, opts)
             if opts.enabled ~= nil then entry.enabled = opts.enabled ~= false end
             if opts.hysteresisPct ~= nil then entry.hysteresisPct = clampInt(opts.hysteresisPct, 0, 50, 10) end
             if parsed.batchCount ~= nil then
+                if opts.newBatch == true or (entry.batchId and (not entry.batchCount
+                    or (entry.completed and opts.completed ~= true) or entry.baseStock ~= parsed.baseStock)) then
+                    entry.batchId, entry.deliveredQty = newBatchId(), 0
+                elseif entry.deliveredQty then
+                    entry.deliveredQty = math.min(entry.deliveredQty, parsed.batchCount)
+                end
                 entry.baseStock, entry.batchCount, entry.completed = parsed.baseStock, parsed.batchCount, opts.completed == true
             elseif opts.batchCount == false or (opts.batchCount == nil and opts.preserveBatch ~= true) then
                 entry.baseStock, entry.batchCount, entry.completed = nil, nil, nil
+                entry.batchId, entry.deliveredQty = nil, nil
             elseif opts.completed ~= nil and entry.batchCount ~= nil then
                 entry.completed = opts.completed == true
             end
@@ -178,6 +233,8 @@ function M.upsert(goalList, campId, itemId, target, opts)
         hysteresisPct = clampInt(opts.hysteresisPct, 0, 50, 10),
         baseStock = parsed.batchCount and parsed.baseStock or nil,
         batchCount = parsed.batchCount, completed = completed,
+        batchId = parsed.batchCount and opts.newBatch == true and newBatchId() or nil,
+        deliveredQty = parsed.batchCount and opts.newBatch == true and 0 or nil,
     }
     goalList[#goalList + 1] = entry
     sortGoals(goalList)
@@ -368,8 +425,14 @@ function M.evaluate(snapshot, goalList, runtime, options)
             end
         end
 
-        local stallDiag = runtime.stallDiagnostics and runtime.stallDiagnostics[goal.itemId] or nil
-        if stallDiag and campId ~= "*" and stallDiag.camp and stallDiag.camp ~= campId then stallDiag = nil end
+        local stallDiag
+        if campId ~= "*" and runtime.stallDiagnosticsByCamp then
+            local campStalls = runtime.stallDiagnosticsByCamp[campId]
+            stallDiag = campStalls and campStalls[goal.itemId]
+        else
+            stallDiag = runtime.stallDiagnostics and runtime.stallDiagnostics[goal.itemId]
+            if stallDiag and campId ~= "*" and stallDiag.camp and stallDiag.camp ~= campId then stallDiag = nil end
+        end
         local exc = stallDiag or (runtime.goalDiagnostics and runtime.goalDiagnostics[id]) or runtime.lastExceptions[id]
         if not exc and diagnostic and (diagnostic.goalId == id or (not diagnostic.goalId and diagnostic.goal == goal.itemId)) then
             exc = diagnostic

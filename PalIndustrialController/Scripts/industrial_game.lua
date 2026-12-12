@@ -348,6 +348,10 @@ local function addStock(stock, item, amount)
     if item then stock[item] = (stock[item] or 0) + amount end
 end
 
+local function containerKey(container)
+    return M.guid(container:GetId().ID)
+end
+
 local function registeredCamp(context, model, camps)
     if not M.valid(model) or model.bDisposed then return end
     local camp = camps[M.guid(model:GetBaseCampIdBelongTo())]
@@ -355,9 +359,9 @@ local function registeredCamp(context, model, camps)
     local id = model:GetInstanceId()
     local key = M.guid(id)
     local registered = key and context.mapManager:FindConcreteModel(id)
-    if not M.valid(registered) then return end
+    if not M.valid(registered) then return nil, key, nil, nil, camp end
     local parent = context.mapManager:FindModel(model:GetModelInstanceId())
-    if not M.valid(parent) then return end
+    if not M.valid(parent) then return nil, key, nil, nil, camp end
     local process = parent.BuildProcess
     if M.valid(process) and not process:IsCompleted() then return end
     return camp, key, parent, registered
@@ -377,6 +381,27 @@ local function readContainerStock(container)
         end
     end
     return chestStock, size, nonEmpty
+end
+
+local function readGuildStorage(context, ordinaryStorage)
+    local ok, result = pcall(function()
+        local ps, pc = context.playerState, context.pc
+        local guild = M.valid(ps) and ps.GuildBelongTo
+        if not M.valid(pc) or pc:HasAuthority() ~= true or not M.valid(guild)
+            or M.guid(guild:GetId()) ~= context.guild then return nil end
+        local uid = pc:GetPlayerUId()
+        if not context.playerId or M.guid(uid) ~= context.playerId then return nil end
+        if guild:CheckGuildChestAccess(uid) ~= true then return { status = "denied" } end
+        local storage = guild.ItemStorage
+        local container = M.valid(storage) and storage.ItemContainer
+        if not M.valid(container) or container.bIsGuildChestContainer ~= true then return nil end
+        local id = containerKey(container)
+        if not id then return nil end
+        if ordinaryStorage[id] then return { status = "already_counted" } end
+        local stock = readContainerStock(container)
+        return { status = "known", stock = stock }
+    end)
+    return ok and result or { status = "unavailable" }
 end
 
 local masterSuitabilityRules = {
@@ -462,21 +487,48 @@ local function rawReadAssignLocationsLen(work)
     return 0
 end
 
+function M.readNativeWorkRoles(workee)
+    local ok, roles = pcall(function()
+        local progress = workee.GetWorkProgressMultiType and workee:GetWorkProgressMultiType()
+        if not M.valid(progress) then return nil end
+        local kinds = progress:GetRegisteredWorkTypes()
+        if not kinds or #kinds < 2 or #kinds > 13 then return nil end
+        local out = {}
+        for i = 1, #kinds do
+            local suit = validSuitability(unwrapWorkItem(kinds[i]))
+            if not suit or out[suit] then return nil end
+            local rank = progress:GetRequiredRankForWorkType(suit)
+            local rate = progress:GetProgressRateForWorkType(suit)
+            local full = progress:IsWorkTypeAtCapacity(suit)
+            if not isFiniteNumber(rank) or rank ~= math.floor(rank) or rank < 0
+                or not isFiniteNumber(rate) or type(full) ~= "boolean" then return nil end
+            out[suit] = { requiredRank = rank, progress = math.max(0, math.min(1, rate)), atCapacity = full }
+        end
+        return out
+    end)
+    return ok and roles or nil
+end
+
 local function rawReadAssignItem(items, i, station, acc)
     local elem = unwrapWorkItem(items[i])
     local wa = elem and elem.WorkAssign
     if not M.valid(wa) then return end
     acc.hadWorkAssign = true
-    if not station.workSuitability and wa.GetWorkSuitability then
-        local okS, s = pcall(callGetWorkSuitability, wa)
-        local vs = okS and validSuitability(s) or nil
-        if vs then station.workSuitability = vs end
+    local okTyped, rawTyped = pcall(function() return wa.AssignedWorkSuitability end)
+    local suit = okTyped and validSuitability(rawTyped)
+    if not suit then
+        local okS, raw = pcall(callGetWorkSuitability, wa)
+        suit = okS and validSuitability(raw)
     end
+    if not station.workSuitability and suit then station.workSuitability = suit end
     if wa.IsAssigned and wa:IsAssigned() == true then
         acc.assignedCount = acc.assignedCount + 1
         local idObj = (wa.GetAssignedIndividualId and wa:GetAssignedIndividualId()) or wa.AssignedIndividualId
         local instKey = idObj and M.guid(idObj.InstanceId)
-        if instKey then acc.assignedPalIds[instKey] = true end
+        if instKey then
+            acc.assignedPalIds[instKey] = true
+            if suit then station.assignedPalSuitability[instKey] = suit end
+        end
         if (wa.IsFixed and wa:IsFixed() == true) or wa.bFixed == true then
             acc.fixedCount = acc.fixedCount + 1
             if instKey then acc.fixedPalIds[instKey] = true end
@@ -519,6 +571,8 @@ local function rawReadWorkeeModule(model, station)
     local workee = model:GetWorkeeModule()
     if not M.valid(workee) then return end
     station.cannotApproach = workee:CannotApproachByWork() == true
+    station.workRoles = M.readNativeWorkRoles(workee)
+    station.assignedPalSuitability = {}
     local work = workee:GetWork()
     if M.valid(work) then
         local okWg, workGuidRaw = pcall(rawReadWorkGuid, work)
@@ -636,6 +690,25 @@ end
 local function rawGetCurrentRecipeId(model) return M.name(model:GetCurrentRecipeId()) end
 local function rawGetRemainCreateNum(model) return model:GetRemainCreateNum() end
 local function rawGetProductSlot(model) return model:GetProductSlot() end
+local function readProductSlotIdentity(slot)
+    return M.guid(slot.ContainerId.ID), slot.SlotIndex
+end
+
+local function scanCount(snapshot, list, scanKey, affectsAutomation)
+    local count = #list
+    if count > MAX_SCAN_LIST then
+        snapshot.scanTruncated[scanKey] = count
+        if affectsAutomation then snapshot.incomplete = true end
+        return MAX_SCAN_LIST
+    end
+    return count
+end
+
+local function noteUnavailableDevice(snapshot, camp, id, reason)
+    snapshot.skippedStations = snapshot.skippedStations + 1
+    if camp then camp.stationError = reason end
+    if id then snapshot.unavailableDevices[id] = { camp = camp and camp.id, reason = reason } end
+end
 
 local function rawCopyStationRecipeIds(model, wantUnlockedList)
     local rawIds = model.RecipeIds
@@ -648,24 +721,26 @@ local function rawCopyStationRecipeIds(model, wantUnlockedList)
         local okN, n = pcall(rawNameAt, rawIds, i)
         copied[i] = (okN and n) or false
     end
-    return copied, wantUnlockedList and {} or nil
+    return copied, wantUnlockedList and {} or nil, idLen > MAX_SCAN_LIST and idLen or nil
 end
 
 local function finalizeStation(model, parent, station, camp, snapshot, facilities, stationRecMap, unlockedList, storeRecipe)
-    snapshot.skippedStations = snapshot.skippedStations or 0
     local okCur, curId = pcall(rawGetCurrentRecipeId, model)
     local okRem, remaining = pcall(rawGetRemainCreateNum, model)
     local okSlotObj, outputSlot = pcall(rawGetProductSlot, model)
     if not okCur or not okRem or not okSlotObj or not isFiniteNumber(remaining) then
-        snapshot.skippedStations = snapshot.skippedStations + 1
         return false
     end
 
     local current = curId and storeRecipe(curId) or nil
     local item, amount = nil, 0
+    station.outputKnown = false
     if M.valid(outputSlot) then
+        local okIdentity, containerId, slotIndex = pcall(readProductSlotIdentity, outputSlot)
+        if okIdentity then station.outputContainerId, station.outputSlotIndex = containerId, slotIndex end
         local okSlot, sItem, sAmount = pcall(readSlot, outputSlot)
         if okSlot then
+            station.outputKnown = true
             item = sItem
             amount = (isFiniteNumber(sAmount) and sAmount >= 0) and math.floor(sAmount) or 0
             addStock(snapshot.buffered, item, amount)
@@ -710,9 +785,10 @@ local function finalizeStation(model, parent, station, camp, snapshot, facilitie
     return true
 end
 
--- Returns: hasContainer, outItem, outCount, firstSlot, firstAmount, slotsValid
-local function readModelOutputContainer(model)
+-- The first six values are also used to select a single slot for collection.
+local function readModelOutputContainer(model, preferredItem)
     local container = nil
+    local hasProvider = model.GetItemContainer or model.GetItemContainerModule
     if model.GetItemContainer then
         local okC, c = pcall(callGetItemContainer, model)
         if okC and M.valid(c) then container = c end
@@ -725,28 +801,31 @@ local function readModelOutputContainer(model)
         end
     end
     if not M.valid(container) then
-        return false, nil, 0, nil, 0, true
+        return false, nil, 0, nil, 0, not hasProvider, not hasProvider and {} or nil
     end
-    local outItem, outCount, firstSlot, firstAmount = nil, 0, nil, 0
+    local okKey, key = pcall(containerKey, container)
+    if not okKey then key = nil end
+    local outItem, firstSlot, firstAmount = nil, nil, 0
     local okSlots, slots = pcall(readItemSlotArray, container)
     if not okSlots or not slots then
-        return true, nil, 0, nil, 0, true
+        return true, nil, 0, nil, 0, false, nil, key
     end
     local okLen, size = pcall(readLength, slots)
     if not okLen or type(size) ~= "number" or size > 4096 then
-        return true, nil, 0, nil, 0, false
+        return true, nil, 0, nil, 0, false, nil, key
     end
+    local stock = {}
     for i = 1, size do
         local okS, sItem, sAmount = pcall(readSlotAt, slots, i)
-        if okS and sItem and sAmount > 0 then
-            if not outItem then
-                outItem, outCount, firstSlot, firstAmount = sItem, sAmount, slots[i], sAmount
-            elseif sItem == outItem then
-                outCount = outCount + sAmount
+        if not okS then return true, nil, 0, nil, 0, false, nil, key end
+        if sItem then
+            addStock(stock, sItem, sAmount)
+            if not outItem and (not preferredItem or sItem == preferredItem) then
+                outItem, firstSlot, firstAmount = sItem, slots[i], sAmount
             end
         end
     end
-    return true, outItem, outCount, firstSlot, firstAmount, true
+    return true, outItem, stock[outItem] or 0, firstSlot, firstAmount, true, stock, key
 end
 
 local function seenIdsFrom(list)
@@ -765,18 +844,20 @@ local function scanRegisteredModels(className, context, camps, snapshot, seen, s
     local okList, models = pcall(callFindAllOf, className)
     if not okList or type(models) ~= "table" then return false end
     local added = false
-    local count = math.min(#models, MAX_SCAN_LIST)
+    local count = scanCount(snapshot, models, className, false)
     for idx = 1, count do
         local model = models[idx]
-        local okReg, camp, id, parent = pcall(registeredCamp, context, model, camps)
+        local okReg, camp, id, parent, _, pendingCamp = pcall(registeredCamp, context, model, camps)
         if not okReg then
-            snapshot.skippedStations = snapshot.skippedStations + 1
+            noteUnavailableDevice(snapshot, nil, nil, "device_registration_unreadable")
+        elseif pendingCamp then
+            noteUnavailableDevice(snapshot, pendingCamp, id, "device_registration_unavailable")
         elseif camp and id and not seen[id] then
             seen[id] = true
             if pcall(scanFn, model, parent, camp, id, snapshot, arg1, arg2) then
                 added = true
             else
-                snapshot.skippedStations = snapshot.skippedStations + 1
+                noteUnavailableDevice(snapshot, camp, id, "device_state_unreadable")
             end
         end
     end
@@ -793,12 +874,13 @@ local function scanOneGatherer(model, parent, camp, id, snapshot, desc, omitMode
     local fn = model[desc.getter]
     if fn then productItem = M.name(fn(model)) end
     if not productItem and model[desc.prop] then productItem = M.name(model[desc.prop]) end
-    local hasContainer, outItem, outCount = readModelOutputContainer(model)
+    local hasContainer, outItem, outCount, _, _, outputKnown, outputStock, outputContainerId = readModelOutputContainer(model)
     outCount = (isFiniteNumber(outCount) and outCount >= 0) and math.floor(outCount) or 0
     local gatherer = {
         id = id, camp = camp.id, campGuid = camp.guid, kind = desc.kind,
         productItem = productItem, isWorkable = (model.bIsWorkable == true),
         hasContainer = hasContainer, outputItem = outItem, outputCount = outCount,
+        outputKnown = outputKnown, outputStock = outputStock, outputContainerId = outputContainerId,
     }
     readStationRuntime(model, parent, gatherer)
     gatherer.workSuitability = validSuitability(gatherer.workSuitability)
@@ -1220,7 +1302,7 @@ local function newEmptySnapshot()
     local snapshot = {
         camps = {}, campById = {}, stock = {}, storage = {}, stations = {}, stationIds = {},
         gatherers = {}, ranches = {}, generators = {}, expeditions = {}, recipes = {}, chests = 0,
-        skippedStations = 0,
+        skippedStations = 0, scanTruncated = {}, unavailableCamps = {}, unavailableDevices = {},
         queued = {}, buffered = {}, inTransit = {}, awaiting = {}, unknownPending = {}, manualReview = {},
         timings = timings,
     }
@@ -1245,9 +1327,14 @@ local function readCamps(context, snapshot)
         local result = {}
         local found = context.baseManager:TryGetModel(guid, result)
         local model = result.OutModel
-        if not id or not found or not M.valid(model) or not model:IsAvailable()
-            or M.guid(model:GetGroupIdBelongTo()) ~= context.guild then
+        if not id then
             snapshot.incomplete = true
+        elseif not found or not M.valid(model) or not model:IsAvailable() then
+            snapshot.incomplete = true
+            snapshot.unavailableCamps[id] = "camp_unavailable"
+        elseif M.guid(model:GetGroupIdBelongTo()) ~= context.guild then
+            snapshot.incomplete = true
+            snapshot.unavailableCamps[id] = "camp_guild_mismatch"
         elseif not camps[id] then
             local named, name = pcall(callGetBaseCampName, model)
             local camp = { id = id, guid = copyGuid(guid), name = named and name ~= "" and name or id, stationCount = 0, chestCount = 0,
@@ -1333,12 +1420,16 @@ local function createSnapshotStepper(context, syncMode)
 
             elseif phase == "storage_scan" then
                 local t0 = os.clock()
-                local count = math.min(#chestList, MAX_SCAN_LIST)
+                local count = scanCount(snapshot, chestList, "PalMapObjectItemChestModel", true)
                 while chestIdx <= count do
                     local chest = chestList[chestIdx]
                     chestIdx = chestIdx + 1
                     rawChests = rawChests + 1
-                    local camp = registeredCamp(liveContext, chest, camps)
+                    local camp, _, _, _, pendingCamp = registeredCamp(liveContext, chest, camps)
+                    if pendingCamp then
+                        pendingCamp.storageError = "storage_registration_unavailable"
+                        snapshot.incomplete = true
+                    end
                     if camp then
                         campChests = campChests + 1
                         local privateOwner = M.guid(chest.PrivateLockPlayerUId)
@@ -1346,9 +1437,10 @@ local function createSnapshotStepper(context, syncMode)
                             local module = chest:GetItemContainerModule()
                             local container = M.valid(module) and module:GetContainer()
                             if M.valid(container) then
-                                local key = M.guid(container:GetId().ID)
+                                local key = containerKey(container)
                                 local storage = key and snapshot.storage[key]
                                 if not key then
+                                    camp.storageError = "storage_identity_unavailable"
                                     snapshot.incomplete = true
                                 elseif not storage then
                                     local okChest, chestStock, size, nonEmpty
@@ -1373,13 +1465,17 @@ local function createSnapshotStepper(context, syncMode)
                                         end
                                         snapshot.chests = snapshot.chests + 1
                                     else
+                                        camp.storageError = "storage_contents_unreadable"
                                         snapshot.incomplete = true
                                     end
                                 elseif storage.camp ~= camp.id then
                                     if syncMode then error("同一个仓库属于多个据点") end
+                                    camp.storageError = "storage_camp_conflict"
+                                    camps[storage.camp].storageError = "storage_camp_conflict"
                                     snapshot.incomplete = true
                                 end
                             else
+                                camp.storageError = "storage_container_unavailable"
                                 snapshot.incomplete = true
                             end
                         end
@@ -1416,14 +1512,16 @@ local function createSnapshotStepper(context, syncMode)
                     technology = liveContext.playerState:GetTechnologyData()
                     if not M.valid(technology) then error("科技列表还未就绪") end
                 end
-                local stCount = math.min(#stationList, MAX_SCAN_LIST)
+                local stCount = scanCount(snapshot, stationList, "PalMapObjectConvertItemModel", true)
                 while stWork ~= nil or stationIdx <= stCount do
                     if stWork == nil then
                         local model = stationList[stationIdx]
                         stationIdx = stationIdx + 1
-                        local okReg, camp, id, parent = pcall(registeredCamp, liveContext, model, camps)
+                        local okReg, camp, id, parent, _, pendingCamp = pcall(registeredCamp, liveContext, model, camps)
                         if not okReg then
-                            snapshot.skippedStations = (snapshot.skippedStations or 0) + 1
+                            noteUnavailableDevice(snapshot, nil, nil, "station_registration_unreadable")
+                        elseif pendingCamp then
+                            noteUnavailableDevice(snapshot, pendingCamp, id, "station_registration_unavailable")
                         elseif camp and id and not snapshot.stationIds[id] then
                             local station = { id = id, camp = camp.id, recipes = {}, model = syncMode and model or nil }
                             local cachedIds = stationRecMap and stationRecMap[id] or nil
@@ -1433,15 +1531,20 @@ local function createSnapshotStepper(context, syncMode)
                                     station = station, cachedIds = cachedIds, recipeIdx = 1, yielded = false,
                                 }
                             else
-                                local okRecIds, copiedIds, unlockedList = pcall(rawCopyStationRecipeIds, model, stationRecMap ~= nil)
+                                local okRecIds, copiedIds, unlockedList, truncated = pcall(rawCopyStationRecipeIds, model, stationRecMap ~= nil)
                                 if okRecIds then
+                                    if truncated then
+                                        snapshot.scanTruncated[id] = truncated
+                                        snapshot.incomplete = true
+                                        unlockedList = nil
+                                    end
                                     stWork = {
                                         model = model, camp = camp, id = id, parent = parent,
                                         station = station, cachedIds = nil, ids = copiedIds,
                                         unlockedList = unlockedList, recipeIdx = 1, yielded = false,
                                     }
                                 else
-                                    snapshot.skippedStations = (snapshot.skippedStations or 0) + 1
+                                    noteUnavailableDevice(snapshot, camp, id, "station_recipes_unreadable")
                                 end
                             end
                         end
@@ -1450,7 +1553,7 @@ local function createSnapshotStepper(context, syncMode)
                         local processed = 0
                         if stWork.cachedIds then
                             local cids = stWork.cachedIds
-                            local clen = math.min(#cids, MAX_SCAN_LIST)
+                            local clen = #cids
                             while stWork.recipeIdx <= clen do
                                 local rid = cids[stWork.recipeIdx]
                                 stWork.recipeIdx = stWork.recipeIdx + 1
@@ -1498,16 +1601,17 @@ local function createSnapshotStepper(context, syncMode)
                             local okRe, liveCamp, liveId, reParent = pcall(registeredCamp, liveContext, stWork.model, camps)
                             if not okRe or liveCamp ~= stWork.camp or liveId ~= stWork.id then
                                 snapshot.incomplete = true
+                                noteUnavailableDevice(snapshot, stWork.camp, stWork.id, "station_registration_changed")
                                 stationValid = false
                             else
                                 liveParent = reParent
                             end
                         end
                         if stationValid then
-                            local okFin = pcall(finalizeStation, stWork.model, liveParent, stWork.station, stWork.camp,
+                            local okFin, registered = pcall(finalizeStation, stWork.model, liveParent, stWork.station, stWork.camp,
                                 snapshot, facilities, stationRecMap, stWork.unlockedList, storeRecipe)
-                            if not okFin then
-                                snapshot.skippedStations = (snapshot.skippedStations or 0) + 1
+                            if not okFin or not registered then
+                                noteUnavailableDevice(snapshot, stWork.camp, stWork.id, "station_state_unreadable")
                             end
                         end
                         stWork = nil
@@ -1676,6 +1780,7 @@ local function createSnapshotStepper(context, syncMode)
             elseif phase == "expeditions" then
                 local t0 = os.clock()
                 readExpeditions(liveContext, camps, snapshot, omitModel)
+                snapshot.guildStorage = readGuildStorage(liveContext, snapshot.storage)
                 timings.expeditionsMs = math.max(0, (os.clock() - t0) * 1000)
                 clearState()
                 phase = "done"
@@ -1974,7 +2079,7 @@ end
 -- Temporarily scopes UPalInsideBaseCampCheckComponent::NowInsideBaseCampID (Pal.hpp:25130)
 -- to the target factory's base camp during synchronous remote order validation & submission
 -- on singleplayer/host authority, without firing enter/leave delegates or moving the player.
--- Returns (restoreFn, scoped, hasComponent).
+-- A failed rollback taints this world's player context, even before submission.
 local function acquireTargetBaseCampScope(context, targetGuidRaw)
     local targetTbl = readRawGuid(targetGuidRaw)
     if not targetTbl or not M.guid(targetTbl) then
@@ -1986,22 +2091,19 @@ local function acquireTargetBaseCampScope(context, targetGuidRaw)
     end
     local okCur, curVal = pcall(function() return comp.NowInsideBaseCampID end)
     local savedTbl = okCur and readRawGuid(curVal) or nil
-    if not savedTbl then
+    if not savedTbl or not verifyInsideBaseCampGuid(comp, savedTbl) then
         return nil, false, true
     end
     if guidsEqual(savedTbl, targetTbl) then
         return nil, true, true
     end
+    local function restore()
+        local ok, restored = pcall(writeInsideBaseCampGuid, comp, savedTbl)
+        return ok and restored
+    end
     local okWrite, wrote = pcall(writeInsideBaseCampGuid, comp, targetTbl)
     if not okWrite or not wrote then
-        pcall(writeInsideBaseCampGuid, comp, savedTbl)
-        return nil, false, true
-    end
-    local restored = false
-    local function restore()
-        if restored then return end
-        restored = true
-        pcall(writeInsideBaseCampGuid, comp, savedTbl)
+        return nil, false, true, not restore()
     end
     return restore, true, true
 end
@@ -2036,9 +2138,10 @@ function M.startOrder(context, station, recipe, batches, beforeRequest, options)
     if M.name(factory:GetCurrentRecipeId()) or factory:GetRemainCreateNum() ~= 0
         or (M.valid(output) and output.StackCount ~= 0) then return nil, "设备已接单", "queue" end
 
-    local restoreScope, scoped, hasComp = nil, false, false
+    local restoreScope, scoped, hasComp, rollbackFailed
     if remote then
-        restoreScope, scoped, hasComp = acquireTargetBaseCampScope(context, targetCampGuidRaw)
+        restoreScope, scoped, hasComp, rollbackFailed = acquireTargetBaseCampScope(context, targetCampGuidRaw)
+        if rollbackFailed then return nil, "无法恢复玩家据点上下文，请重新进入世界", "context_restore" end
         if not scoped and (hasComp or M.valid(context.pawn)) then
             return nil, "无法切换远程据点仓库上下文", "access",
                 ("hasComp=%s pawnValid=%s"):format(tostring(hasComp), tostring(M.valid(context.pawn)))
@@ -2060,16 +2163,31 @@ function M.startOrder(context, station, recipe, batches, beforeRequest, options)
                 or detail
             return nil, why, code, fullDetail
         end
-        beforeRequest(actualBatches or batches)
-        local transportEnabled = false
-        if factory.IsTransportToStorage then
-            local okT, valT = pcall(callIsTransportToStorage, factory)
-            transportEnabled = okT and valT == true
-        end
-        local okViewT, viewFlag = pcall(readViewCanTransportOut, view)
-        local viewTransportOff = okViewT and viewFlag == false
-        if view.UpdateProductSetting_TransportToStorage and (not transportEnabled or viewTransportOff) then
-            pcall(function() view:UpdateProductSetting_TransportToStorage(true) end)
+        if options and options.managedPickup then
+            -- When vanilla can empty a fast line between snapshots, physical
+            -- attribution is lost. Only our orders request the output to stay
+            -- in the machine for one recorded, two-sided pickup.
+            local okFlag, transport = pcall(readViewCanTransportOut, view)
+            if not okFlag or transport ~= false then
+                local setOk = pcall(function() view:UpdateProductSetting_TransportToStorage(false) end)
+                local verifyOk, verifiedFlag = pcall(readViewCanTransportOut, view)
+                if not setOk or not verifyOk or verifiedFlag ~= false then
+                    return nil, "无法确认成品留在设备内，未发出订单", "delivery"
+                end
+            end
+            beforeRequest(actualBatches or batches)
+        else
+            beforeRequest(actualBatches or batches)
+            local transportEnabled = false
+            if factory.IsTransportToStorage then
+                local okT, valT = pcall(callIsTransportToStorage, factory)
+                transportEnabled = okT and valT == true
+            end
+            local okViewT, viewFlag = pcall(readViewCanTransportOut, view)
+            local viewTransportOff = okViewT and viewFlag == false
+            if view.UpdateProductSetting_TransportToStorage and (not transportEnabled or viewTransportOff) then
+                pcall(function() view:UpdateProductSetting_TransportToStorage(true) end)
+            end
         end
         view:StartProduction()
         return M.name(factory:GetCurrentRecipeId()) == recipe.id and factory:GetRemainCreateNum() > 0,
@@ -2077,8 +2195,8 @@ function M.startOrder(context, station, recipe, batches, beforeRequest, options)
     end
 
     local okRun, r1, r2, r3, r4 = pcall(runOrder)
-    if restoreScope then
-        pcall(restoreScope)
+    if restoreScope and not restoreScope() then
+        return nil, "无法恢复玩家据点上下文，请重新进入世界", "context_restore", not okRun and tostring(r1) or nil
     end
     if not okRun then
         error(r1, 0)
@@ -2248,10 +2366,24 @@ function M.move(context, snapshot, request, beforeRequest, options)
                         local beforeSource = from:GetItemStackCount64(item)
                         local beforeDestination = into:GetItemStackCount64(item)
                         local amount = math.min(available, request.amount)
-                        local ticket = guidLibrary:NewGuid()
-                        beforeRequest(amount)
-                        network:RequestMoveToContainer_ToServer(ticket, into:GetId(),
-                            { { SlotId = slot:GetSlotId(), Num = amount } })
+                        local ticket, destId, slotId, fromId = guidLibrary:NewGuid(), into:GetId(), slot:GetSlotId(), from:GetId()
+                        local sourceGuid = M.guid(fromId and fromId.ID)
+                        local evidence = {
+                            source = M.guid(slotId and slotId.ContainerId and slotId.ContainerId.ID),
+                            destination = M.guid(destId and destId.ID), slot = slotId and slotId.SlotIndex,
+                            ticket = M.guid(ticket), beforeSource = beforeSource, beforeDestination = beforeDestination,
+                        }
+                        if evidence.source ~= sourceGuid or not journal.validMoveEvidence(evidence)
+                            or beforeSource < amount then
+                            return nil, "调拨仓储未完整同步，未发出移动请求", "access"
+                        end
+                        beforeRequest(amount, evidence)
+                        network:RequestMoveToContainer_ToServer(ticket, destId,
+                            { { SlotId = slotId, Num = amount } })
+                        if not M.valid(from) or not M.valid(into) or M.guid(from:GetId().ID) ~= sourceGuid
+                            or M.guid(into:GetId().ID) ~= evidence.destination then
+                            error("调拨后原版仓库已失效或变动")
+                        end
                         local removed = beforeSource - from:GetItemStackCount64(item)
                         local received = into:GetItemStackCount64(item) - beforeDestination
                         if removed == received and received > 0 and received <= amount then return received end
@@ -2325,7 +2457,7 @@ function M.collectStationOutput(context, snapshot, station, options)
             return nil, "设备无待搬成品", "delivery"
         end
     elseif station.kind == "gatherer" or station.kind == "multi_product" then
-        local hasContainer, firstItem, _, firstSlot, firstAmount, slotsValid = readModelOutputContainer(model)
+        local hasContainer, firstItem, _, firstSlot, firstAmount, slotsValid = readModelOutputContainer(model, options and options.preferredItem)
         if not hasContainer then
             return nil, "设备无待搬成品", "delivery"
         end
@@ -2380,7 +2512,16 @@ function M.collectStationOutput(context, snapshot, station, options)
         end)
         if okPreDest and type(beforeDest) == "number" and destId and slotId and ticket then
             if options and type(options.onBeforeRpc) == "function" then
-                options.onBeforeRpc(item, moveAmount)
+                local evidence = {
+                    source = M.guid(slotId.ContainerId and slotId.ContainerId.ID),
+                    destination = M.guid(destId.ID), slot = slotId.SlotIndex,
+                    ticket = M.guid(ticket), beforeSource = beforeSource, beforeDestination = beforeDest,
+                }
+                if not journal.validMoveEvidence(evidence)
+                    or (station.outputContainerId and station.outputContainerId ~= evidence.source) then
+                    return nil, "设备仓储未完整同步，未发出搬运请求", "access"
+                end
+                options.onBeforeRpc(item, moveAmount, evidence)
             end
             network:RequestMoveToContainer_ToServer(ticket, destId,
                 { { SlotId = slotId, Num = moveAmount } })
@@ -2397,6 +2538,8 @@ function M.collectStationOutput(context, snapshot, station, options)
             if removed ~= 0 or received ~= 0 then
                 error("设备成品入箱前后数量不一致")
             end
+            -- A sent RPC can still arrive after a 0/0 read. Never try another chest.
+            return false, "原版尚未确认设备成品入箱", "collect_unconfirmed"
         end
     end
     return nil, "原版未允许直接搬运出设备，等待帕鲁搬运", "delivery"
@@ -2453,7 +2596,10 @@ function M.collectExpeditionReward(context, snapshot, expedition, beforeRequest,
                         or not isFiniteNumber(beforeDest) or beforeDest < 0 then
                         return nil, "远征奖励数量或仓库未同步"
                     end
-                    beforeRequest(item, amount, beforeDest, sourceKey, destKey)
+                    beforeRequest(item, amount, beforeDest, sourceKey, destKey, {
+                        source = sourceKey, destination = destKey, slot = slotId.SlotIndex, ticket = M.guid(ticket),
+                        beforeSource = beforeSource, beforeDestination = beforeDest,
+                    })
                     network:RequestMoveToContainer_ToServer(ticket, destId, { { SlotId = slotId, Num = amount } })
                     if not M.valid(source) or not M.valid(dest)
                         or M.guid(source:GetId().ID) ~= sourceKey or M.guid(dest:GetId().ID) ~= destKey then

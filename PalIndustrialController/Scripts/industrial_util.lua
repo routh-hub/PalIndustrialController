@@ -94,13 +94,17 @@ function M.atomicReplace(path, linesOrText, keepBackup)
     if type(path) ~= "string" or path == "" then return false, "invalid_path" end
     local text = type(linesOrText) == "table" and table.concat(linesOrText, "\n") or tostring(linesOrText or "")
     local temp, backup = path .. ".tmp", path .. ".previous"
+    local existing, openErr, openCode = io.open(path, "rb")
+    if not existing and openCode ~= 2 then return false, openErr or "open_failed" end
+    if existing then existing:close() end
     local ok, err = writeAll(temp, text)
     if not ok then return false, err end
-    local existing = io.open(path, "rb")
-    local hadExisting = existing ~= nil
-    if existing then existing:close() end
-    if hadExisting then
-        os.remove(backup)
+    if existing then
+        local removed, removeErr, removeCode = os.remove(backup)
+        if not removed and removeCode ~= 2 then
+            os.remove(temp)
+            return false, removeErr
+        end
         local backedUp, backupErr = os.rename(path, backup)
         if not backedUp then
             os.remove(temp)
@@ -109,8 +113,8 @@ function M.atomicReplace(path, linesOrText, keepBackup)
     end
     local moved, moveErr = os.rename(temp, path)
     if not moved then
-        if hadExisting then os.rename(backup, path) end
-        os.remove(temp)
+        -- Leave both candidates for recovery if the committed file cannot be restored.
+        if not existing or os.rename(backup, path) then os.remove(temp) end
         return false, moveErr
     end
     if keepBackup == false then
@@ -119,14 +123,9 @@ function M.atomicReplace(path, linesOrText, keepBackup)
     return true
 end
 
--- Falls back to path .. ".previous" when missing, or on any open error for opt-in readers.
--- Returns: linesTable | nil, status ("ok"|"missing"|"open_error"), errMsg
-function M.readTsvLines(path, fallbackOnOpenError)
+function M.readTsvFile(path)
     if type(path) ~= "string" or path == "" then return nil, "missing", nil end
     local file, openErr, openCode = io.open(path, "rb")
-    if not file and (openCode == 2 or fallbackOnOpenError) then
-        file, openErr, openCode = io.open(path .. ".previous", "rb")
-    end
     if not file then
         if openCode == 2 then return nil, "missing", nil end
         return nil, "open_error", tostring(openErr or "open_failed")
@@ -142,6 +141,47 @@ function M.readTsvLines(path, fallbackOnOpenError)
         lines[#lines] = nil
     end
     return lines, "ok", nil
+end
+
+-- Settings and legacy goals historically fall back to the previous file.
+function M.readTsvLines(path, fallbackOnOpenError)
+    local lines, status, err = M.readTsvFile(path)
+    if type(path) == "string" and path ~= "" and (status == "missing" or (status == "open_error" and fallbackOnOpenError)) then
+        local backup, backupStatus, backupErr = M.readTsvFile(path .. ".previous")
+        if backupStatus ~= "missing" then return backup, backupStatus, backupErr, "previous" end
+    end
+    return lines, status, err
+end
+
+function M.readCommittedTsvLines(path)
+    local lines, status, err = M.readTsvFile(path)
+    if status == "missing" and type(path) == "string" and path ~= "" then
+        for _, suffix in ipairs({ ".tmp", ".previous" }) do
+            local candidate, _, code = io.open(path .. suffix, "rb")
+            if candidate then candidate:close() end
+            if candidate or code ~= 2 then return nil, "interrupted", "replacement_interrupted" end
+        end
+    end
+    return lines, status, err
+end
+
+function M.loadLedger(path, makeStore, decode, corruptMessage)
+    local lines, status, reason = M.readCommittedTsvLines(path)
+    if status == "missing" then return makeStore() end
+    if status == "ok" then
+        local ok, store = pcall(decode, lines)
+        if ok and store then return store end
+        status = "corrupt"
+    end
+    local store = makeStore()
+    store.loadError = corruptMessage
+    local backupLines, backupStatus = M.readTsvFile(path .. ".previous")
+    local backupAvailable = false
+    if backupStatus == "ok" then
+        local ok, backup = pcall(decode, backupLines)
+        backupAvailable = ok and backup ~= nil
+    end
+    return store, store.loadError, { status = status, reason = reason, backupAvailable = backupAvailable }
 end
 
 -- ---------------------------------------------------------------------------

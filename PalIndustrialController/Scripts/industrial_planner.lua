@@ -88,6 +88,10 @@ local function isExternalOccupied(externalOccupied, stationId)
         and externalOccupied[stationId] ~= nil and externalOccupied[stationId] ~= false
 end
 
+local function submissionHeld(snapshot, campId)
+    return snapshot and snapshot.submissionHeldCamps and snapshot.submissionHeldCamps[campId] == true
+end
+
 local function isBaseUnloaded(snapshot, campId)
     return snapshot ~= nil and campId ~= nil
         and type(snapshot.baseAvailability) == "table"
@@ -277,6 +281,9 @@ local function classifyStationChoice(state, choice, item, opts)
     if opts and opts.checkAwaiting and type(snapshot.awaitingByCamp) == "table"
         and util.isAwaitingAtCamp(snapshot, station.camp, item) then
         return "awaiting", wantDiag and orderStatus(snapshot, item, station.camp) or nil, accessible
+    end
+    if submissionHeld(snapshot, station.camp) then
+        return "awaiting", wantDiag and block("queue", "该据点的原版订单待确认", item, station.camp, station.id) or nil, accessible
     end
     if isBaseUnloaded(snapshot, station.camp) then
         return "unloaded_base", wantDiag and block("unloaded_base", "目标据点未加载或暂不可访问，任务已挂起",
@@ -659,7 +666,9 @@ local function findTransferSource(state, item, destCamp, stock, availCap)
         if src.id ~= destCamp then
             local campAvail = stock.camps[src.id] or 0
             local avail = availCap and math.min(campAvail, availCap) or campAvail
-            if isBaseUnloaded(state.snapshot, src.id) then
+            if submissionHeld(state.snapshot, src.id) then
+                if avail > 0 then blocked = blocked or block("queue", "源据点原版订单待确认", item, src.id) end
+            elseif isBaseUnloaded(state.snapshot, src.id) then
                 unloadedSurplus = unloadedSurplus + campAvail + (stock.pending[src.id] or 0)
                 if avail > 0 then
                     blocked = blocked or block("unloaded_base", "源据点未加载或暂不可访问，任务已挂起", item, src.id)
@@ -1042,8 +1051,10 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
     for _, goal in ipairs(enabledGoals) do
         local isMet = (goal.hasExternal ~= true) and runtime and runtime.met and runtime.met[goal.id] == true
         if not isMet then
-            if goal.campId ~= "*" and isBaseUnloaded(snapshot, goal.campId) then
-                local uDiag = withGoalMeta(block("unloaded_base", "目标据点未加载或暂不可访问，任务已挂起", goal.itemId, goal.campId),
+            if goal.campId ~= "*" and (isBaseUnloaded(snapshot, goal.campId) or submissionHeld(snapshot, goal.campId)) then
+                local held = submissionHeld(snapshot, goal.campId)
+                local uDiag = withGoalMeta(block(held and "queue" or "unloaded_base",
+                    held and "该据点的原版订单待确认" or "目标据点未加载或暂不可访问，任务已挂起", goal.itemId, goal.campId),
                     goal.itemId, goal.id, goal.campId)
                 if goalDiags then goalDiags[goal.id] = uDiag end
                 unloadedReason = unloadedReason or uDiag

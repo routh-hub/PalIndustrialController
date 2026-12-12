@@ -326,3 +326,11 @@ UE4SS `ModRef:SetSharedVariable` / `ModRef:GetSharedVariable` 严格禁止传递
 - **变量**：`PIC_EVT_0` .. `PIC_EVT_63`（JSON 字符串），`PIC_EVT_SEQ`（单调递增序号，每次 `resetSession` 归零并更新 `PIC_SESSION_TOKEN`）。
 - **防撕裂规则**：`events.flush` 先写 `PIC_EVT_<((seq - 1) % ringSize)>`，再写 `PIC_EVT_RING_SIZE` 与 `PIC_EVT_SEQ`。
 - **消费者游标**：外部 MOD 维护本地 `cursorSeq`；若检测到 `latestSeq < cursorSeq` 或 `PIC_SESSION_TOKEN` 变更，需重置 `cursorSeq = 0` 并同步刷新 `sessionToken`。
+
+## v1.0.1 候选：异步结果与调拨核对
+
+- 对返回 queued/mutationId 的非游戏线程写入，可以用 GetDemandStatus({ mutationId = id }) 查询 queued 或 completed，后者的 response 为同一请求的最终结果。结果与队列均有上限，切世界失效；请结合 sessionToken 使用。排队入参会复制，后续改写原表不会修改已排队请求。
+- RequestTransfer 的 idempotencyKey 按声明的 sourceMod 区分。同一来源和键、同一调拨参数会返回已存的请求号、状态和累计移动量；参数不同会报 idempotency_conflict。GetDemandStatus({ transferRequestId = id, sourceMod = source }) 用于查看进度。ModRef 的声明来源用于合作式分流，不是可信身份验证，不能在不信任同进程 MOD 时当安全边界。
+- 接受调拨前总控写入请求记录，已发但未核实的请求保持 unconfirmed，不会被同一个键重发。明确已交付的一部分在安全校验后续运余量；部分数量写入需求时只关联请求明确指定的 demandId。persistence_failed 时不要换键盲重试，先重新进入世界并核对账本。
+- rc.2 的全局 `GetInventory` 返回可选的 `guildShared`。已知且有本机玩家的原版权限时，单物品查询返回 `quantity`，全量查询返回其独立的 `stock`；拒绝、不完整或与普通箱重合时只给状态。该字段不计入据点可用量，不改变原版权限或允许调拨的范围。
+- 以上是本地候选协议行为，尚未以发布版本在游戏内验收。

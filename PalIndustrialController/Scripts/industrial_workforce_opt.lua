@@ -287,6 +287,10 @@ local function evaluateManagedRelease(entry, instKey, snapshot, wfReadable, palB
     if externalOccupied and entry.stationId and externalOccupied[entry.stationId] then
         return "external_conflict", true, nil
     end
+    local pal = wfReadable and palByInst[instKey]
+    if pal and pal.isFixed and pal.fixedWorkId and entry.workId and pal.fixedWorkId ~= entry.workId then
+        return "player_reassigned", true, nil
+    end
     if snapshot then
         if entry.kind == "gather" or entry.kind == "farm" then
             st = findById(snapshot.gatherers, entry.stationId)
@@ -294,10 +298,10 @@ local function evaluateManagedRelease(entry, instKey, snapshot, wfReadable, palB
                 and (missingMaterials[entry.productItem] or 0) > 0
             if not st then
                 releaseReason = "station_missing"
-            elseif not stillNeeded then
-                releaseReason = "material_satisfied"
             elseif entry.workId and st.workId and st.workId ~= entry.workId then
                 releaseReason, skipRpc = "work_changed", true
+            elseif not stillNeeded then
+                releaseReason = "material_satisfied"
             elseif st.kind == "farm" and st.cropState == 1 then
                 releaseReason = "gatherer_unworkable"
             elseif st.kind == "farm" and st.cropState == 3 then
@@ -319,10 +323,10 @@ local function evaluateManagedRelease(entry, instKey, snapshot, wfReadable, palB
                 and (missingMaterials[entry.productItem] or 0) > 0
             if not st then
                 releaseReason = "station_missing"
-            elseif not stillNeeded then
-                releaseReason = "material_satisfied"
             elseif entry.workId and st.workId and st.workId ~= entry.workId then
                 releaseReason, skipRpc = "work_changed", true
+            elseif not stillNeeded then
+                releaseReason = "material_satisfied"
             elseif st.isWorkable == false or st.workState ~= 1 then
                 releaseReason = "work_not_workable"
             elseif st.cannotApproach == true then
@@ -362,12 +366,9 @@ local function evaluateManagedRelease(entry, instKey, snapshot, wfReadable, palB
         end
     end
     if not releaseReason and wfReadable then
-        local pal = palByInst[instKey]
         local assignedOnStation = st ~= nil and st.assignedPalIds ~= nil and st.assignedPalIds[instKey] == true
         if not pal then
             releaseReason, skipRpc = "pal_missing", true
-        elseif pal.isFixed and pal.fixedWorkId and entry.workId and pal.fixedWorkId ~= entry.workId then
-            releaseReason, skipRpc = "player_reassigned", true
         elseif pal.dead == true then
             releaseReason = "pal_dead"
         elseif isPalSick(pal) then

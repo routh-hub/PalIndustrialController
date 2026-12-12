@@ -17,6 +17,8 @@ if not okPlanner or type(defaultPlanner) ~= "table" then
     defaultPlanner = nil
 end
 
+local journal = require("industrial_journal")
+
 local M = {}
 
 local SUITABILITY_NAMES_EN = {
@@ -805,6 +807,17 @@ function M.buildDispatchedPals(deps, arg1, arg2, arg3)
         return kindActiveLabel(kind)
     end
 
+    local function knownSuit(suit)
+        return type(suit) == "number" and suit >= 1 and suit <= 13 and suit == math.floor(suit) and suit or nil
+    end
+    local function readRank(pal, suit)
+        local rank = pal and pal.suitabilities and suit and pal.suitabilities[suit]
+        if type(rank) == "number" and rank >= 1 and rank <= 10 and rank == math.floor(rank) then return rank, "effective" end
+        if pal and pal.suitabilityKnown and suit and pal.suitabilityKnown[suit] then return nil, "none" end
+        local base = pal and pal.baseSuitabilities and suit and pal.baseSuitabilities[suit]
+        if type(base) == "number" and base > 0 then return base, "base" end
+        return nil, "unread"
+    end
     local managedKeys = {}
     for k in pairs(modManagedPals) do managedKeys[#managedKeys + 1] = k end
     table.sort(managedKeys)
@@ -812,8 +825,9 @@ function M.buildDispatchedPals(deps, arg1, arg2, arg3)
         if #out >= 4 then break end
         local entry = modManagedPals[instKey]
         local pal = palLookup[instKey]
-        local rank = (pal and pal.suitabilities and entry.suit and pal.suitabilities[entry.suit]) or entry.rank or 1
-        local sName = suitabilityLabel(deps, entry.suit, en) or (en and "Work" or "作业")
+        local suit = knownSuit(entry.suit)
+        local rank, rankSource = readRank(pal, suit)
+        local sName = suitabilityLabel(deps, suit, en) or (en and "Work" or "作业")
         local targetText
         if entry.kind == "gather" or entry.kind == "farm" or entry.kind == "ranch" then
             local matLabel = entry.productItem and resolveItemLabel(deps, context, entry.productItem)
@@ -855,6 +869,8 @@ function M.buildDispatchedPals(deps, arg1, arg2, arg3)
             target = targetText,
             suitLabel = sName,
             rank = rank,
+            rankUnknown = rankSource == "unread",
+            rankSource = rankSource,
             sanity = pal and pal.sanity and math.floor(pal.sanity + 0.5) or 100,
             stateLabel = stateStr(pal, entry.kind),
             kind = entry.kind or "craft",
@@ -871,9 +887,10 @@ function M.buildDispatchedPals(deps, arg1, arg2, arg3)
                         local pal = palLookup[pid]
                         if pal then
                             seen[pid] = true
-                            local suit = st.workSuitability or pal.currentSuitability
+                            local assigned = st.assignedPalSuitability and st.assignedPalSuitability[pid]
+                            local suit = knownSuit(assigned) or knownSuit(st.workSuitability) or knownSuit(pal.currentSuitability)
                             local sName = suitabilityLabel(deps, suit, en) or (en and "Work" or "作业")
-                            local rank = (pal.suitabilities and suit and pal.suitabilities[suit]) or 1
+                            local rank, rankSource = readRank(pal, suit)
                             local itemText = st.queueItem and resolveItemLabel(deps, context, st.queueItem)
                                 or (st.masterId and game.stationLabel and game.stationLabel(context, st.masterId))
                                 or st.masterId or (en and "Crafting" or "生产")
@@ -882,6 +899,8 @@ function M.buildDispatchedPals(deps, arg1, arg2, arg3)
                                 target = itemText,
                                 suitLabel = sName,
                                 rank = rank,
+                                rankUnknown = rankSource == "unread",
+                                rankSource = rankSource,
                                 sanity = pal.sanity and math.floor(pal.sanity + 0.5) or 100,
                                 stateLabel = stateStr(pal, "craft"),
                                 kind = "craft",
@@ -1693,12 +1712,15 @@ function M.buildGoalExceptions(deps, arg1, arg2, arg3, arg4)
             })
     end
 
-    if goalRuntime and goalRuntime.stallDiagnostics then
+    local orderStalls = goalRuntime and goalRuntime.stallDiagnosticsByOrder
+    local stalls = orderStalls or (goalRuntime and goalRuntime.stallDiagnostics)
+    if stalls then
         local stallKeys = {}
-        for item in pairs(goalRuntime.stallDiagnostics) do stallKeys[#stallKeys + 1] = item end
+        for key in pairs(stalls) do stallKeys[#stallKeys + 1] = key end
         table.sort(stallKeys)
-        for _, item in ipairs(stallKeys) do
-            local stDiag = goalRuntime.stallDiagnostics[item]
+        for _, key in ipairs(stallKeys) do
+            local stDiag = stalls[key]
+            local item = stDiag.item or key
             local code = stDiag.code
             local itemStr = resolveItemLabel(localDeps, context, item)
             local campStr = stDiag.camp and resolveSafeCampLabel(localDeps, snap, stDiag.camp, en) or ""
@@ -1707,7 +1729,7 @@ function M.buildGoalExceptions(deps, arg1, arg2, arg3, arg4)
             local summary, cause, steps, suggestion = M.buildTraceForCode(
                 localDeps, context, code, item, stDiag.camp, detail, nil, en,
                 { station = stDiag.station, suitability = stDiag.suitability })
-            addExc(code .. ":" .. item, code, item,
+            addExc(code .. ":" .. key, orderStalls == nil and code or nil, item,
                 M.alertCategoryPrefix(localDeps, code, en) .. itemStr,
                 detail, false, "error", {
                     orderSummary = summary, cause = cause, steps = steps, suggestion = suggestion,
@@ -1721,7 +1743,7 @@ function M.buildGoalExceptions(deps, arg1, arg2, arg3, arg4)
             local exc = row.exception
             local code = exc.code or "unknown"
             local sev = M.classifyAlertSeverity(localDeps, code, exc.phase, row.pending, automationActive)
-            if sev then
+            if sev and not (exc.orderKey and seen[code .. ":" .. exc.orderKey]) then
                 local excItem = exc.item or row.itemId
                 local titleItem = excItem and resolveItemLabel(localDeps, context, excItem) or (row.itemLabel or row.itemId)
                 local title = M.alertCategoryPrefix(localDeps, code, en) .. titleItem
@@ -1846,6 +1868,10 @@ function M.reviewReasonCopy(deps, recOrCode, langOrEn)
         return en and "Base chests changed during order" or "生产期间据点箱子发生变动",
             en and "Check station queue and chest stock for finished items, then confirm below."
                 or "核对生产设备队列与据点箱子成品数量，确认无误后点击下方继续。"
+    elseif reasonCode == "native_order_ended" then
+        return en and "Native order ended · destination unconfirmed" or "原版订单已结束 · 待核对去向",
+            en and "Check whether the items were taken into a backpack. Nothing was credited to base stock."
+                or "核对成品是否被手动领入背包；未计入据点库存，也不会自动重下。"
     elseif reasonCode == "order_timeout" then
         return en and "Order unconfirmed after 90s" or "订单超 90 秒未在队列或库存中确认",
             en and "Check if the order finished into chests or was canceled, then confirm below."
@@ -1922,7 +1948,24 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
             local reasonLabel, checkHint = M.reviewReasonCopy(deps, reasonCode, en)
             local evidence = (en and "Source stock %d · Dest stock %d" or "来源库存 %d · 目标库存 %d"):format(srcStock, dstStock)
             local location = srcCamp .. " → " .. dstCamp
-            if reasonCode == "expedition_reward_unconfirmed" then
+            if pendingTransfer.transferRequestId then
+                local status, observed = journal.observeMove(pendingTransfer, snap)
+                local m = pendingTransfer.move
+                local text
+                if status == "received" or status == "partial" then
+                    text = (en and "both containers changed by %d; not an acknowledgement" or "两端均变化 %d；不等于原版回执"):format(observed)
+                elseif status == "waiting" then
+                    text = en and "waiting for matching changes in both containers" or "尚未观察到一致的双端变化"
+                elseif status == "conflict" then
+                    text = en and "container changes conflict with the request" or "两端变化与原请求冲突"
+                else
+                    text = en and "source or destination cannot be read" or "源或目标容器不可读取"
+                end
+                evidence = journal.validMoveEvidence(m)
+                    and ("%s → %s · %s"):format(m.source:sub(-6), m.destination:sub(-6), text) or text
+                checkHint = en and "The MOD retains this request and will not resend it."
+                    or "该调拨保留记录，不会自动重发。"
+            elseif reasonCode == "expedition_reward_unconfirmed" then
                 local station, chest = (pendingTransfer.storageKey or ""):match("^(%x+),%x+,(%x+)$")
                 location = dstCamp
                 if station and chest then
@@ -1933,7 +1976,8 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
                 end
             end
             items[#items + 1] = {
-                kind = "transfer",
+                kind = "transfer", orderId = pendingTransfer.orderId,
+                readOnly = pendingTransfer.transferRequestId ~= nil,
                 reasonCode = reasonCode,
                 reasonLabel = reasonLabel,
                 camp = location,
@@ -1950,7 +1994,10 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
                 prodRecords[#prodRecords + 1] = rec
             end
         end
-        table.sort(prodRecords, function(a, b) return (a.item or "") < (b.item or "") end)
+        table.sort(prodRecords, function(a, b)
+            if a.item ~= b.item then return (a.item or "") < (b.item or "") end
+            return (a.orderId or "") < (b.orderId or "")
+        end)
         for _, rec in ipairs(prodRecords) do
             local campStr = resolveSafeCampLabel(deps, snap, rec.second, en)
             local st = snap and snap.stationIds and snap.stationIds[rec.first]
@@ -1971,7 +2018,7 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
             local evidence = (en and "%s · Queue %d · Stock %d (%s vs baseline)"
                 or "%s · 队列 %d · 据点库存 %d（较下单 %s）"):format(stName, liveQueue, curStock, deltaStr)
             items[#items + 1] = {
-                kind = "order",
+                kind = "order", orderId = rec.orderId,
                 reasonCode = reasonCode,
                 reasonLabel = reasonLabel,
                 camp = campStr,
@@ -1987,9 +2034,9 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
     local journalError = rt.journalError
     local pauseHint = journalError and tostring(journalError) or nil
     return {
-        title = en and "Pending Orders & Transfers · Manual Review" or "待核验订单与调拨 · 一键接管",
-        subtitle = en and "Verify in-game chests and station queues below. Click 'Verified · Unlock & Resume' to clear locks and resume automation in one step."
-            or "请对照下方实时数据核对游戏内仓库与设备队列。确认无误后点击「已核对 · 解锁并继续运行」即可一键解除锁定并恢复运行。",
+        title = en and "Pending Orders & Transfers · Manual Review" or "待核验订单与调拨 · 逐笔核对",
+        subtitle = en and "Verify the chests and station queue, then unlock only the selected record. Unconfirmed service transfers stay recorded."
+            or "请对照仓库与设备队列，仅解除选中的一笔。结果不明的跨 MOD 调拨保留记录，不会重发。",
         canAcknowledge = (not journalError) and (#items > 0),
         needsPause = false,
         pauseHint = pauseHint,

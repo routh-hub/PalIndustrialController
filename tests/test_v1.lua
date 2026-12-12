@@ -1713,8 +1713,6 @@ test("9.2 diagnostics.buildDemandInspector -> panel.show contract (completedQty,
     local h = newUiPanelHarness(1920, 1080, 1.0)
     local ok, err = xpcall(function()
         local snap, ids = makeRichSnapshot({ stock1 = { Ingot = 40, Bullet = 0 }, stock2 = { Ingot = 0, Bullet = 0 } })
-        snap.baseAvailability[ids.c1] = "unloaded_or_inaccessible"
-        snap.baseAvailability[ids.c2] = "temporarily_blocked"
         local dStore = demand.newStore()
         local rStore = reservation.newStore()
         local d = assert(demand.submit(dStore, { sourceMod = "pal_war", itemId = "Bullet", quantity = 500, priority = 1 }, 1000))
@@ -1722,6 +1720,10 @@ test("9.2 diagnostics.buildDemandInspector -> panel.show contract (completedQty,
         assert(reservation.reserve(rStore, snap, {
             sourceMod = "pal_war", itemId = "Ingot", campId = ids.c1, quantity = 100, allowPartial = true, ttlSec = 120,
         }, 1005))
+
+        -- Reserve while stock is known, then render the later unavailable state.
+        snap.baseAvailability[ids.c1] = "unloaded_or_inaccessible"
+        snap.baseAvailability[ids.c2] = "temporarily_blocked"
 
         local inspector = diagnostics.buildDemandInspector({
             now = 1010,
@@ -2188,6 +2190,36 @@ test("11.4 Goal evaluation isolates scoped transit and supports the planner reci
     equal(assessment.suitabilityDemands[2], 1)
     snapshot.inTransitByCamp = nil
     equal(util.campPending(snapshot, alpha, "Ingot"), 10)
+end)
+
+
+test("v1.0.1 an unconfirmed submission holds only its own camp and cannot fund another camp", function()
+    local snap, ids = makeRichSnapshot({ stock1 = { Bullet = 100, Ore = 100 }, stock2 = { Ingot = 10 } })
+    snap.submissionHeldCamps = { [ids.c1] = true }
+    local dest = { id = "targetB", campId = ids.c2, itemId = "Bullet", target = 5, enabled = true, priority = 1 }
+    local plan = assert(planner.nextForGoals(snap, { dest }, {}, nil, {}))
+    equal(plan.kind, "produce")
+    equal(plan.station.camp, ids.c2)
+    local onlyHeld = { id = "targetA", campId = ids.c1, itemId = "Ingot", target = 30, enabled = true, priority = 1 }
+    local heldAction, reason = planner.nextForGoals(snap, { onlyHeld }, {}, nil, {})
+    equal(heldAction, nil)
+    equal(reason.code, "queue")
+end)
+
+
+test("v1.0.1 an unconfirmed transfer shows exact-container read-only evidence without unlocking", function()
+    local snap, ids = makeRichSnapshot()
+    local src, dst, ticket = makeGuid(990), makeGuid(991), makeGuid(992)
+    snap.storage = { [src] = { camp = ids.c1, stock = { Ore = 7 } },
+        [dst] = { camp = ids.c2, stock = { Ore = 7 } } }
+    local record = { orderId = "T_1", transferRequestId = "xfr_1_test", item = "Ore", kind = "T",
+        first = ids.c1, second = ids.c2, count = 4, manual = true,
+        move = { source = src, destination = dst, ticket = ticket, slot = 0, beforeSource = 10, beforeDestination = 4 } }
+    local modal = diagnostics.buildReviewModal({}, nil, snap, { [false] = record }, "en-US")
+    equal(modal.items[1].readOnly, true)
+    assert(modal.items[1].evidence:find("both containers changed by 3; not an acknowledgement", 1, true))
+    equal(record.delivered, nil)
+    equal(record.manual, true)
 end)
 
 if failed > 0 then

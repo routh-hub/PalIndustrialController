@@ -1029,12 +1029,15 @@ end)
 
 test("Native transfer verifies both container deltas and persists intent first", function()
     local observations = {}
-    local function mockSlot(item, count)
+    local src = { ID = { A = 1902, B = 0, C = 0, D = 0 } }
+    local dst = { ID = { A = 1903, B = 0, C = 0, D = 0 } }
+    local ticketId = { A = 1904, B = 0, C = 0, D = 0 }
+    local function mockSlot(item, count, containerId)
         return { ItemId = { StaticId = { ToString = function() return item end } }, StackCount = count,
             IsValid = function() return true end, IsMaxStack = function() return false end,
-            GetSlotId = function() return "slot" end }
+            GetSlotId = function(self) return { ContainerId = self.mockContainer or containerId, SlotIndex = 0 } end }
     end
-    local from, into = mockSlot(ingot, 5), mockSlot(ingot, 0)
+    local from, into = mockSlot(ingot, 5, src), mockSlot(ingot, 0, dst)
     local function mockContainer(slot, id)
         return { IsValid = function() return true end, ItemSlotArray = { slot }, GetId = function() return id end,
             GetItemStackCount64 = function() return slot.StackCount end }
@@ -1042,28 +1045,32 @@ test("Native transfer verifies both container deltas and persists intent first",
     local mode = "partial"
     local network = { IsValid = function() return true end, RequestMoveToContainer_ToServer = function(_, ticket, id, slots)
         equal(observations[#observations], 4)
-        equal(ticket, "ticket")
-        equal(id, "destination")
+        equal(ticket, ticketId)
+        equal(id, dst)
         equal(slots[1].Num, 4)
         if mode ~= "async" then from.StackCount = from.StackCount - 2 end
         if mode == "partial" then into.StackCount = into.StackCount + 2 end
     end }
     FName = function(value) return value end
     StaticFindObject = function(path)
-        if path:find("KismetGuidLibrary", 1, true) then return { NewGuid = function() return "ticket" end } end
+        if path:find("KismetGuidLibrary", 1, true) then return { NewGuid = function() return ticketId end } end
         return { GetNetworkTransmitter = function()
             return { IsValid = function() return true end, GetItem = function() return network end }
         end }
     end
     local state = { campById = {
-        a = { id = "a", containers = { mockContainer(from, "source") } },
-        b = { id = "b", containers = { mockContainer(into, "destination") } },
+        a = { id = "a", containers = { mockContainer(from, src) } },
+        b = { id = "b", containers = { mockContainer(into, dst) } },
     } }
     local action = { source = "a", destination = "b", item = ingot, amount = 4 }
     local context = { currentCamp = "b" }
     local function persist(count) observations[#observations + 1] = count end
     equal(game.move({ currentCamp = "a" }, state, action, persist), nil)
     equal(#observations, 0)
+    from.mockContainer = dst
+    equal(game.move(context, state, action, persist), nil)
+    equal(#observations, 0)
+    from.mockContainer = nil
     equal(game.move(context, state, action, persist), 2)
     equal(from.StackCount + into.StackCount, 5)
     from.StackCount, into.StackCount, mode = 5, 0, "async"
@@ -8081,6 +8088,13 @@ test("Review fixes: live FDateTime Subtract_DateTimeDateTime countdown, punctuat
 end)
 
 -- Shared mocked UE4SS runtime harness for end-to-end PalIndustrialController/Scripts/main.lua tests
+local mockSlotSeq = 20000
+local function mockStationSlotId(label)
+    mockSlotSeq = mockSlotSeq + 1
+    local id = { ID = { A = mockSlotSeq, B = 0, C = 0, D = 0 } }
+    return function() return { ContainerId = id, SlotIndex = 0, testLabel = label } end
+end
+
 local function newMainHarness(opts)
     opts = opts or {}
     local panel = require("industrial_panel")
@@ -8200,12 +8214,14 @@ local function newMainHarness(opts)
             for _, item in ipairs(keys) do
                 local count = world.stockByCamp[campHex][item] or 0
                 if count > 0 then
-                    slots[#slots + 1] = {
+                    local index = #slots
+                    slots[index + 1] = {
                         IsValid = valid,
                         StackCount = count,
                         ItemId = { StaticId = asName(item) },
                         IsMaxStack = function() return false end,
-                        GetSlotId = function() return "slot_" .. item end,
+                        GetSlotId = function() return { ContainerId = { ID = containerGuid }, SlotIndex = index,
+                            testLabel = "slot_" .. item } end,
                     }
                 end
             end
@@ -8396,9 +8412,13 @@ local function newMainHarness(opts)
         end,
         FindModel = function() return { IsValid = valid, GroupIdBelongTo = world.guildGuid } end,
     }
-    local itemNetwork = { IsValid = valid, RequestMoveToContainer_ToServer = function(...)
+    local itemNetwork = { IsValid = valid, RequestMoveToContainer_ToServer = function(self, ticket, dest, moves)
         assert(controls.moveRequest, "unexpected transfer request")
-        return controls.moveRequest(...)
+        local slot = moves and moves[1] and moves[1].SlotId
+        if type(slot) == "table" and slot.testLabel then
+            moves[1].SlotId = slot.testLabel
+        end
+        return controls.moveRequest(self, ticket, dest, moves)
     end }
     local itemTransmitter = { IsValid = valid, GetItem = function() return itemNetwork end }
     local palUtil = {
@@ -8471,11 +8491,12 @@ local function newMainHarness(opts)
         return {
             IsValid = valid,
             ProductSettingModel = settings,
+            bCanTransportOut = true,
             Initialize = function(_, factory) boundFactory = factory end,
             CanStartProduction = function()
                 return controls.productionCheck and controls.productionCheck() or 0
             end,
-            UpdateProductSetting_TransportToStorage = function() end,
+            UpdateProductSetting_TransportToStorage = function(self, enabled) self.bCanTransportOut = enabled end,
             StartProduction = function()
                 if controls.productionRequest then controls.productionRequest(boundFactory, settings._n) end
                 if boundFactory then
@@ -10738,7 +10759,7 @@ test("P0.1 startOrder forces UpdateProductSetting_TransportToStorage(true) when 
         equal(snap.stationIds[game.guid(guid(203))].canTransportOut, false)
 
         local transportUpdates = {}
-        local viewCanTransportOut = false
+        local viewCanTransportOut, retainTransportFlag = false, false
         StaticConstructObject = function()
             local selectedRecipe, selectedNum = "None", 0
             return {
@@ -10753,8 +10774,9 @@ test("P0.1 startOrder forces UpdateProductSetting_TransportToStorage(true) when 
                 },
                 Initialize = function() end,
                 CanStartProduction = function() return 0 end,
-                UpdateProductSetting_TransportToStorage = function(_, enabled)
+                UpdateProductSetting_TransportToStorage = function(self, enabled)
                     transportUpdates[#transportUpdates + 1] = enabled
+                    if not retainTransportFlag then self.bCanTransportOut = enabled end
                 end,
                 StartProduction = function() end,
             }
@@ -10780,13 +10802,29 @@ test("P0.1 startOrder forces UpdateProductSetting_TransportToStorage(true) when 
         equal(startedC, false)
         equal(#transportUpdates, 2)
         equal(transportUpdates[2], true)
+
+        -- Managed orders keep the output in the native machine until a
+        -- two-container pickup can be recorded; ordinary callers are unchanged.
+        local recorded = 0
+        game.startOrder(context, snap.stationIds[game.guid(guid(201))], recipe, 2, function()
+            recorded = recorded + 1
+        end, { managedPickup = true })
+        equal(recorded, 1)
+        equal(transportUpdates[3], false)
+        retainTransportFlag = true
+        local rejected, _, why = game.startOrder(context, snap.stationIds[game.guid(guid(201))], recipe, 2, function()
+            recorded = recorded + 1
+        end, { managedPickup = true })
+        equal(rejected, nil)
+        equal(why, "delivery")
+        equal(recorded, 1) -- failed flag verification does not persist/send an order
     end, debug.traceback)
     game.resetCaches()
     FName, FindAllOf, StaticFindObject, StaticConstructObject = oldName, oldFindAll, oldStaticFind, oldStaticConstruct
     if not ok then error(err, 0) end
 end)
 
-test("P0.1 collectStationOutput and containerAcceptRank rank chests (stacking > unfiltered > filtered), skip 0/0 chests, return clean delivery fallback, and throw on conservation mismatch", function()
+test("P0.1 collectStationOutput and containerAcceptRank rank chests (stacking > unfiltered > filtered), stop after an unconfirmed RPC, and throw on conservation mismatch", function()
     local oldName, oldStaticFind = FName, StaticFindObject
     local ok, err = xpcall(function()
         local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
@@ -10922,32 +10960,17 @@ test("P0.1 collectStationOutput and containerAcceptRank rank chests (stacking > 
         equal(#moveAttempts, 1)
         equal(moveAttempts[1], "chest_stacking")
 
-        -- 3. When rank 3 is unavailable (max stack), skips rank 2 on 0/0 rejection and succeeds on rank 1!
+        -- An unconfirmed reply can still arrive. Do not send the same slot to the next chest.
         chestStacking.ItemSlotArray[1].IsMaxStack = function() return true end
         prodSlot.StackCount = 2
         moveAttempts = {}
-        moveHandler = function(cid, num)
-            if cid == "chest_unfiltered" then return end -- 0/0 simulated rejection
-            prodSlot.StackCount = prodSlot.StackCount - num
-            chestById[cid]._counts[ingot] = (chestById[cid]._counts[ingot] or 0) + num
-        end
-        local moved2, movedItem2 = game.collectStationOutput(context, snapshot, station)
-        equal(moved2, 2)
-        equal(movedItem2, ingot)
-        equal(#moveAttempts, 2)
+        moveHandler = function() end
+        local delayed, _, delayedCode = game.collectStationOutput(context, snapshot, station)
+        equal(delayed, false)
+        equal(delayedCode, "collect_unconfirmed")
+        equal(#moveAttempts, 1)
         equal(moveAttempts[1], "chest_unfiltered")
-        equal(moveAttempts[2], "chest_filtered")
-
-        -- 4. When ALL candidate chests return 0/0 -> clean nil, reason, "delivery" fallback without throwing
-        prodSlot.StackCount = 2
-        moveAttempts = {}
-        moveHandler = function() end -- 0/0 everywhere
-        local fallRes, _, fallCode = game.collectStationOutput(context, snapshot, station)
-        equal(fallRes, nil)
-        equal(fallCode, "delivery")
-        equal(#moveAttempts, 2)
-        equal(moveAttempts[1], "chest_unfiltered")
-        equal(moveAttempts[2], "chest_filtered")
+        equal(prodSlot.StackCount, 2)
 
         -- 5. Conservation mismatch (removed ~= received) throws fail-closed error!
         prodSlot.StackCount = 3
@@ -10976,6 +10999,11 @@ test("P0.1 collectStationOutput and containerAcceptRank rank chests (stacking > 
         local srcCampHex = game.guid(guid(51))
         local srcSlot = makeSlot(ore, 5, false)
         local srcChest = makeChest("src_chest", { srcSlot })
+        local srcId, stackingId = { ID = guid(551) }, { ID = guid(552) }
+        srcSlot.GetSlotId = function() return { ContainerId = srcId, SlotIndex = 0 } end
+        srcChest.GetId = function() return srcId end
+        chestStacking.GetId = function() return stackingId end
+        chestById[stackingId.ID] = chestStacking
         chestStacking.ItemSlotArray = { makeSlot(ore, 1, false) }
         chestStacking._counts[ore] = 1
         snapshot.campById[srcCampHex] = { id = srcCampHex, containers = { srcChest } }
@@ -10988,13 +11016,14 @@ test("P0.1 collectStationOutput and containerAcceptRank rank chests (stacking > 
             source = srcCampHex, destination = campHex, item = ore, amount = 3,
         }, function() end)
         equal(transferMoved, 3)
-        equal(moveAttempts[1], "chest_stacking")
+        equal(moveAttempts[1], stackingId.ID)
     end, debug.traceback)
     FName, StaticFindObject = oldName, oldStaticFind
     if not ok then error(err, 0) end
 end)
 
-test("P0.1 Main collectReadyOutputs collects finished output and reconciles in same tick, cools down 120s on 0/0 fallback, and locks manual review on conservation mismatch", function()
+test("P0.1 Main collectReadyOutputs collects finished output and reconciles in same tick, and persists a manual hold without retry for both delayed and one-sided results", function()
+    for _, failureMode in ipairs({ "zero", "mismatch" }) do
     local wallTime = 1700001000
     local h = newMainHarness({
         camps = { { name = "Alpha", stock = { Ore = 50, Ingot = 1 } } },
@@ -11014,7 +11043,7 @@ test("P0.1 Main collectReadyOutputs collects finished output and reconciles in s
             IsValid = function() return true end,
             StackCount = 0,
             ItemId = { StaticId = { ToString = function() return ingot end } },
-            GetSlotId = function() return "prod_slot_ingot" end,
+            GetSlotId = mockStationSlotId("prod_slot_ingot"),
         }
         station.GetProductSlot = function() return output end
 
@@ -11060,56 +11089,29 @@ test("P0.1 Main collectReadyOutputs collects finished output and reconciles in s
         equal(h.hasActiveText("暂停运行"), true) -- automation still running
         equal(h.hasActiveText("点击核验接管"), false)
 
-        -- Subcase B: 0/0 fallback enters 120s cooldown without false manual-review lock, then retries & succeeds after >= 120s
+        -- Each uncertain case starts with a fresh world and prior verified delivery.
         submitMainBatch(h, "金属锭")
         equal(station._remain, 2)
         station._currentRecipe, station._remain, output.StackCount = "None", 0, 2
-        moveMode, moveCalls = "zero", 0
+        moveMode, moveCalls = failureMode, 0
         scheduledTick(10)
         equal(moveCalls, 1)
-        local ordersAfterZero = assert(journal.read(h.ordersPath))
-        assert(ordersAfterZero[ingot], "delivery should remain tracked while buffered")
-        equal(ordersAfterZero[ingot].manual, false)
-        equal(h.hasActiveText("暂停运行"), true)
-        equal(h.hasActiveText("点击核验接管"), false)
-
-        -- +30s (< 45s full-chest probe interval): must NOT re-attempt moveRequest
-        scheduledTick(30)
-        equal(moveCalls, 1)
-        equal(h.hasActiveText("暂停运行"), true)
-
-        -- +30s more (total +60s >= 45s probe interval): periodic full-chest probe fires once, still 0/0 without false manual-review lock
-        scheduledTick(30)
-        equal(moveCalls, 2)
-        equal(h.hasActiveText("暂停运行"), true)
-        equal(h.hasActiveText("点击核验接管"), false)
-
-        -- +65s (total +125s >= 120s): cooldown expired, now move succeeds and reconciles immediately!
-        moveMode = "normal"
-        scheduledTick(65)
-        equal(moveCalls, 3)
-        equal(output.StackCount, 0)
-        equal(h.world.stockByCamp[alphaHex][ingot], 5)
-        equal(assert(journal.read(h.ordersPath))[ingot], nil)
-        equal(assert(goalMod.read(h.goalsPath))[1].completed, true)
-
-        -- Subcase C: conservation mismatch -> fail-closed pause + persisted collect_unconfirmed manual review
-        submitMainBatch(h, "金属锭")
-        equal(station._remain, 2)
-        station._currentRecipe, station._remain, output.StackCount = "None", 0, 2
-        moveMode, moveCalls = "mismatch", 0
-        scheduledTick(10)
-        equal(moveCalls, 1)
-        local ordersAfterMismatch = assert(journal.read(h.ordersPath))
-        assert(ordersAfterMismatch[ingot], "expected persisted manual review record")
-        equal(ordersAfterMismatch[ingot].manual, true)
-        equal(h.hasActiveText("继续运行"), true) -- automation paused
+        local pending = assert(journal.read(h.ordersPath))[false]
+        assert(pending and pending.item == ingot and journal.validMoveEvidence(pending.move),
+            "expected the exact persisted manual review ticket")
+        equal(pending.manual, true)
+        equal(h.hasActiveText("继续运行"), true)
         equal(h.hasActiveText("点击核验接管"), true)
+        moveMode = "normal"
+        scheduledTick(125)
+        equal(moveCalls, 1)
+        equal(assert(journal.read(h.ordersPath))[false].manual, true)
         h.clickButtonByText("点击核验接管")
         equal(h.hasActiveText("设备成品入箱数量异常"), true) -- collect_unconfirmed reason copy
     end, debug.traceback)
     h.cleanup()
     if not ok then error(err, 0) end
+    end
 end)
 
 test("P0.2 snapshot and createPreviewStepper parity for ProductItem, MultiProduct, FarmBlockV2 (Potato guard & crop table), and MonsterFarm ranches", function()
@@ -12087,12 +12089,12 @@ test("Review fixes P0-1/P1-2/P1-3/P2-1: Main collectReadyOutputs preserves post-
             local slot1 = {
                 IsValid = valid, StackCount = 2,
                 ItemId = { StaticId = asName("Nail") },
-                GetSlotId = function() return "slot_st1_nail" end,
+                GetSlotId = mockStationSlotId("slot_st1_nail"),
             }
             local slot2 = {
                 IsValid = valid, StackCount = 2,
                 ItemId = { StaticId = asName("Ingot") },
-                GetSlotId = function() return "slot_st2_ingot" end,
+                GetSlotId = mockStationSlotId("slot_st2_ingot"),
             }
             h.world.stations[1].GetProductSlot = function() return slot1 end
             h.world.stations[2] = makeExtraStation(alpha.guid, 302, { "refine_ingot" }, slot2, true)
@@ -12102,6 +12104,9 @@ test("Review fixes P0-1/P1-2/P1-3/P2-1: Main collectReadyOutputs preserves post-
                 rpcCount = rpcCount + 1
                 local sid = moveList[1].SlotId
                 local num = moveList[1].Num
+                local intent = assert(journal.read(h.ordersPath))[false]
+                assert(intent and journal.validMoveEvidence(intent.move), "station move has no durable pre-RPC ticket")
+                equal(intent.count, num)
                 if sid == "slot_st1_nail" then
                     slot1.StackCount = slot1.StackCount - num
                     h.world.stockByCamp[alpha.hex].Nail = (h.world.stockByCamp[alpha.hex].Nail or 0) + num
@@ -12156,7 +12161,7 @@ test("Review fixes P0-1/P1-2/P1-3/P2-1: Main collectReadyOutputs preserves post-
             local slot1 = {
                 IsValid = valid, StackCount = 2,
                 ItemId = { StaticId = asName("Nail") },
-                GetSlotId = function() return "slot_pre_rpc" end,
+                GetSlotId = mockStationSlotId("slot_pre_rpc"),
             }
             h.world.stations[1].GetProductSlot = function() return slot1 end
             h.controls.moveRequest = function(_, _, _, moveList)
@@ -12236,7 +12241,7 @@ test("Review fixes P0-1/P1-2/P1-3/P2-1: Main collectReadyOutputs preserves post-
             local st1Slot = {
                 IsValid = valid, StackCount = 4,
                 ItemId = { StaticId = asName("Ore") },
-                GetSlotId = function() return "slot_st1_ore" end,
+                GetSlotId = mockStationSlotId("slot_st1_ore"),
             }
             h.world.stations[1].RecipeIds = { asName("craft_nail") }
             h.world.stations[1].GetProductSlot = function() return st1Slot end
@@ -12246,7 +12251,7 @@ test("Review fixes P0-1/P1-2/P1-3/P2-1: Main collectReadyOutputs preserves post-
             local st2Slot = {
                 IsValid = valid, StackCount = 2,
                 ItemId = { StaticId = asName("Nail") },
-                GetSlotId = function() return "slot_st2_nail" end,
+                GetSlotId = mockStationSlotId("slot_st2_nail"),
             }
             h.world.stations[2] = makeExtraStation(alpha.guid, 302, { "craft_nail" }, st2Slot, true)
 
@@ -12254,7 +12259,7 @@ test("Review fixes P0-1/P1-2/P1-3/P2-1: Main collectReadyOutputs preserves post-
             local gSlot = {
                 IsValid = valid, StackCount = 3,
                 ItemId = { StaticId = asName("Ore") },
-                GetSlotId = function() return "slot_gath_ore" end,
+                GetSlotId = mockStationSlotId("slot_gath_ore"),
             }
             local gGuid = mkGuid(401)
             h.world.gatherers[1] = {
@@ -13183,8 +13188,13 @@ test("v0.7.1 remoteDispatch defaults true (upgrading v0.7.0 config cleanly with 
             local gammaStation = h.world.stations[1]
 
             local transferLog = {}
-            h.controls.moveRequest = function(_, _, targetContainerId, moveList)
+            h.controls.moveRequest = function(_, ticket, targetContainerId, moveList)
                 local num = moveList[1].Num
+                local intent = assert(journal.read(h.ordersPath))[false]
+                assert(intent and journal.validMoveEvidence(intent.move), "planner transfer must persist its native proof before sending")
+                equal(intent.move.ticket, game.guid(ticket))
+                equal(intent.move.destination, game.guid(targetContainerId.ID))
+                equal(intent.count, num)
                 transferLog[#transferLog + 1] = { target = targetContainerId.ID.A, num = num }
                 h.world.stockByCamp[betaHex].Ore = (h.world.stockByCamp[betaHex].Ore or 0) - num
                 h.world.stockByCamp[gammaHex].Ore = (h.world.stockByCamp[gammaHex].Ore or 0) + num
@@ -13500,7 +13510,7 @@ test("Needed-station manual output (canTransportOut=false) auto-collects on acti
         local prodSlot = {
             IsValid = valid, StackCount = 4,
             ItemId = { StaticId = asName("Nail") },
-            GetSlotId = function() return "slot_full_nail" end,
+            GetSlotId = mockStationSlotId("slot_full_nail"),
         }
         st.GetProductSlot = function() return prodSlot end
         st.IsTransportToStorage = function() return false end
@@ -13549,7 +13559,7 @@ test("Needed-station manual output (canTransportOut=false) auto-collects on acti
         local furnaceSlot = {
             IsValid = valid, StackCount = 4,
             ItemId = { StaticId = asName("Ore") },
-            GetSlotId = function() return "slot_furnace_ore" end,
+            GetSlotId = mockStationSlotId("slot_furnace_ore"),
         }
         hScope.world.stations[1].RecipeIds = { asName("refine_ingot") }
         hScope.world.stations[1].GetProductSlot = function() return furnaceSlot end
@@ -13606,7 +13616,7 @@ test("Needed-station manual output (canTransportOut=false) auto-collects on acti
             IsValid = valid,
             StackCount = 4,
             ItemId = { StaticId = asName("Nail") },
-            GetSlotId = function() return "slot_st1_manual_nail" end,
+            GetSlotId = mockStationSlotId("slot_st1_manual_nail"),
         }
         st.GetProductSlot = function() return prodSlot end
         st.IsTransportToStorage = function() return false end
@@ -14680,7 +14690,7 @@ test("P1.3 Main harness: 90s stall self-healing (unassign + 180s exclusion + max
             local prodSlot = {
                 IsValid = valid, StackCount = 4,
                 ItemId = { StaticId = asName("Ingot") },
-                GetSlotId = function() return "slot_probe_ingot" end,
+                GetSlotId = mockStationSlotId("slot_probe_ingot"),
             }
             st.GetProductSlot = function() return prodSlot end
             st.IsTransportToStorage = function() return false end
@@ -14803,11 +14813,11 @@ test("P1.3 Main harness: 90s stall self-healing (unassign + 180s exclusion + max
             local gSlot = {
                 IsValid = valid, StackCount = 20,
                 ItemId = { StaticId = asName("Wood") },
-                GetSlotId = function() return "slot_g_wood" end,
+                GetSlotId = mockStationSlotId("slot_g_wood"),
             }
             local gContainer = {
                 IsValid = valid,
-                GetId = function() return { ID = { A = 811, B = 0, C = 0, D = 0 } } end,
+                GetId = function() return gSlot:GetSlotId().ContainerId end,
                 ItemSlotArray = { gSlot },
             }
             local gGuid = { A = 801, B = 0, C = 0, D = 0 }
@@ -16686,8 +16696,11 @@ test("Gatherer collects a newly missing ingredient before the idle throttle expi
         } }
         return snap
     end
-    game.collectStationOutput = function(_, _, station)
+    game.collectStationOutput = function(_, _, station, opts)
         equal(station.outputItem, "Ore")
+        local function id(n) return game.guid({ A = n, B = 0, C = 0, D = 0 }) end
+        opts.onBeforeRpc("Ore", 10, { source = id(799), destination = id(798), ticket = id(797),
+            slot = 0, beforeSource = 10, beforeDestination = 0 })
         collects = collects + 1
         return 10, "Ore"
     end
@@ -16765,6 +16778,12 @@ test("Expedition auto-claims in the background, verifies both inventories and re
             equal(records[false].second, camp.hex)
             equal(records[false].count, slots[1].Num)
             equal(records[false].baseline, h.world.stockByCamp[camp.hex].Ore or 0)
+            local proof = assert(records[false].move, "the expedition move must persist its original ticket")
+            assert(journal.validMoveEvidence(proof))
+            equal(proof.source, game.guid(sourceId.ID))
+            equal(proof.slot, 0)
+            equal(proof.beforeSource, reward.StackCount)
+            equal(proof.beforeDestination, h.world.stockByCamp[camp.hex].Ore or 0)
             assert(records[false].storageKey:find(game.guid(sourceId.ID), 1, true))
             equal(slots[1].SlotId.ContainerId, sourceId)
             if resultMode == "uncertain" then return end
@@ -16818,6 +16837,460 @@ test("Expedition auto-claims in the background, verifies both inventories and re
         assert(h.hasActiveText("远征奖励待核验"), "the pending transfer must be visible after reloading")
         equal(h.world.stockByCamp[camp.hex].Ore, 4)
         equal(reward.StackCount, 3)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+
+test("v1.0.1 external transfer queued on disk before acceptance, restores after reload and never repeats a sent ticket", function()
+    local wall = 1700059000
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50 } }, { name = "Beta", stock = { Ore = 1 } } },
+        fixedTime = function() return wall end,
+    })
+    local originalMove = game.move
+    local ok, err = xpcall(function()
+        local alpha, beta = h.world.camps[1], h.world.camps[2]
+        local function tick()
+            wall = wall + 25
+            h.advanceClock(25); h.fireLoop(); h.runAllDelays()
+        end
+        local function atStart()
+            h.pressKey("F10"); h.runAllDelays()
+        end
+        atStart()
+        local req = { sourceMod = "test_transport", idempotencyKey = "split-1",
+            sourceCamp = alpha.hex, destCamp = beta.hex, itemId = "Ore", amount = 10 }
+        local env = _G.PalIndustrialService.RequestTransfer(req)
+        assert(env.ok, env.error and env.error.code)
+        local id = env.data.transferRequestId
+        local _, _, onDisk = journal.read(h.ordersPath)
+        equal(onDisk.requests[id].status, "queued")
+        local calls = 0
+        game.move = function(_, _, action, before)
+            equal(action.amount, 10)
+            before(4, { source = game.guid({ A = 91, B = 0, C = 0, D = 0 }),
+                destination = game.guid({ A = 92, B = 0, C = 0, D = 0 }),
+                ticket = game.guid({ A = 93, B = 0, C = 0, D = 0 }), slot = 0,
+                beforeSource = 50, beforeDestination = 1 })
+            local orders, _, inFlight = journal.read(h.ordersPath)
+            equal(inFlight.requests[id].status, "moving")
+            equal(orders[false].transferRequestId, id)
+            assert(journal.validMoveEvidence(orders[false].move))
+            calls = calls + 1
+            return false, "delayed native result"
+        end
+        h.fireLoadMapPre()
+        atStart()
+        tick()
+        equal(calls, 1)
+        local orders, _, delayed = journal.read(h.ordersPath)
+        equal(delayed.requests[id].status, "unconfirmed")
+        equal(orders[false].manual, true)
+        h.fireLoadMapPre()
+        atStart()
+        tick()
+        equal(calls, 1)
+        local replay = _G.PalIndustrialService.RequestTransfer(req)
+        assert(replay.ok, replay.error and replay.error.code)
+        equal(replay.data.transferRequestId, id)
+        equal(replay.data.deduplicated, true)
+        equal(replay.data.status, "unconfirmed")
+    end, debug.traceback)
+    game.move = originalMove
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+
+test("v1.0.1 a missing result after a durable send does not overwrite the first hold with the next dispatch", function()
+    local h = newMainHarness({ camps = {
+        { name = "Alpha", stock = { Ore = 50 } }, { name = "Beta", stock = { Ore = 1 } },
+    } })
+    local original = game.move
+    local ok, err = xpcall(function()
+        h.pressKey("F10"); h.runAllDelays()
+        local api = _G.PalIndustrialService
+        local function request(key)
+            local res = api.RequestTransfer({ sourceMod = "test_nil_reply", sourceCamp = h.world.camps[1].hex,
+                destCamp = h.world.camps[2].hex, itemId = "Ore", amount = 2, idempotencyKey = key })
+            assert(res.ok, res.error and res.error.code)
+            return res.data.transferRequestId
+        end
+        local first, second = request("first"), request("second")
+        local calls = 0
+        game.move = function(_, _, _, before)
+            calls = calls + 1
+            local function guid(n) return game.guid({ A = n, B = 0, C = 0, D = 0 }) end
+            before(2, { source = guid(71), destination = guid(72), slot = 0, ticket = guid(73),
+                beforeSource = 50, beforeDestination = 1 })
+            return nil, "missing acknowledgement"
+        end
+        h.advanceClock(25); h.fireLoop(); h.runAllDelays()
+        equal(calls, 1)
+        local records, _, state = journal.read(h.ordersPath)
+        equal(records[false].transferRequestId, first)
+        equal(state.requests[first].status, "unconfirmed")
+        equal(state.requests[second].status, "queued")
+    end, debug.traceback)
+    game.move = original
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("v1.0.1 corrupt demand or reservation files block all production service mutations after profile bootstrap", function()
+    for _, stem in ipairs({ "demands", "reservations" }) do
+        local corruptPath
+        local h = newMainHarness({
+            camps = { { name = "Alpha", stock = { Ore = 50 } }, { name = "Beta", stock = {} } },
+            preSeed = function(paths)
+                corruptPath = paths.tempBase .. "\\" .. stem .. "-" .. paths.profile .. ".tsv"
+                local f = assert(io.open(corruptPath, "wb")); assert(f:write("corrupt\n")); assert(f:close())
+            end,
+        })
+        local ok, err = xpcall(function()
+            h.pressKey("F10"); h.runAllDelays()
+            local api = _G.PalIndustrialService
+            local denied = api.SubmitDemand({ sourceMod = "test_corruption", itemId = "Ore", quantity = 2 })
+            equal(denied.ok, false); equal(denied.error.code, "persistence_failed")
+            local transfer = api.RequestTransfer({ sourceMod = "test_corruption", sourceCamp = h.world.camps[1].hex,
+                destCamp = h.world.camps[2].hex, itemId = "Ore", amount = 1 })
+            equal(transfer.ok, false); equal(transfer.error.code, "persistence_failed")
+            h.advanceClock(25); h.fireLoop(); h.runAllDelays()
+            local f = assert(io.open(corruptPath, "rb")); equal(f:read("*a"), "corrupt\n"); f:close()
+        end, debug.traceback)
+        h.cleanup()
+        if not ok then error(err, 0) end
+    end
+end)
+
+
+test("v1.0.1 a verified partial transfer recovers after its demand write without repeating credit or the RPC", function()
+    local wall = 1700062000
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50 } }, { name = "Beta", stock = { Ore = 1 } } },
+        fixedTime = function() return wall end,
+    })
+    local originalMove, originalWrite = game.move, journal.write
+    local ok, err = xpcall(function()
+        local alpha, beta = h.world.camps[1].hex, h.world.camps[2].hex
+        local function open() h.pressKey("F10"); h.runAllDelays() end
+        local function tick() wall = wall + 25; h.advanceClock(25); h.fireLoop(); h.runAllDelays() end
+        open()
+        local api = _G.PalIndustrialService
+        local function demandFrom(src)
+            local result = api.SubmitDemand({ sourceMod = src, itemId = "Ore", quantity = 10,
+                mode = "batch", deliveryCamp = beta })
+            assert(result.ok, result.error and result.error.code)
+            return result.data.demandId
+        end
+        local other, linked = demandFrom("test_other"), demandFrom("test_linked")
+        local calls = 0
+        game.move = function(_, _, action, before)
+            local function guid(i) return game.guid({ A = i, B = 0, C = 0, D = 0 }) end
+            calls = calls + 1
+            equal(action.amount, calls == 1 and 10 or 6)
+            local qty = calls == 1 and 4 or 6
+            before(qty, { source = guid(91), destination = guid(92), ticket = guid(92 + calls),
+                slot = calls - 1, beforeSource = calls == 1 and 50 or 46, beforeDestination = calls == 1 and 1 or 5 })
+            return qty
+        end
+        local req = { sourceMod = "test_linked", sourceCamp = alpha, destCamp = beta,
+            itemId = "Ore", demandId = linked, amount = 10, idempotencyKey = "partial-proof" }
+        local result = api.RequestTransfer(req)
+        assert(result.ok, result.error and result.error.code)
+        local failed = false
+        journal.write = function(path, records, state)
+            local reqState = state and state.requests[result.data.transferRequestId]
+            if not failed and not records[false] and reqState and reqState.status == "partial" then
+                failed = true
+                return nil, "simulated interruption after demand receipt"
+            end
+            return originalWrite(path, records, state)
+        end
+        tick()
+        assert(failed, "need to observe the final write failure")
+        equal(calls, 1)
+        equal(api.GetDemandStatus(linked).data.demand.completedQty, 4)
+        equal(api.GetDemandStatus(other).data.demand.completedQty, 0)
+        local incomplete, _, saved = journal.read(h.ordersPath)
+        equal(incomplete[false].delivered, 4)
+        equal(saved.requests[result.data.transferRequestId].status, "moving")
+        h.fireLoadMapPre(); open(); tick()
+        api = _G.PalIndustrialService
+        local replay = api.RequestTransfer(req)
+        assert(replay.ok, replay.error and replay.error.code)
+        equal(replay.data.deduplicated, true)
+        equal(replay.data.status, "completed")
+        equal(replay.data.moved, 10)
+        equal(api.GetDemandStatus(linked).data.demand.completedQty, 10)
+        equal(api.GetDemandStatus(other).data.demand.completedQty, 0)
+        equal(calls, 2)
+        tick()
+        equal(calls, 2)
+    end, debug.traceback)
+    game.move, journal.write = originalMove, originalWrite
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+
+test("v1.0.1 observed production resumes after interrupted demand, reservation, or final journal write", function()
+    for _, boundary in ipairs({ "demand", "reservation", "journal" }) do
+        local station = game.guid({ A = 97, B = 0, C = 0, D = 0 })
+        local h = newMainHarness({ camps = { { name = "Alpha", stock = { Ore = 50 } } } })
+        local demand = require("industrial_demand")
+        local reservation = require("industrial_reservation")
+        local originalObserve, originalWrite, originalDemandWrite = journal.observe, journal.write, demand.write
+        local originalReservationWrite = reservation.write
+        local failed, observed, reservationPath = false, false, nil
+        local ok, err = xpcall(function()
+            local function open() h.pressKey("F10"); h.runAllDelays() end
+            local function tick() h.advanceClock(25); h.fireLoop(); h.runAllDelays() end
+            open()
+            local camp = h.world.camps[1].hex
+            local env = _G.PalIndustrialService.SubmitDemand({ sourceMod = "test_production", itemId = "Ore",
+                quantity = 4, mode = "batch", deliveryCamp = camp })
+            assert(env.ok, env.error and env.error.code)
+            local id = env.data.demandId
+            local function reserve(sourceMod)
+                local res = _G.PalIndustrialService.ReserveResources({ sourceMod = sourceMod, demandId = id,
+                    itemId = "Ore", campId = camp, quantity = 2 })
+                assert(res.ok, res.error and res.error.code)
+                return res.data.reservation.reservationId
+            end
+            local owned = reserve("test_production")
+            local unrelated = reserve("other_mod")
+            reservationPath = h.ordersPath:gsub("orders%-", "reservations-")
+            equal(assert(reservation.read(reservationPath)).byId[owned].reservedQty, 2)
+            assert(originalWrite(h.ordersPath, { Ore = { orderId = "P_proof", kind = "P", item = "Ore",
+                first = station, second = camp, count = 4, baseline = 50, storageKey = "", recipe = "test",
+                startedAt = 1700000000, demandIds = { id }, seen = true } }))
+            journal.observe = function(record, snapshot, now)
+                if record.orderId ~= "P_proof" then return originalObserve(record, snapshot, now) end
+                if not observed then
+                    observed, record.delivered = true, 4
+                    return "received", 0, 4
+                end
+                -- The historical change cannot be observed again once the world has reloaded.
+                return "unobservable", nil, 0
+            end
+            demand.write = function(...)
+                if boundary == "demand" and observed and not failed then
+                    failed = true
+                    return nil, "simulated demand write failure"
+                end
+                return originalDemandWrite(...)
+            end
+            reservation.write = function(...)
+                if boundary == "reservation" and observed and not failed then
+                    failed = true
+                    return nil, "simulated reservation write failure"
+                end
+                return originalReservationWrite(...)
+            end
+            journal.write = function(path, records, state)
+                if boundary == "journal" and observed and not failed and not records.P_proof then
+                    failed = true
+                    return nil, "simulated order retirement failure"
+                end
+                return originalWrite(path, records, state)
+            end
+            h.fireLoadMapPre(); open(); tick()
+            assert(failed, "need to reach the injected boundary " .. boundary)
+            local rows = assert(journal.read(h.ordersPath))
+            local pending = assert(rows.P_proof, "the proven delivery must remain recoverable")
+            equal(pending.delivered, 4)
+            equal(pending.pendingAllocation, 4)
+            h.fireLoadMapPre(); open(); tick()
+            local status = _G.PalIndustrialService.GetDemandStatus(id)
+            assert(status.ok, status.error and status.error.code)
+            equal(status.data.demand.completedQty, 4)
+            equal(assert(journal.read(h.ordersPath)).P_proof, nil)
+            local reservations = assert(reservation.read(reservationPath)).byId
+            equal(reservations[owned].status, "released")
+            equal(reservations[unrelated].reservedQty, 2)
+            tick()
+            equal(_G.PalIndustrialService.GetDemandStatus(id).data.demand.completedQty, 4)
+        end, debug.traceback)
+        journal.observe, journal.write, demand.write, reservation.write =
+            originalObserve, originalWrite, originalDemandWrite, originalReservationWrite
+        h.cleanup()
+        if not ok then error(err, 0) end
+    end
+end)
+test("v1.0.1 world unload rejects late service mutations and stale game-thread UI callbacks", function()
+    local h = newMainHarness({ camps = { { name = "Alpha", stock = { Ore = 50 } } } })
+    local originalExec = _G.ExecuteInGameThread
+    local ok, err = xpcall(function()
+        h.pressKey("F10"); h.runAllDelays()
+        assert(h.panel.isOpen())
+        local api, oldToken, late = _G.PalIndustrialService
+        oldToken = api.GetVersion().data.sessionToken
+        local event = require("industrial_events").TOPICS.SYSTEM_WORLD_UNLOADING
+        assert(api.SubscribeEvents(event, function()
+            late = api.SubmitDemand({ sourceMod = "test_unload", itemId = "Ore", quantity = 2 })
+        end).ok)
+        local delayedToggle
+        _G.ExecuteInGameThread = function(fn) delayedToggle = fn end
+        h.pressKey("F10")
+        _G.ExecuteInGameThread = originalExec
+        assert(delayedToggle, "old game-thread callback must be queued")
+        h.fireLoadMapPre()
+        assert(late and not late.ok, "an unloading listener cannot submit against the old world")
+        equal(late.error.code, "service_unavailable")
+        assert(api.GetVersion().data.sessionToken ~= oldToken)
+        delayedToggle(); h.runAllDelays()
+        equal(h.panel.isOpen(), false)
+        h.pressKey("F10"); h.runAllDelays()
+        assert(h.panel.isOpen(), "new callbacks still work after world transition")
+    end, debug.traceback)
+    _G.ExecuteInGameThread = originalExec
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("v1.0.1 restart removes an orphan production receipt before reusing a legacy order key", function()
+    local path, requestId
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50 } } },
+        preSeed = function(paths)
+            local demand = require("industrial_demand")
+            local store, camp = demand.newStore(), paths.world.camps[1].hex
+            local old = assert(demand.submit(store, { sourceMod = "test_orphan", itemId = "Ore", quantity = 4,
+                deliveryCamp = camp, mode = "batch" }, 1700000000))
+            requestId = old.demandId
+            assert(demand.allocateDelivery(store, "Ore", camp, 4, { old.demandId }, 1700000001, "prod:Ore:4"))
+            assert(demand.allocateDelivery(store, "Ore", camp, 1, {}, 1700000001, "move:leave"))
+            path = paths.tempBase .. "\\demands-" .. paths.profile .. ".tsv"
+            assert(demand.write(path, store))
+            assert(journal.write(paths.ordersPath, {}))
+        end,
+    })
+    local ok, err = xpcall(function()
+        h.pressKey("F10"); h.runAllDelays()
+        local store = assert(require("industrial_demand").read(path))
+        equal(store.byId[requestId].completedQty, 4)
+        equal(store.receipts["prod:Ore:4"], nil)
+        assert(store.receipts["move:leave"], "do not garbage collect another receipt class")
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("v1.0.1 profile read exceptions fail closed without rewriting the old journal", function()
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50 } } },
+        preSeed = function(paths) assert(journal.write(paths.ordersPath, {})) end,
+    })
+    local originalRead = journal.read
+    local ok, err = xpcall(function()
+        local function readBytes()
+            local f = assert(io.open(h.ordersPath, "rb")); local data = f:read("*a"); f:close(); return data
+        end
+        local before = readBytes()
+        journal.read = function(path)
+            if type(path) == "string" and path:find("orders-" .. h.profile .. ".tsv", 1, true) then
+                error("simulated interrupted file read after open")
+            end
+            return originalRead(path)
+        end
+        h.pressKey("F10"); h.runAllDelays()
+        local result = _G.PalIndustrialService.SubmitDemand({ sourceMod = "test_unreadable", itemId = "Ore", quantity = 2 })
+        equal(result.ok, false)
+        equal(result.error.code, "persistence_failed")
+        equal(readBytes(), before)
+    end, debug.traceback)
+    journal.read = originalRead
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("v1.0.1 manual review acknowledges only the explicitly selected order", function()
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50 } } },
+        preSeed = function(paths)
+            local camp = paths.world.camps[1].hex
+            local function record(id, item, key)
+                local station = game.guid({ A = key, B = 0, C = 0, D = 0 })
+                return { orderId = id, kind = "P", item = item, first = station, second = camp,
+                    count = 2, baseline = 0, storageKey = "", recipe = "test", manual = true }
+            end
+            assert(journal.write(paths.ordersPath, { A = record("A", "Ingot", 55), B = record("B", "Nail", 56) }))
+        end,
+    })
+    local ok, err = xpcall(function()
+        h.pressKey("F10"); h.runAllDelays()
+        h.clickButtonByText("点击核验接管"); h.runAllDelays()
+        assert(not h.findButtonByText("仅解锁（保持暂停）"), "multiple records require an explicit selection")
+        assert(h.findButtonByText("核对本笔"), "missing selectable review rows")
+        h.clickButtonByText("核对本笔"); h.runAllDelays()
+        h.clickButtonByText("仅解锁（保持暂停）"); h.runAllDelays()
+        local orders = assert(journal.read(h.ordersPath))
+        equal(orders.A, nil)
+        assert(orders.B and orders.B.manual, "second order must stay under review")
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+
+test("v1.0.1 reviewing an ended native order pauses only its batch before unlocking", function()
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50 } } },
+        preSeed = function(paths)
+            local camp = paths.world.camps[1].hex
+            assert(paths.goalMod.write(paths.goalsPath, {
+                { campId = camp, itemId = "Ingot", target = 4, enabled = true, batchCount = 4, baseStock = 0 },
+                { campId = camp, itemId = "Nail", target = 4, enabled = true, batchCount = 4, baseStock = 0 },
+            }))
+            assert(journal.write(paths.ordersPath, { Ingot = {
+                orderId = "Ingot", kind = "P", item = "Ingot", first = game.guid({ A = 97, B = 0, C = 0, D = 0 }),
+                second = camp, count = 4, baseline = 0, storageKey = "", recipe = "refine_ingot",
+                manual = true, reasonCode = "native_order_ended", demandIds = {},
+            } }))
+        end,
+    })
+    local ok, err = xpcall(function()
+        h.pressKey("F10"); h.runAllDelays()
+        h.clickButtonByText("点击核验接管"); h.runAllDelays()
+        h.clickButtonByText("仅解锁（保持暂停）"); h.runAllDelays()
+        local rows = assert(require("industrial_goal").read(h.goalsPath))
+        local byItem = {}
+        for _, g in ipairs(rows) do byItem[g.itemId] = g end
+        equal(byItem.Ingot.enabled, false)
+        equal(byItem.Nail.enabled, true)
+        equal(assert(journal.read(h.ordersPath)).Ingot, nil)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("v1.0.1 reservation TTL expires on the profile clock without inventory scans", function()
+    local wall, path, reservationId = 1700069000, nil, nil
+    local h = newMainHarness({
+        hookMode = true,
+        camps = { { name = "Alpha", stock = { Ore = 50 } } },
+        fixedTime = function() return wall end,
+        preSeed = function(paths)
+            local reservation = require("industrial_reservation")
+            local store, camp = reservation.newStore(), paths.world.camps[1].hex
+            local mockCamp = { id = camp, stock = { Ore = 50 } }
+            local r = assert(reservation.reserve(store, { stock = { Ore = 50 }, campById = { [camp] = mockCamp } },
+                { sourceMod = "ttl_test", campId = camp, itemId = "Ore", quantity = 2, ttlSec = 30 }, wall))
+            reservationId = r.reservationId
+            path = paths.tempBase .. "\\reservations-" .. paths.profile .. ".tsv"
+            assert(reservation.write(path, store, journal.replace))
+        end,
+    })
+    local ok, err = xpcall(function()
+        h.tickHud(3); h.runAllDelays()
+        equal(require("industrial_reservation").read(path).byId[reservationId].status, "active")
+        wall = wall + 35
+        h.tickHud(35); h.runAllDelays()
+        equal(require("industrial_reservation").read(path).byId[reservationId].status, "expired")
+        equal(h.stats.syncSnapshots, 0)
     end, debug.traceback)
     h.cleanup()
     if not ok then error(err, 0) end

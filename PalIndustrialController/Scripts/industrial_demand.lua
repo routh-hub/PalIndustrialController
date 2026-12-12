@@ -1,6 +1,7 @@
 local M = {}
 
 local util = require("industrial_util")
+local json = require("industrial_json")
 
 local okJournal, journal = pcall(require, "industrial_journal")
 if not okJournal or type(journal) ~= "table" then journal = nil end
@@ -8,11 +9,14 @@ if not okJournal or type(journal) ~= "table" then journal = nil end
 local okGoal, goalMod = pcall(require, "industrial_goal")
 if not okGoal or type(goalMod) ~= "table" then goalMod = nil end
 
-local HEADER = "PalIndustrialDemands\t1"
+local HEADER_V1 = "PalIndustrialDemands\t1"
+local HEADER = "PalIndustrialDemands\t2"
 local CORRUPT_MSG = "需求配置文件损坏"
 local MAX_QUANTITY = 1000000
 local MAX_TS = 999999999999
 local MAX_META_KEYS = 8
+local RECEIPT_JSON = { maxBytes = 2 * 1024 * 1024 }
+local EMPTY_META = "{}"
 
 local VALID_MODE = { batch = true, maintain = true }
 local VALID_STATUS = {
@@ -39,6 +43,11 @@ end
 local function makeGoalId(campId, itemId)
     if goalMod and type(goalMod.makeId) == "function" then return goalMod.makeId(campId, itemId) end
     return util.normalizeCampId(campId) .. ":" .. tostring(itemId)
+end
+
+local function playerDemandId(g)
+    if goalMod and goalMod.playerDemandId then return goalMod.playerDemandId(g) end
+    return "plr:" .. (g.id or makeGoalId(g.campId, g.itemId))
 end
 
 local function campStock(snapshot, campId, itemId)
@@ -77,7 +86,10 @@ local function sanitizeMeta(rawMeta)
         end
     end
     if #keys == 0 then return nil end
-    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    table.sort(keys, function(a, b)
+        if type(a) ~= type(b) then return type(a) < type(b) end
+        return a < b
+    end)
     local out = {}
     for i = 1, math.min(#keys, MAX_META_KEYS) do
         local k = keys[i]
@@ -89,6 +101,33 @@ local function sanitizeMeta(rawMeta)
         out[k] = v
     end
     return out
+end
+
+local function metaList(meta)
+    local rows = {}
+    for k, v in pairs(meta or {}) do rows[#rows + 1] = { k, v } end
+    table.sort(rows, function(a, b)
+        if type(a[1]) ~= type(b[1]) then return type(a[1]) < type(b[1]) end
+        return a[1] < b[1]
+    end)
+    return rows
+end
+
+local function decodeMeta(raw)
+    if type(raw) ~= "table" or #raw > MAX_META_KEYS then return nil, false end
+    local out = {}
+    for i, row in pairs(raw) do
+        if not util.parseStrictInt(i, 1, #raw) or type(row) ~= "table" or #row ~= 2 then return nil, false end
+        local k, v = row[1], row[2]
+        if not (isValidSafeStr(k, 64) or util.isFiniteNumber(k)) or out[k] ~= nil
+            or not (type(v) == "string" or type(v) == "boolean" or util.isFiniteNumber(v)) then return nil, false end
+        out[k] = v
+    end
+    return sanitizeMeta(out), true
+end
+
+local function encodeMeta(meta)
+    return meta and json.encode(metaList(meta)) or EMPTY_META
 end
 
 local function copyBlockReason(diag)
@@ -126,12 +165,51 @@ local function compareDemands(a, b)
 end
 
 local function ensureStore(store)
-    if type(store) ~= "table" then return nil end
+    if type(store) ~= "table" or store.loadError then return nil end
     store.byId = type(store.byId) == "table" and store.byId or {}
     store.idempotency = type(store.idempotency) == "table" and store.idempotency or {}
+    store.receipts = type(store.receipts) == "table" and store.receipts or {}
     if type(store.nextSeq) ~= "number" or store.nextSeq < 1 then store.nextSeq = 1 end
     if type(store.maxDemands) ~= "number" or store.maxDemands < 1 then store.maxDemands = 500 end
     return store
+end
+
+local function validReceiptId(id)
+    return isValidSafeStr(id, 192) and id ~= "-"
+end
+
+local function copyAllocations(allocations)
+    local out = {}
+    for i, alloc in ipairs(allocations) do
+        out[i] = {
+            demandId = alloc.demandId, sourceMod = alloc.sourceMod, owner = alloc.owner,
+            itemId = alloc.itemId, campId = alloc.campId, granted = alloc.granted,
+            completedQty = alloc.completedQty, quantity = alloc.quantity, completed = alloc.completed,
+        }
+    end
+    return out
+end
+
+local function decodeReceipt(raw)
+    local receipt = json.decode(raw, RECEIPT_JSON)
+    if type(receipt) ~= "table" or not isValidIdent(receipt.itemId, 96, "^[%w_%-]+$")
+        or not isValidIdent(receipt.campId, 64, "^[%w_%-%*]+$")
+        or not util.parseStrictInt(receipt.amount, 1, math.maxinteger)
+        or type(receipt.linkedKey) ~= "string" or type(receipt.allocations) ~= "table" then return nil end
+    local total, seen = 0, {}
+    for i, a in pairs(receipt.allocations) do
+        if not util.parseStrictInt(i, 1, #receipt.allocations) or type(a) ~= "table"
+            or not isValidIdent(a.demandId, 256, "^[%w_%-%.:%*]+$") or seen[a.demandId]
+            or not isValidIdent(a.sourceMod, 48, "^[%w_%-]+$") or not isValidSafeStr(a.owner, 64)
+            or a.itemId ~= receipt.itemId or a.campId ~= receipt.campId
+            or not util.parseStrictInt(a.quantity, 1, MAX_QUANTITY)
+            or not util.parseStrictInt(a.completedQty, 1, a.quantity)
+            or not util.parseStrictInt(a.granted, 1, a.completedQty)
+            or a.completed ~= (a.completedQty == a.quantity) then return nil end
+        total, seen[a.demandId] = total + a.granted, true
+    end
+    if total > receipt.amount then return nil end
+    return receipt
 end
 
 local function countLiveExternalDemands(store)
@@ -227,6 +305,28 @@ local function validateDemandFields(fields, isUpdate, base)
     return out, nil
 end
 
+local function originalRequest(v, meta)
+    return {
+        itemId = v.itemId, owner = v.owner, mode = v.mode, quantity = v.quantity,
+        priority = v.priority, deliveryCamp = v.deliveryCamp, deadlineAt = v.deadlineAt or false,
+        hysteresisPct = v.hysteresisPct, meta = meta,
+    }
+end
+
+local function matchesRequest(existing, submitted, raw)
+    local original = existing.requestSpec
+    if not original then
+        -- v1 retained the current demand, so only its immutable creation fields can be compared.
+        return existing.itemId == submitted.itemId and (raw.owner == nil or existing.owner == submitted.owner)
+            and (raw.mode == nil or existing.mode == submitted.mode)
+    end
+    if original.itemId ~= submitted.itemId or original.quantity ~= submitted.quantity then return false end
+    for _, field in ipairs({ "owner", "mode", "priority", "deliveryCamp", "deadlineAt", "hysteresisPct", "meta" }) do
+        if raw[field] ~= nil and original[field] ~= submitted[field] then return false end
+    end
+    return true
+end
+
 local function mutateDemand(store, demandId, now, fn)
     store = ensureStore(store)
     if not store then return nil, "invalid_store" end
@@ -246,22 +346,31 @@ end
 function M.newStore(opts)
     opts = type(opts) == "table" and opts or {}
     return {
-        byId = {}, idempotency = {}, nextSeq = 1, dirty = false,
+        byId = {}, idempotency = {}, receipts = {}, nextSeq = 1, dirty = false,
         maxDemands = util.parseStrictInt(opts.maxDemands, 1, 100000) or 500,
     }
 end
 
-function M.read(path)
+local function decodeLedger(lines)
     local store = M.newStore()
-    local lines, status = util.readTsvLines(path)
-    if status == "missing" then return store, nil end
-    if status ~= "ok" or not lines or lines[1] ~= HEADER then return M.newStore(), CORRUPT_MSG end
+    local v2, last = lines[1] == HEADER, #lines
+    if v2 then
+        if lines[last] ~= ("END\t" .. (last - 2)) then return nil end
+        last = last - 1
+    elseif lines[1] ~= HEADER_V1 then return nil end
 
-    for i = 2, #lines do
+    -- At most one decoded immutable fingerprint is reused. Row identity is
+    -- still checked against its own columns even when the bytes repeat.
+    local previousSpecRaw, previousSpec
+    for i = 2, last do
         local line = lines[i]
-        if line ~= "" then
-            local cols = util.splitTabs(line)
-            if #cols ~= 15 then return M.newStore(), CORRUPT_MSG end
+        local cols = util.splitTabs(line)
+        if v2 and #cols == 3 and cols[1] == "DELIVERY" then
+            local id, receipt = cols[2], decodeReceipt(cols[3])
+            if not validReceiptId(id) or store.receipts[id] or not receipt then return nil end
+            store.receipts[id] = receipt
+        elseif v2 or line ~= "" then
+            if #cols ~= (v2 and 18 or 15) then return nil end
             local demandId, sourceMod, owner, itemId = cols[1], cols[2], cols[3], cols[4]
             local quantity = util.parseStrictInt(cols[5], 1, MAX_QUANTITY)
             local mode, priority, deliveryCamp = cols[6], util.parseStrictInt(cols[7], -1, 2), cols[8]
@@ -272,6 +381,32 @@ function M.read(path)
             local createdAt = util.parseStrictInt(cols[13], 0, MAX_TS)
             local deadlineRaw = util.parseStrictInt(cols[14], 0, MAX_TS)
             local idemRaw = cols[15]
+            local updatedAt = not v2 and createdAt or util.parseStrictInt(cols[16], 0, MAX_TS)
+            local meta, metaOk, requestSpec
+            if v2 then
+                if cols[17] == EMPTY_META then metaOk = true
+                else meta, metaOk = decodeMeta(json.decode(cols[17])) end
+                local rawSpec = cols[18]
+                if rawSpec ~= "-" then
+                    if rawSpec == previousSpecRaw then
+                        requestSpec = previousSpec
+                    else
+                        requestSpec = json.decode(rawSpec)
+                        if type(requestSpec) ~= "table"
+                            or not util.parseStrictInt(requestSpec.quantity, 1, MAX_QUANTITY)
+                            or not util.parseStrictInt(requestSpec.priority, -1, 2)
+                            or not isValidIdent(requestSpec.deliveryCamp, 64, "^[%w_%-%*]+$")
+                            or (requestSpec.deadlineAt ~= false and not util.parseStrictInt(requestSpec.deadlineAt, 1, MAX_TS))
+                            or not util.parseStrictInt(requestSpec.hysteresisPct, 0, 50)
+                            or (requestSpec.meta ~= EMPTY_META and not select(2, decodeMeta(json.decode(requestSpec.meta)))) then
+                            return nil
+                        end
+                        previousSpecRaw, previousSpec = rawSpec, requestSpec
+                    end
+                    if idemRaw == "-" or requestSpec.itemId ~= itemId or requestSpec.owner ~= owner
+                        or requestSpec.mode ~= mode then return nil end
+                end
+            else metaOk = true end
 
             local valid = isValidIdent(demandId, 128, "^[%w_%-%.:]+$") and store.byId[demandId] == nil
                 and isValidIdent(sourceMod, 48, "^[%w_%-]+$") and isValidSafeStr(owner, 64)
@@ -280,28 +415,36 @@ function M.read(path)
                 and isValidIdent(deliveryCamp, 64, "^[%w_%-%*]+$")
                 and completedQty ~= nil and reservedQty ~= nil and hysteresisPct ~= nil
                 and VALID_STATUS[st] == true and createdAt ~= nil and deadlineRaw ~= nil
-                and isValidSafeStr(idemRaw, 128)
-            if not valid then return M.newStore(), CORRUPT_MSG end
+                and isValidSafeStr(idemRaw, 128) and updatedAt ~= nil and metaOk
+                and (mode ~= "batch" or completedQty <= quantity)
+            if not valid then return nil end
 
             local idempotencyKey = idemRaw ~= "-" and idemRaw or nil
+            local idemIndex = idempotencyKey and (sourceMod .. "|" .. idempotencyKey)
+            if idemIndex and store.idempotency[idemIndex] then return nil end
             store.byId[demandId] = {
                 demandId = demandId, sourceMod = sourceMod, owner = owner, itemId = itemId,
                 quantity = quantity, mode = mode, priority = priority,
                 deliveryCamp = util.normalizeCampId(deliveryCamp),
                 completedQty = completedQty, reservedQty = reservedQty, hysteresisPct = hysteresisPct,
-                baseStock = nil, status = st, createdAt = createdAt, updatedAt = createdAt,
+                baseStock = nil, status = st, createdAt = createdAt, updatedAt = updatedAt,
                 deadlineAt = deadlineRaw > 0 and deadlineRaw or nil,
-                blockReason = nil, idempotencyKey = idempotencyKey, meta = nil,
+                blockReason = nil, idempotencyKey = idempotencyKey, meta = meta, requestSpec = requestSpec,
+                metaRaw = v2 and cols[17] or nil, requestSpecRaw = requestSpec and cols[18] or nil,
             }
             -- Terminal rows preserve idempotency receipts and the sequence used to issue new IDs.
             local seqNum = tonumber(demandId:match("^dem_(%d+)_"))
             if seqNum and seqNum >= store.nextSeq then store.nextSeq = seqNum + 1 end
-            if idempotencyKey then store.idempotency[sourceMod .. "|" .. idempotencyKey] = demandId end
+            if idemIndex then store.idempotency[idemIndex] = demandId end
         end
     end
 
     store.dirty = false
     return store, nil
+end
+
+function M.read(path)
+    return util.loadLedger(path, M.newStore, decodeLedger, CORRUPT_MSG)
 end
 
 function M.write(path, store, replaceFn)
@@ -326,6 +469,8 @@ function M.write(path, store, replaceFn)
             or not camp:match("^[%w_%-%*]+$") or util.hasControlOrTab(idem) then
             return nil, "invalid_demand_record"
         end
+        local meta = d.metaRaw or encodeMeta(d.meta)
+        local requestSpec = d.requestSpecRaw or "-"
         lines[#lines + 1] = table.concat({
             d.demandId, d.sourceMod, owner, d.itemId,
             tostring(util.clampInt(d.quantity, 1, MAX_QUANTITY, 1)),
@@ -337,8 +482,15 @@ function M.write(path, store, replaceFn)
             VALID_STATUS[d.status] and d.status or "pending",
             tostring(util.clampInt(d.createdAt, 0, MAX_TS, 0)),
             tostring(d.deadlineAt and util.clampInt(d.deadlineAt, 1, MAX_TS, 0) or 0), idem,
+            tostring(util.clampInt(d.updatedAt, 0, MAX_TS, d.createdAt or 0)), meta, requestSpec,
         }, "\t")
     end
+    for _, id in ipairs(util.sortedKeys(store.receipts)) do
+        local encoded = json.encode(store.receipts[id], RECEIPT_JSON)
+        if not validReceiptId(id) or not encoded then return nil, "invalid_delivery_receipt" end
+        lines[#lines + 1] = table.concat({ "DELIVERY", id, encoded }, "\t")
+    end
+    lines[#lines + 1] = "END\t" .. (#lines - 1)
 
     local ok, err = replaceFile(path, lines, replaceFn)
     if ok then store.dirty = false end
@@ -354,7 +506,7 @@ function M.syncFromPlayerGoals(store, goalList, snapshot, now)
     for _, g in ipairs(goalList or {}) do
         if type(g) == "table" and type(g.itemId) == "string" and g.itemId ~= "" then
             local campId = util.normalizeCampId(g.campId)
-            local demandId = "plr:" .. (g.id or makeGoalId(campId, g.itemId))
+            local demandId = playerDemandId(g)
             seen[demandId] = true
 
             local existing = store.byId[demandId]
@@ -367,8 +519,12 @@ function M.syncFromPlayerGoals(store, goalList, snapshot, now)
             local completedQty = 0
             if isBatch then
                 if g.completed == true then completedQty = quantity
-                elseif existing and existing.mode == "batch" then
-                    completedQty = util.clampInt(existing.completedQty or 0, 0, quantity, 0)
+                else
+                    completedQty = util.clampInt(g.deliveredQty or 0, 0, quantity, 0)
+                    if existing and existing.mode == "batch" and existing.baseStock == baseStock
+                        and (g.batchId or existing.status ~= "completed") then
+                        completedQty = math.max(completedQty, util.clampInt(existing.completedQty, 0, quantity, 0))
+                    end
                 end
             end
             local status = g.enabled == false and "paused"
@@ -414,10 +570,14 @@ function M.submit(store, req, now)
     if not store then return nil, false, "invalid_store" end
     local v, err = validateDemandFields(req, false, nil)
     if not v then return nil, false, err end
+    local meta = sanitizeMeta(req.meta)
+    local metaRaw = encodeMeta(meta)
+    local spec = v.idempotencyKey and originalRequest(v, metaRaw)
 
     if v.idempotencyKey then
         local existingId = store.idempotency[v.sourceMod .. "|" .. v.idempotencyKey]
         if existingId and store.byId[existingId] then
+            if not matchesRequest(store.byId[existingId], spec, req) then return nil, false, "idempotency_conflict" end
             return copyDemand(store.byId[existingId]), true, nil
         end
     end
@@ -436,7 +596,8 @@ function M.submit(store, req, now)
         quantity = v.quantity, mode = v.mode, priority = v.priority, deliveryCamp = v.deliveryCamp,
         completedQty = 0, reservedQty = 0, hysteresisPct = v.hysteresisPct, baseStock = nil,
         status = "pending", createdAt = now, updatedAt = now, deadlineAt = v.deadlineAt,
-        blockReason = nil, idempotencyKey = v.idempotencyKey, meta = sanitizeMeta(req.meta),
+        blockReason = nil, idempotencyKey = v.idempotencyKey, meta = meta, requestSpec = spec,
+        metaRaw = metaRaw, requestSpecRaw = spec and assert(json.encode(spec)),
     }
     store.byId[demandId] = rec
     if v.idempotencyKey then store.idempotency[v.sourceMod .. "|" .. v.idempotencyKey] = demandId end
@@ -448,11 +609,17 @@ function M.update(store, demandId, changes, now)
     return mutateDemand(store, demandId, now, function(d)
         local v, err = validateDemandFields(changes, true, d)
         if not v then return false, err end
+        if d.mode == "batch" and (d.completedQty or 0) > 0 and v.deliveryCamp ~= d.deliveryCamp then
+            return false, "delivery_camp_has_progress"
+        end
         d.quantity, d.priority, d.deliveryCamp = v.quantity, v.priority, v.deliveryCamp
         d.deadlineAt, d.hysteresisPct, d.reservedQty = v.deadlineAt, v.hysteresisPct, v.reservedQty
-        if changes.meta ~= nil then d.meta = sanitizeMeta(changes.meta) end
+        if changes.meta ~= nil then
+            d.meta = sanitizeMeta(changes.meta)
+            d.metaRaw = encodeMeta(d.meta)
+        end
         if d.mode == "batch" and (d.completedQty or 0) >= d.quantity then
-            d.completedQty, d.status, d.blockReason = d.quantity, "completed", nil
+            d.completedQty, d.reservedQty, d.status, d.blockReason = d.quantity, 0, "completed", nil
         end
         return true, nil
     end)
@@ -528,8 +695,8 @@ function M.expireDeadlines(store, now)
     now = nowTs(now)
     local expired = {}
     for _, d in pairs(store.byId) do
-        if type(d) == "table" and ACTIVE_STATUS[d.status] and d.deadlineAt ~= nil and now >= d.deadlineAt then
-            d.status, d.blockReason, d.updatedAt = "expired", nil, now
+        if type(d) == "table" and not TERMINAL_STATUS[d.status] and d.deadlineAt ~= nil and now >= d.deadlineAt then
+            d.status, d.reservedQty, d.blockReason, d.updatedAt = "expired", 0, nil, now
             if d.sourceMod ~= "player" then store.dirty = true end
             expired[#expired + 1] = d
         end
@@ -543,7 +710,7 @@ end
 local function clonePlayerGoal(g)
     local campId = util.normalizeCampId(g.campId)
     local goalId = g.id or makeGoalId(campId, g.itemId)
-    local demandId = "plr:" .. goalId
+    local demandId = playerDemandId(g)
     return {
         id = goalId, campId = campId, itemId = g.itemId, target = g.target,
         enabled = g.enabled ~= false, priority = g.priority or 0,
@@ -596,7 +763,7 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
             local campId = util.normalizeCampId(g.campId)
             local goalId = g.id or makeGoalId(campId, g.itemId)
             playerGoalById[goalId] = g
-            local plrDemandId = "plr:" .. goalId
+            local plrDemandId = playerDemandId(g)
             if not seenPlayerDemand[plrDemandId] and store.byId[plrDemandId] == nil
                 and g.enabled ~= false and not (g.batchCount ~= nil and g.completed == true) then
                 local isBatch = g.batchCount ~= nil
@@ -604,7 +771,7 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
                     demandId = plrDemandId, sourceMod = "player", owner = "player",
                     itemId = g.itemId, quantity = isBatch and g.batchCount or g.target,
                     mode = isBatch and "batch" or "maintain", priority = g.priority or 0,
-                    deliveryCamp = campId, completedQty = 0, hysteresisPct = g.hysteresisPct or 0,
+                    deliveryCamp = campId, completedQty = g.deliveredQty or 0, hysteresisPct = g.hysteresisPct or 0,
                     baseStock = g.baseStock, status = "pending", deadlineAt = nil,
                 })
             end
@@ -668,12 +835,11 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
     return compiled, demandByGoalId
 end
 
-function M.allocateDelivery(store, itemId, campId, deltaDelivered, linkedDemandIds, now)
+function M.allocateDelivery(store, itemId, campId, deltaDelivered, linkedDemandIds, now, receiptId)
     store = ensureStore(store)
-    if not store or type(itemId) ~= "string" or itemId == "" then return {} end
-    local delta = tonumber(deltaDelivered)
-    local remaining = (util.isFiniteNumber(delta) and delta > 0) and math.floor(delta) or 0
-    if remaining <= 0 then return {} end
+    if not store then return nil, false, "invalid_store" end
+    local remaining = util.parseStrictInt(deltaDelivered, 1, math.maxinteger)
+    if not remaining or not isValidIdent(itemId, 96, "^[%w_%-]+$") then return {} end
 
     local normCamp = util.normalizeCampId(campId)
     now = nowTs(now)
@@ -685,47 +851,63 @@ function M.allocateDelivery(store, itemId, campId, deltaDelivered, linkedDemandI
             elseif v == true and type(k) == "string" then linkedSet[k] = true end
         end
     end
+    local linkedKey
+    if receiptId then
+        if not validReceiptId(receiptId) then return nil, false, "invalid_receipt_id" end
+        linkedKey = linkedDemandIds == nil and "*" or table.concat(util.sortedKeys(linkedSet), ",")
+        local receipt = store.receipts[receiptId]
+        if receipt then
+            if receipt.itemId ~= itemId or receipt.campId ~= normCamp or receipt.amount ~= remaining
+                or receipt.linkedKey ~= linkedKey then return nil, false, "receipt_conflict" end
+            return copyAllocations(receipt.allocations), true, nil
+        end
+    end
 
-    local pass1, pass2 = {}, {}
+    local eligible = {}
     for _, d in pairs(store.byId) do
         if type(d) == "table" and d.mode == "batch" and ACTIVE_STATUS[d.status]
             and d.itemId == itemId
-            and (d.deliveryCamp == normCamp or d.deliveryCamp == "*" or normCamp == "*")
+            and (d.deliveryCamp == normCamp or d.deliveryCamp == "*" or (normCamp == "*" and not receiptId))
+            and (d.deadlineAt == nil or now < d.deadlineAt)
+            and (linkedDemandIds == nil or linkedSet[d.demandId])
             and (d.quantity - (d.completedQty or 0)) > 0 then
-            local bucket = linkedSet[d.demandId] and pass1 or pass2
-            bucket[#bucket + 1] = d
+            eligible[#eligible + 1] = d
         end
     end
-    table.sort(pass1, compareDemands)
-    table.sort(pass2, compareDemands)
+    table.sort(eligible, compareDemands)
 
     local allocations = {}
-    local function processPass(list)
-        for i = 1, #list do
-            if remaining <= 0 then break end
-            local d = list[i]
-            local grant = math.min(remaining, math.max(0, d.quantity - (d.completedQty or 0)))
-            if grant > 0 then
-                d.completedQty, remaining, d.updatedAt = (d.completedQty or 0) + grant, remaining - grant, now
-                if d.completedQty >= d.quantity then
-                    d.completedQty, d.status, d.blockReason = d.quantity, "completed", nil
-                elseif d.status == "pending" then
-                    d.status = "running"
-                end
-                if d.sourceMod ~= "player" then store.dirty = true end
-                allocations[#allocations + 1] = {
-                    demandId = d.demandId, sourceMod = d.sourceMod, owner = d.owner,
-                    itemId = d.itemId, campId = normCamp, granted = grant,
-                    completedQty = d.completedQty, quantity = d.quantity,
-                    completed = (d.status == "completed"),
-                }
-            end
+    for _, d in ipairs(eligible) do
+        if remaining <= 0 then break end
+        local grant = math.min(remaining, d.quantity - (d.completedQty or 0))
+        d.completedQty, remaining, d.updatedAt = (d.completedQty or 0) + grant, remaining - grant, now
+        if d.completedQty >= d.quantity then
+            d.completedQty, d.reservedQty, d.status, d.blockReason = d.quantity, 0, "completed", nil
+        elseif d.status == "pending" then
+            d.status = "running"
         end
+        if d.sourceMod ~= "player" then store.dirty = true end
+        allocations[#allocations + 1] = {
+            demandId = d.demandId, sourceMod = d.sourceMod, owner = d.owner,
+            itemId = d.itemId, campId = normCamp, granted = grant,
+            completedQty = d.completedQty, quantity = d.quantity, completed = (d.status == "completed"),
+        }
+    end
+    if receiptId then
+        store.receipts[receiptId] = {
+            itemId = itemId, campId = normCamp, amount = tonumber(deltaDelivered),
+            linkedKey = linkedKey, allocations = copyAllocations(allocations),
+        }
+        store.dirty = true
     end
 
-    processPass(pass1)
-    if remaining > 0 then processPass(pass2) end
-    return allocations
+    return allocations, false, nil
+end
+
+-- The caller may remove a receipt once the authoritative journal no longer references it.
+function M.forgetReceipt(store, receiptId)
+    store = ensureStore(store)
+    if store and store.receipts[receiptId] then store.receipts[receiptId], store.dirty = nil, true end
 end
 
 return M

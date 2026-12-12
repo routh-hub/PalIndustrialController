@@ -1648,7 +1648,10 @@ local function drawGoalConsole(ui, data, en)
                 selectedText = prefix .. itemLabelStr
             end
             local selectedStatus = productionLabel(data.selectedStatus)
-            if selectedStatus then selectedText = selectedText .. " · " .. selectedStatus end
+            local shared = tonumber(data.selectedGuildShared) or 0
+            if shared > 0 then
+                selectedText = selectedText .. (en and " · Guild %d" or " · 公会箱%d"):format(shared)
+            elseif selectedStatus then selectedText = selectedText .. " · " .. selectedStatus end
         else
             selectedText = (data.itemLabel and data.itemLabel ~= "" and data.itemLabel) or (en and "Pick an item →" or "请搜索或点选右侧物品 →")
         end
@@ -1687,7 +1690,10 @@ local function drawGoalConsole(ui, data, en)
             else
                 chipLabel = ("✓ %s"):format(label)
             end
-            if selStatusText then chipLabel = chipLabel .. " · " .. selStatusText end
+            local shared = tonumber(data.selectedGuildShared) or 0
+            if shared > 0 then
+                chipLabel = chipLabel .. (en and " · Guild %d" or " · 公会箱%d"):format(shared)
+            elseif selStatusText then chipLabel = chipLabel .. " · " .. selStatusText end
         else
             chipLabel = cand.label or tostring(cand.id or "")
             if cand.stock ~= nil then
@@ -1946,6 +1952,11 @@ local function drawGoalConsole(ui, data, en)
                 local rankNum = tonumber(pal.rank)
                 if rankNum and rankNum > 0 and not sLbl:find("Lv%.", 1) then
                     sLbl = sLbl .. "Lv." .. tostring(math.floor(rankNum))
+                    if pal.rankSource == "base" then sLbl = sLbl .. (en and " (base)" or "（基础）") end
+                elseif pal.rankSource == "none" then
+                    sLbl = sLbl .. (en and " (none)" or "（无）")
+                elseif pal.rankUnknown then
+                    sLbl = sLbl .. (en and " (unread)" or "（未读取）")
                 end
                 targetParts[#targetParts + 1] = sLbl
             end
@@ -2097,7 +2108,16 @@ local function drawReviewModal(ui, modal, en)
 
             -- Line 3: checkHint
             if entry.checkHint and entry.checkHint ~= "" then
-                ui.text(380, iy + 53, 962, 18, tostring(entry.checkHint), 12, palette.muted)
+                ui.text(380, iy + 53, 850, 18, tostring(entry.checkHint), 12, palette.muted)
+            end
+            if entry.readOnly then
+                ui.text(1240, iy + 52, 102, 18, en and "Retained" or "保留记录", 12, palette.warning)
+            elseif entry.orderId and #items > 1 then
+                local selected = modal.selectedId == entry.orderId
+                ui.button(1238, iy + 46, 108, 24, selected and palette.buttonGood or palette.button,
+                    { action = "selectReviewOrder", orderId = entry.orderId },
+                    selected and (en and "Selected" or "已选") or (en and "Review This" or "核对本笔"),
+                    12, palette.text, selected and palette.good or palette.border)
             end
         end
         if #items > 4 then
@@ -2115,9 +2135,9 @@ local function drawReviewModal(ui, modal, en)
 
     -- Bottom action bar
     if canAck then
-        ui.button(364, 720, 360, 44, palette.buttonGood, { action = "acknowledgeAndResume" },
+        ui.button(364, 720, 360, 44, palette.buttonGood, { action = "acknowledgeAndResume", orderId = modal.selectedId },
             i18n.t(lang, "review_ack_resume_btn"), en and 14 or 15, palette.text, palette.good)
-        ui.button(738, 720, 260, 44, palette.button, { action = "acknowledge" },
+        ui.button(738, 720, 260, 44, palette.button, { action = "acknowledge", orderId = modal.selectedId },
             i18n.t(lang, "review_ack_pause_btn"), en and 13 or 14, palette.text, palette.border)
     elseif modal.needsPause == true then
         ui.button(364, 720, 300, 44, palette.buttonWarn, { action = "automation" },

@@ -372,18 +372,33 @@ function M.newSelfHealState()
     }
 end
 
+local function setOldestStall(index, diag)
+    local current = index[diag.item]
+    if current == nil or diag.since < current.since or (diag.since == current.since
+        and (diag.station < current.station or (diag.station == current.station and diag.orderKey < current.orderKey))) then
+        index[diag.item] = diag
+    end
+end
+
 function M.updateOrderStalls(deps, nextSnapshot)
     deps = type(deps) == "table" and deps or {}
     local goalRuntime = deps.goalRuntime
     if type(goalRuntime) ~= "table" then return end
     goalRuntime.stallDiagnostics = goalRuntime.stallDiagnostics or {}
+    goalRuntime.stallDiagnosticsByCamp = goalRuntime.stallDiagnosticsByCamp or {}
+    goalRuntime.stallDiagnosticsByOrder = goalRuntime.stallDiagnosticsByOrder or {}
+    local stalledByItem = goalRuntime.stallDiagnostics
+    local stalledByCamp = goalRuntime.stallDiagnosticsByCamp
+    local stalledByOrder = goalRuntime.stallDiagnosticsByOrder
+    clearTableInPlace(stalledByItem)
+    clearTableInPlace(stalledByCamp)
+    clearTableInPlace(stalledByOrder)
     local orderProgressTrack = deps.orderProgressTrack
     local p2 = deps.p2
     local automationActive = resolveBool(deps.isAutomationActive)
 
     if not automationActive or not nextSnapshot or nextSnapshot.incomplete then
         clearTableInPlace(orderProgressTrack)
-        clearTableInPlace(goalRuntime.stallDiagnostics)
         if type(p2) == "table" then
             clearTableInPlace(p2.stallLogged)
         end
@@ -404,8 +419,6 @@ function M.updateOrderStalls(deps, nextSnapshot)
 
     local now = nextSnapshot.at or os.time()
     local activeTrackKeys = {}
-    local stalledByItem = {}
-    local stalledSinceByItem = {}
     local activeStallEpisodes = {}
     for _, rec in pairs(deliveries) do
         if type(rec) == "table" and rec.kind == "P" and not rec.manual and rec.item and rec.first then
@@ -430,15 +443,17 @@ function M.updateOrderStalls(deps, nextSnapshot)
                         item = rec.item,
                         camp = st.camp,
                         station = st.id,
+                        orderKey = trackKey,
+                        orderId = rec.orderId,
+                        since = prev.since,
                         suitability = waitingForPickup and 12 or st.workSuitability,
                         severity = "error",
                     }
-                    local prevSince = stalledSinceByItem[rec.item]
-                    if prevSince == nil or prev.since < prevSince
-                        or (prev.since == prevSince and tostring(st.id) < tostring(stalledByItem[rec.item].station)) then
-                        stalledByItem[rec.item] = diag
-                        stalledSinceByItem[rec.item] = prev.since
-                    end
+                    stalledByOrder[trackKey] = diag
+                    local campStalls = stalledByCamp[st.camp] or {}
+                    stalledByCamp[st.camp] = campStalls
+                    setOldestStall(campStalls, diag)
+                    setOldestStall(stalledByItem, diag)
                     local epKey = tostring(st.id) .. "|" .. tostring(rec.recipe)
                     activeStallEpisodes[epKey] = true
                     if stallLogged and not stallLogged[epKey] then
@@ -454,12 +469,6 @@ function M.updateOrderStalls(deps, nextSnapshot)
 
     for trackKey in pairs(orderProgressTrack) do
         if not activeTrackKeys[trackKey] then orderProgressTrack[trackKey] = nil end
-    end
-    for item, diag in pairs(stalledByItem) do
-        goalRuntime.stallDiagnostics[item] = diag
-    end
-    for item in pairs(goalRuntime.stallDiagnostics) do
-        if not stalledByItem[item] then goalRuntime.stallDiagnostics[item] = nil end
     end
     if stallLogged then
         for epKey in pairs(stallLogged) do
@@ -558,13 +567,15 @@ function M.runSelfHealing(deps, context, nextSnapshot)
 
     -- (a) 90s Stall Recovery: release stalled MOD-managed worker, exclude for 180s, and force redispatch
     local activeStallStations = {}
-    local stallItems = {}
-    for item in pairs((goalRuntime and goalRuntime.stallDiagnostics) or {}) do
-        stallItems[#stallItems + 1] = item
+    local stalls = (goalRuntime and (goalRuntime.stallDiagnosticsByOrder or goalRuntime.stallDiagnostics)) or {}
+    local stallKeys = {}
+    for key in pairs(stalls) do
+        stallKeys[#stallKeys + 1] = key
     end
-    table.sort(stallItems)
-    for _, item in ipairs(stallItems) do
-        local stall = goalRuntime.stallDiagnostics[item]
+    table.sort(stallKeys)
+    for _, key in ipairs(stallKeys) do
+        local stall = stalls[key]
+        local item = stall.item or key
         local stId = stall and stall.station
         if stall and stall.code == "stall" and stId then
             local st = nextSnapshot.stationIds and nextSnapshot.stationIds[stId]

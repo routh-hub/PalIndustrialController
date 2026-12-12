@@ -713,7 +713,7 @@ local function readGuidFields(v) return v.A, v.B, v.C, v.D end
 local function getElemGetter(elem) return elem.get end
 local function callToString(v) return v:ToString() end
 local function callGetSuitRank(indiv, s)
-    return indiv.GetWorkSuitabilityRankWithCharacterRank and indiv:GetWorkSuitabilityRankWithCharacterRank(s) or 0
+    if indiv.GetWorkSuitabilityRankWithCharacterRank then return indiv:GetWorkSuitabilityRankWithCharacterRank(s) end
 end
 local function callGetCraftSpeed(indiv, s)
     return indiv.GetCraftSpeed_withBuff_WorkSuitability and indiv:GetCraftSpeed_withBuff_WorkSuitability(s) or 0
@@ -812,6 +812,58 @@ local function readWorkIdHex(work)
     return wk or guidHex(work.ID)
 end
 
+local function readManagedAssignment(context, instKey, entry)
+    local stationId = entry.stationId
+    if type(stationId) ~= "string" or #stationId ~= 32 or not stationId:match("^%x+$")
+        or not entry.campKey or guidHex(entry.campGuid) ~= entry.campKey
+        or not entry.workId or guidHex(entry.workGuid) ~= entry.workId
+        or not instKey or not entry.palIdTable or guidHex(entry.palIdTable.InstanceId) ~= instKey
+        or not isValid(context.mapManager) then return "unknown" end
+
+    local model = context.mapManager:FindConcreteModel({
+        A = tonumber(stationId:sub(1, 8), 16), B = tonumber(stationId:sub(9, 16), 16),
+        C = tonumber(stationId:sub(17, 24), 16), D = tonumber(stationId:sub(25, 32), 16),
+    })
+    if not isValid(model) or model.bDisposed then return "unknown" end
+    local modelId = guidHex(model:GetInstanceId())
+    local campId = guidHex(model:GetBaseCampIdBelongTo())
+    if not modelId or not campId then return "unknown" end
+    if modelId ~= stationId or campId ~= entry.campKey then return "changed" end
+
+    local workee = model:GetWorkeeModule()
+    local work = isValid(workee) and workee:GetWork()
+    if not isValid(work) then return "unknown" end
+    local workId = readWorkIdHex(work)
+    if not workId then return "unknown" end
+    if workId ~= entry.workId then return "changed" end
+    local rep = work.AssignRepInfoArray
+    local items = rep and rep.Items
+    if not items or #items > 16 then return "unknown" end
+    for i = 1, #items do
+        local item = unwrapParam(items[i])
+        local wa = item and item.WorkAssign
+        if not isValid(wa) then return "unknown" end
+        local assigned = wa:IsAssigned()
+        if type(assigned) ~= "boolean" then return "unknown" end
+        if assigned then
+            local fixed = wa:IsFixed()
+            if type(fixed) ~= "boolean" then return "unknown" end
+            if fixed then
+                local pal = wa:GetAssignedIndividualId()
+                local livePalId = pal and guidHex(pal.InstanceId)
+                if not livePalId then return "unknown" end
+                if livePalId == instKey then return "fixed" end
+            end
+        end
+    end
+    return "absent"
+end
+
+function M.readManagedAssignment(context, instKey, entry)
+    local ok, state = pcall(readManagedAssignment, context, instKey, entry)
+    return ok and state or "unknown"
+end
+
 local function scanOneWorkAssignItem(items, i, work, idState, fixedByPal)
     local elem = unwrapParam(items[i])
     local wa = elem and elem.WorkAssign
@@ -898,6 +950,46 @@ local function readIsNocturnal(indiv)
         or (indiv.IsNightOwl and indiv:IsNightOwl() == true)
 end
 
+local function normalizedSuitRank(value)
+    if not isFiniteNumber(value) or value < 0 or value ~= math.floor(value) then return nil end
+    return math.min(10, value)
+end
+
+function M.readWorkRanks(indiv, assignedSuit)
+    local ranks, known, base, bulk = {}, {}, {}, nil
+    local function readBulk()
+        if bulk then return bulk end
+        bulk = {}
+        local ok, native = pcall(function() return indiv:GetWorkSuitabilityRanksWithCharacterRank() end)
+        if not ok or not native then return bulk end
+        local function add(k, v)
+            local suit, rank = unwrapParam(k), normalizedSuitRank(unwrapParam(v))
+            if type(suit) == "number" and suit >= 1 and suit <= 13 and rank ~= nil then bulk[suit] = rank end
+        end
+        local iterated = pcall(function() native:ForEach(add) end)
+        if not iterated and type(native) == "table" then
+            for k, v in pairs(native) do add(k, v) end
+        end
+        return bulk
+    end
+    for suit = 1, 13 do
+        local ok, raw = pcall(callGetSuitRank, indiv, suit)
+        local rank = ok and normalizedSuitRank(raw) or nil
+        if rank == nil or (rank == 0 and suit == assignedSuit) then
+            rank = readBulk()[suit] or rank
+        end
+        if rank ~= nil then
+            known[suit] = true
+            if rank > 0 then ranks[suit] = rank end
+        else
+            local okBase, rawBase = pcall(function() return indiv:GetWorkSuitabilityRank(suit) end)
+            local baseRank = okBase and normalizedSuitRank(rawBase) or nil
+            if baseRank and baseRank > 0 then base[suit] = baseRank end
+        end
+    end
+    return ranks, known, base
+end
+
 local function scanOneWorker(indiv, campByContainerId, campById, fixedByPal, acc)
     if not isValid(indiv) then return end
     local save = indiv.SaveParameter
@@ -935,20 +1027,17 @@ local function scanOneWorker(indiv, campByContainerId, campById, fixedByPal, acc
     local okNick, nick = pcall(readNickName, save)
     if not okNick then nick = nil end
 
-    local suitabilities, craftSpeeds = {}, {}
-    for s = 1, 13 do
-        local okRank, rank = pcall(callGetSuitRank, indiv, s)
-        if okRank and isFiniteNumber(rank) then
-            local r = math.floor(rank)
-            if r >= 1 then
-                if r > 10 then r = 10 end
-                suitabilities[s] = r
-                local okSpd, spd = pcall(callGetCraftSpeed, indiv, s)
-                if okSpd and isFiniteNumber(spd) then
-                    craftSpeeds[s] = math.max(0, math.min(100000, spd))
-                end
-            end
-        end
+    local currentSuitability = 0
+    local okSuit, rawSuit = pcall(readPalField, indiv, save, "GetCurrentWorkSuitability", "CurrentWorkSuitability")
+    if okSuit and isFiniteNumber(rawSuit) then
+        local iv = math.floor(rawSuit)
+        if iv == rawSuit and iv >= 0 and iv <= 13 then currentSuitability = iv end
+    end
+    local suitabilities, suitabilityKnown, baseSuitabilities = M.readWorkRanks(indiv, currentSuitability)
+    local craftSpeeds = {}
+    for suit in pairs(suitabilities) do
+        local okSpd, spd = pcall(callGetCraftSpeed, indiv, suit)
+        if okSpd and isFiniteNumber(spd) then craftSpeeds[suit] = math.max(0, math.min(100000, spd)) end
     end
 
     local passives, disabled = {}, {}
@@ -973,13 +1062,6 @@ local function scanOneWorker(indiv, campByContainerId, campById, fixedByPal, acc
     local okNoc, rawNoc = pcall(readIsNocturnal, indiv)
     local nocturnal = okNoc and rawNoc == true
 
-    local currentSuitability = 0
-    local okSuit, rawSuit = pcall(readPalField, indiv, save, "GetCurrentWorkSuitability", "CurrentWorkSuitability")
-    if okSuit and isFiniteNumber(rawSuit) then
-        local iv = math.floor(rawSuit)
-        if iv == rawSuit and iv >= 0 and iv <= 13 then currentSuitability = iv end
-    end
-
     local fixedEntry = fixedByPal[instKey]
     local pal = {
         instKey = instKey,
@@ -989,6 +1071,8 @@ local function scanOneWorker(indiv, campByContainerId, campById, fixedByPal, acc
         name = nick or characterId,
         hasCustomNick = (nick ~= nil),
         suitabilities = suitabilities,
+        suitabilityKnown = suitabilityKnown,
+        baseSuitabilities = baseSuitabilities,
         craftSpeeds = craftSpeeds,
         passives = passives,
         disabled = disabled,

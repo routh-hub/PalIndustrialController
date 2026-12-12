@@ -20,7 +20,7 @@ local isFiniteNumber, normalizeCampId = util.isFiniteNumber, util.normalizeCampI
 local M = {}
 
 M.API_VERSION = "1.0.0"
-M.MOD_VERSION = "1.0.0"
+M.MOD_VERSION = "1.0.1"
 M.PROTOCOL = "json-modref-v1"
 M.RPC_SLOTS = 16
 M.MAX_RPC_PER_TICK = 8
@@ -29,6 +29,7 @@ M.MAX_RPC_BYTES = 65536
 local MAX_INVENTORY_SUMMARY_BYTES = 32768
 local MAX_RPC_DEDUP_ENTRIES = 128
 local MAX_TRANSFER_IDEM_ENTRIES = 256
+local MAX_MUTATION_ENTRIES = 128
 local MAX_TRANSFER_AMOUNT = 1000000
 
 local RPC_ENCODE_OPTS = { sortKeys = true, maxBytes = M.MAX_RPC_BYTES }
@@ -173,12 +174,18 @@ local function resolveSafetyFloors(svc, snap)
     return hasAny and { global = globalFloors, byCamp = byCamp } or nil
 end
 
-local function notifyCallback(svc, depKey, record, op)
+local function persistenceError()
+    return errResponse("persistence_failed", "mutation result not confirmed on disk; reopen the world before retrying")
+end
+
+local function persistMutation(svc, depKey, record, op)
     local fn = svc.deps[depKey]
-    if type(fn) == "function" then
-        local ok, err = pcall(fn, record, op)
-        if not ok then safeLog(svc, depKey .. " error: " .. tostring(err)) end
-    end
+    if type(fn) ~= "function" then return true end
+    local ok, saved, reason = pcall(fn, record, op)
+    if ok and saved == true then return true end
+    svc.persistenceFailed = true
+    safeLog(svc, depKey .. " save failed: " .. tostring(ok and reason or saved))
+    return false
 end
 
 local function emitEvent(svc, topic, payload, opts)
@@ -312,18 +319,29 @@ local function collectItemKeys(snap, camps, campScope, rStore)
     return util.sortedKeys(itemSet)
 end
 
-local function releaseDemandReservations(svc, demandId, now)
-    local released = reservationMod.releaseByDemand(getReservationStore(svc), demandId, now)
-    if type(released) ~= "table" then return 0 end
-    for i = 1, #released do
-        local res = released[i]
-        emitForRecord(svc, eventsMod.TOPICS.RESERVATION_RELEASED, res, now)
-        notifyCallback(svc, "onReservationMutated", res, "release")
+local function hasDemandInFlight(svc, id)
+    for _, order in pairs(resolveDep(svc.deps, "getDeliveries", nil, {}) or {}) do
+        if type(order) == "table" then
+            if order.demandId == id then return true end
+            for _, linked in ipairs(order.demandIds or {}) do
+                if linked == id then return true end
+            end
+        end
     end
-    return #released
+    for _, transfer in pairs(resolveDep(svc.deps, "getTransferRequests", nil, svc.pendingTransfers) or {}) do
+        if type(transfer) == "table" and transfer.demandId == id
+            and (transfer.status == "queued" or transfer.status == "partial" or transfer.status == "moving" or transfer.status == "unconfirmed") then return true end
+    end
+    local reservations = getReservationStore(svc)
+    local d = getDemandStore(svc).byId[id]
+    for key in pairs(reservations.inFlight or {}) do
+        local rec = reservations.byId and reservations.byId[key]
+        if rec and rec.demandId == id and d and rec.sourceMod == d.sourceMod then return true end
+    end
+    return false
 end
 
-local function mutateExternalDemand(svc, rawId, opName, opFn)
+local function mutateExternalDemand(svc, rawId, opName, opFn, changes)
     local demandId = extractStringField(rawId, "demandId")
     if type(demandId) ~= "string" or demandId == "" then
         return errResponse("invalid_argument", "demandId must be a non-empty string")
@@ -333,26 +351,37 @@ local function mutateExternalDemand(svc, rawId, opName, opFn)
     if type(existing) == "table" and existing.sourceMod == "player" then
         return errResponse("forbidden_player_demand", "external service cannot mutate player-owned demands")
     end
+    local source = type(rawId) == "table" and rawId.sourceMod or nil
+    if existing and source ~= nil and source ~= existing.sourceMod then
+        return errResponse("forbidden_demand", "demand belongs to another source")
+    end
+    local redirect = existing and changes and changes.deliveryCamp ~= nil
+        and normalizeCampId(changes.deliveryCamp) ~= existing.deliveryCamp
+    if existing and (redirect or opName == "cancel" or opName == "pause") and hasDemandInFlight(svc, demandId) then
+        return errResponse("demand_in_flight", "wait for the linked shipment or order before changing this demand")
+    end
     local now = getNow(svc)
     local demand, errCode = opFn(store, demandId, now)
     if not demand then
         return errResponse(errCode or (opName .. "_failed"), "failed to " .. opName .. " demand: " .. tostring(errCode or "unknown"))
     end
 
-    local releasedCount
+    local released = {}
+    if redirect or opName == "cancel" or (opName == "update" and demand.status == "completed") then
+        released = reservationMod.releaseByDemand(getReservationStore(svc), demandId, now, demand.sourceMod) or {}
+    end
+    if not persistMutation(svc, "onDemandMutated", demand, opName)
+        or (#released > 0 and not persistMutation(svc, "onReservationMutated", released[1], "release")) then
+        return persistenceError()
+    end
+    for _, res in ipairs(released) do emitForRecord(svc, eventsMod.TOPICS.RESERVATION_RELEASED, res, now) end
     if opName == "cancel" then
-        releasedCount = releaseDemandReservations(svc, demandId, now)
         emitForRecord(svc, eventsMod.TOPICS.DEMAND_CANCELLED, demand, now)
     else
         emitForRecord(svc, eventsMod.TOPICS.DEMAND_UPDATED, demand, now)
-        if opName == "update" and demand.status == "completed" then
-            local n = releaseDemandReservations(svc, demandId, now)
-            if n > 0 then releasedCount = n end
-            emitForRecord(svc, eventsMod.TOPICS.DEMAND_COMPLETED, demand, now)
-        end
+        if opName == "update" and demand.status == "completed" then emitForRecord(svc, eventsMod.TOPICS.DEMAND_COMPLETED, demand, now) end
     end
-    notifyCallback(svc, "onDemandMutated", demand, opName)
-    return okResponse({ demand = demand, releasedReservations = releasedCount })
+    return okResponse({ demand = demand, releasedReservations = (opName == "cancel" or #released > 0) and #released or nil })
 end
 
 -- ============================================================================
@@ -400,8 +429,8 @@ function impl.SubmitDemand(svc, request)
         return errResponse(errCode or "invalid_argument", "failed to submit demand: " .. tostring(errCode or "unknown"))
     end
     if not deduplicated then
+        if not persistMutation(svc, "onDemandMutated", demand, "submit") then return persistenceError() end
         emitForRecord(svc, eventsMod.TOPICS.DEMAND_CREATED, demand, now)
-        notifyCallback(svc, "onDemandMutated", demand, "submit")
     end
     return okResponse({
         demandId = demand.demandId, status = demand.status,
@@ -426,16 +455,52 @@ function impl.UpdateDemand(svc, arg1, arg2)
     if type(changes) ~= "table" then
         return errResponse("invalid_argument", "changes must be a table")
     end
-    return mutateExternalDemand(svc, demandId, "update", function(store, id, now)
+    return mutateExternalDemand(svc, arg1, "update", function(store, id, now)
         return demandMod.update(store, id, changes, now)
-    end)
+    end, changes)
 end
 
 function impl.CancelDemand(svc, arg1) return mutateExternalDemand(svc, arg1, "cancel", demandMod.cancel) end
 function impl.PauseDemand(svc, arg1) return mutateExternalDemand(svc, arg1, "pause", demandMod.pause) end
 function impl.ResumeDemand(svc, arg1) return mutateExternalDemand(svc, arg1, "resume", demandMod.resume) end
 
+local function eachServiceTransfer(svc)
+    local records = resolveDep(svc.deps, "getTransferRequests", nil, svc.pendingTransfers)
+    return pairs(type(records) == "table" and records or {})
+end
+
+local function transferStatus(rec)
+    return { transferRequestId = rec.transferRequestId, status = rec.status, moved = rec.moved or 0 }
+end
+
 function impl.GetDemandStatus(svc, arg1)
+    if type(arg1) == "table" and arg1.transferRequestId ~= nil then
+        local id = extractStringField(arg1, "transferRequestId")
+        if not id or id == "" or #id > 96 then return errResponse("invalid_argument", "invalid transferRequestId") end
+        for _, rec in eachServiceTransfer(svc) do
+            if type(rec) == "table" and rec.transferRequestId == id then
+                if rec.sourceMod ~= arg1.sourceMod then
+                    return errResponse("forbidden_transfer", "transfer belongs to another source")
+                end
+                return okResponse({ transfer = transferStatus(rec) })
+            end
+        end
+        return errResponse("transfer_not_found", "transfer result is unavailable")
+    end
+    if type(arg1) == "table" and arg1.mutationId ~= nil then
+        local id = arg1.mutationId
+        if type(id) ~= "string" or not id:match("^mut_%d+$") or #id > 28 then
+            return errResponse("invalid_argument", "invalid mutationId")
+        end
+        local stored = svc.mutationResults[id]
+        if stored then return okResponse({ mutationId = id, status = "completed", response = json.decode(stored, RPC_DECODE_OPTS) }) end
+        for _, entry in ipairs(svc.pendingMutations) do
+            if entry.mutationId == id then
+                return okResponse({ mutationId = id, status = "queued", method = entry.method })
+            end
+        end
+        return errResponse("mutation_not_found", "mutation result is unavailable in this session")
+    end
     local store = getDemandStore(svc)
     if type(arg1) == "string" or (type(arg1) == "table" and arg1.demandId ~= nil) then
         local demandId = type(arg1) == "string" and arg1 or arg1.demandId
@@ -467,6 +532,41 @@ function impl.GetInventory(svc, scope)
     local incomplete = (type(snap) ~= "table") or (snap.incomplete == true)
     local camps = campListFromSnapshot(snap)
     local stockCtx = reservationMod.buildStockContext(rStore, snap, safetyFloors)
+    local gathererGlobal, gathererByCamp = {}, {}
+    local function addOutput(row, id, amount)
+        if type(id) ~= "string" or not isFiniteNumber(amount) or amount <= 0 then return end
+        local bin = gathererByCamp[row.camp]
+        if not bin then bin = {}; gathererByCamp[row.camp] = bin end
+        bin[id] = (bin[id] or 0) + amount
+        gathererGlobal[id] = (gathererGlobal[id] or 0) + amount
+    end
+    for _, row in ipairs(type(snap) == "table" and snap.gatherers or {}) do
+        if type(row) == "table" and type(row.camp) == "string" and row.outputKnown ~= false then
+            if type(row.outputStock) == "table" then
+                for id, amount in pairs(row.outputStock) do addOutput(row, id, amount) end
+            else
+                addOutput(row, row.outputItem, row.outputCount)
+            end
+        end
+    end
+    local function inventoryRow(itemId, campId)
+        local row = reservationMod.getStockBreakdown(rStore, snap, itemId, campId, safetyFloors, stockCtx)
+        row.known = row.stockKnown
+        local bin = campId == "*" and gathererGlobal or gathererByCamp[campId]
+        row.gathererBuffered = bin and bin[itemId] or 0
+        if campId ~= "*" and not row.known then row.actual = 0 end
+        return row
+    end
+
+    local guildShared
+    if campScope == "*" and type(snap) == "table" and type(snap.guildStorage) == "table" then
+        local shared = snap.guildStorage
+        guildShared = { status = shared.status }
+        if shared.status == "known" then
+            if scope.itemId then guildShared.quantity = shared.stock[scope.itemId] or 0
+            else guildShared.stock = shared.stock end
+        end
+    end
 
     local abstractOut
     if scope.includeAbstract == true then
@@ -485,14 +585,21 @@ function impl.GetInventory(svc, scope)
 
     if scope.itemId ~= nil then
         local itemId = scope.itemId
-        local breakdown = reservationMod.getStockBreakdown(rStore, snap, itemId, campScope, safetyFloors, stockCtx)
+        local breakdown = inventoryRow(itemId, campScope)
         local byCamp = {}
         for i = 1, #camps do
             local c = camps[i]
             if c.id and (campScope == "*" or c.id == campScope) then
-                local cb = reservationMod.getStockBreakdown(rStore, snap, itemId, c.id, safetyFloors, stockCtx)
+                local cb = inventoryRow(itemId, c.id)
                 cb.availability = resolveCampAvailability(snap, c)
                 byCamp[c.id] = cb
+            end
+        end
+        for id in pairs(type(snap) == "table" and snap.unavailableCamps or {}) do
+            if byCamp[id] == nil and (campScope == "*" or id == campScope) then
+                local cb = inventoryRow(itemId, id)
+                cb.availability = "unloaded_or_inaccessible"
+                byCamp[id] = cb
             end
         end
         return okResponse({
@@ -502,14 +609,15 @@ function impl.GetInventory(svc, scope)
             items = { [itemId] = breakdown },
             byCamp = byCamp,
             abstract = abstractOut,
+            guildShared = guildShared,
         })
     end
 
     local itemKeys = collectItemKeys(snap, camps, campScope, rStore)
     local items = {}
-    for i = 1, #itemKeys do
-        local itemId = itemKeys[i]
-        items[itemId] = reservationMod.getStockBreakdown(rStore, snap, itemId, campScope, safetyFloors, stockCtx)
+    for _, itemId in ipairs(itemKeys) do items[itemId] = inventoryRow(itemId, campScope) end
+    for itemId in pairs((campScope == "*" and gathererGlobal or gathererByCamp[campScope]) or {}) do
+        if not items[itemId] then items[itemId] = inventoryRow(itemId, campScope) end
     end
 
     local byCamp = {}
@@ -520,9 +628,12 @@ function impl.GetInventory(svc, scope)
             if type(c.stock) == "table" then
                 for itemId, qty in pairs(c.stock) do
                     if type(itemId) == "string" and isFiniteNumber(qty) and qty > 0 then
-                        campItems[itemId] = reservationMod.getStockBreakdown(rStore, snap, itemId, c.id, safetyFloors, stockCtx)
+                        campItems[itemId] = inventoryRow(itemId, c.id)
                     end
                 end
+            end
+            for itemId in pairs(gathererByCamp[c.id] or {}) do
+                if not campItems[itemId] then campItems[itemId] = inventoryRow(itemId, c.id) end
             end
             byCamp[c.id] = {
                 campId = c.id,
@@ -539,6 +650,7 @@ function impl.GetInventory(svc, scope)
         items = items,
         byCamp = byCamp,
         abstract = abstractOut,
+        guildShared = guildShared,
     })
 end
 
@@ -681,6 +793,17 @@ function impl.EstimateProduction(svc, request)
     })
 end
 
+function M.verifyTransferDemand(store, id, sourceMod, itemId, destCamp)
+    if not id then return true end
+    local demand = type(store) == "table" and store.byId and store.byId[id]
+    if not demand or demand.sourceMod ~= sourceMod or demand.itemId ~= itemId
+        or (demand.deliveryCamp ~= "*" and demand.deliveryCamp ~= destCamp)
+        or (demand.status ~= "pending" and demand.status ~= "running" and demand.status ~= "blocked") then
+        return nil, "demand_mismatch"
+    end
+    return true
+end
+
 function impl.RequestTransfer(svc, request)
     if type(request) ~= "table" then return errResponse("invalid_argument", "request must be a table") end
 
@@ -715,12 +838,23 @@ function impl.RequestTransfer(svc, request)
     if optErr then return optErr end
     if idempotencyKey then
         idemFull = sourceMod .. "|" .. idempotencyKey
-        local cached = svc.transferIdempotency[idemFull]
-        if cached then
-            local dup = shallowCopy(cached)
+        local function matches(rec)
+            return rec.sourceCamp == sourceCamp and rec.destCamp == destCamp and rec.itemId == itemId
+                and rec.amount == amount and rec.reservationId == reservationId and rec.demandId == demandId
+        end
+        local function repeatRequest(rec, result)
+            if not matches(rec) then return errResponse("idempotency_conflict", "transfer key already belongs to a different request") end
+            local dup = shallowCopy(result)
             dup.deduplicated = true
             return okResponse(dup)
         end
+        for _, rec in eachServiceTransfer(svc) do
+            if type(rec) == "table" and rec.sourceMod == sourceMod and rec.idempotencyKey == idempotencyKey then
+                return repeatRequest(rec, transferStatus(rec))
+            end
+        end
+        local cached = svc.transferIdempotency[idemFull]
+        if cached then return repeatRequest(cached.request, cached.result) end
     end
 
     local snap = resolveDep(svc.deps, "getSnapshot")
@@ -728,6 +862,8 @@ function impl.RequestTransfer(svc, request)
         return errResponse("snapshot_incomplete", "snapshot is missing or incomplete")
     end
 
+    local linked, demandErr = M.verifyTransferDemand(getDemandStore(svc), demandId, sourceMod, itemId, destCamp)
+    if not linked then return errResponse(demandErr, "transfer does not match an active demand") end
     local srcObj, dstObj = util.findCamp(snap, sourceCamp), util.findCamp(snap, destCamp)
     if not srcObj or resolveCampAvailability(snap, srcObj, sourceCamp) == "unloaded_or_inaccessible" then
         return errResponse("unloaded_base", "source camp is unloaded or inaccessible: " .. sourceCamp)
@@ -739,15 +875,16 @@ function impl.RequestTransfer(svc, request)
         return errResponse("stock_held_by_order", "stock is currently held by an active delivery order")
     end
 
+    local now = getNow(svc)
     local avail, resErr, resMsg = reservationMod.getTransferableWithReservation(
-        getReservationStore(svc), snap, sourceCamp, itemId, sourceMod, reservationId, resolveSafetyFloors(svc, snap)
+        getReservationStore(svc), snap, sourceCamp, itemId, sourceMod, reservationId,
+        resolveSafetyFloors(svc, snap), nil, demandId, now
     )
     if not avail then return errResponse(resErr, resMsg) end
     if avail < amount then
-        return errResponse("insufficient_stock", "insufficient available stock at source camp " .. sourceCamp)
+        return errResponse(reservationId and "insufficient_reserved_stock" or "insufficient_stock",
+            "insufficient available stock at source camp " .. sourceCamp)
     end
-
-    local now = getNow(svc)
     local cleanReq = {
         sourceCamp = sourceCamp, destCamp = destCamp, itemId = itemId, amount = amount,
         reservationId = reservationId, demandId = demandId, idempotencyKey = idempotencyKey,
@@ -759,6 +896,7 @@ function impl.RequestTransfer(svc, request)
         local okEnq, resOrNil, errCode, errMsg = pcall(svc.deps.enqueueTransfer, cleanReq)
         if not okEnq then return errResponse("internal_error", tostring(resOrNil)) end
         if type(resOrNil) ~= "table" then
+            if errCode == "persistence_failed" then svc.persistenceFailed = true end
             return errResponse(errCode or "transfer_rejected", errMsg or tostring(errCode or "transfer rejected"))
         end
         result = shallowCopy(resOrNil)
@@ -774,7 +912,8 @@ function impl.RequestTransfer(svc, request)
     end
 
     if idemFull then
-        cacheBounded(svc.transferIdempotency, svc.transferIdempotencyOrder, idemFull, shallowCopy(result), MAX_TRANSFER_IDEM_ENTRIES)
+        cacheBounded(svc.transferIdempotency, svc.transferIdempotencyOrder, idemFull,
+            { request = shallowCopy(cleanReq), result = shallowCopy(result) }, MAX_TRANSFER_IDEM_ENTRIES)
     end
     return okResponse(result)
 end
@@ -782,6 +921,9 @@ end
 function impl.ReserveResources(svc, request)
     if type(request) ~= "table" then
         return errResponse("invalid_argument", "request must be a table")
+    end
+    if request.sourceMod == "player" then
+        return errResponse("forbidden_reservation", "external service cannot reserve under the player source")
     end
     local rStore = getReservationStore(svc)
     local snap = resolveDep(svc.deps, "getSnapshot")
@@ -803,11 +945,11 @@ function impl.ReserveResources(svc, request)
     end
 
     events = type(events) == "table" and events or {}
-    for i = 1, #events do emitForRecord(svc, eventsMod.TOPICS.RESERVATION_PREEMPTED, events[i], now) end
-    if not existedBefore then
-        emitForRecord(svc, eventsMod.TOPICS.RESERVATION_CREATED, res, now)
-        notifyCallback(svc, "onReservationMutated", res, "reserve")
+    if not existedBefore and not persistMutation(svc, "onReservationMutated", res, "reserve") then
+        return persistenceError()
     end
+    for i = 1, #events do emitForRecord(svc, eventsMod.TOPICS.RESERVATION_PREEMPTED, events[i], now) end
+    if not existedBefore then emitForRecord(svc, eventsMod.TOPICS.RESERVATION_CREATED, res, now) end
 
     return okResponse({ reservation = res, preempted = #events, deduplicated = existedBefore })
 end
@@ -816,9 +958,17 @@ local function finalizeReservationOp(svc, res, errCode, opName, topic, now)
     if not res then
         return errResponse(errCode or (opName .. "_failed"), "failed to " .. opName .. " reservation: " .. tostring(errCode or "unknown"))
     end
+    if not persistMutation(svc, "onReservationMutated", res, opName) then return persistenceError() end
     emitForRecord(svc, topic, res, now)
-    notifyCallback(svc, "onReservationMutated", res, opName)
     return okResponse({ reservation = res })
+end
+
+local function mayMutateReservation(store, id, request)
+    local existing = store.byId and store.byId[id]
+    if not existing then return true end -- Keep the usual not-found response.
+    local source = type(request) == "table" and request.sourceMod or nil
+    -- Unlabelled direct calls are retained for trusted legacy in-process clients.
+    return existing.sourceMod ~= "player" and (source == nil or source == existing.sourceMod)
 end
 
 function impl.ReleaseReservation(svc, arg1)
@@ -827,7 +977,11 @@ function impl.ReleaseReservation(svc, arg1)
         return errResponse("invalid_argument", "reservationId must be a non-empty string")
     end
     local now = getNow(svc)
-    local res, errCode = reservationMod.release(getReservationStore(svc), reservationId, now)
+    local store = getReservationStore(svc)
+    if not mayMutateReservation(store, reservationId, arg1) then
+        return errResponse("forbidden_reservation", "reservation belongs to another source")
+    end
+    local res, errCode = reservationMod.release(store, reservationId, now)
     return finalizeReservationOp(svc, res, errCode, "release", eventsMod.TOPICS.RESERVATION_RELEASED, now)
 end
 
@@ -841,7 +995,11 @@ function impl.CommitReservation(svc, arg1, arg2)
         return errResponse("invalid_argument", "amount must be a positive integer")
     end
     local now = getNow(svc)
-    local res, errCode = reservationMod.commit(getReservationStore(svc), reservationId, amount, now)
+    local store = getReservationStore(svc)
+    if not mayMutateReservation(store, reservationId, arg1) then
+        return errResponse("forbidden_reservation", "reservation belongs to another source")
+    end
+    local res, errCode = reservationMod.commit(store, reservationId, amount, now)
     return finalizeReservationOp(svc, res, errCode, "commit", eventsMod.TOPICS.RESERVATION_COMMITTED, now)
 end
 
@@ -886,14 +1044,26 @@ local function invokeMethod(svc, methodName, a, b)
         return errResponse("unknown_method", "unknown method: " .. tostring(methodName))
     end
     if MUTATING_METHODS[methodName] then
+        if svc.persistenceFailed then return persistenceError() end
+        local check = svc.deps.mutationBlock
+        if type(check) == "function" then
+            local ok, block = pcall(check)
+            if not ok then return persistenceError() end
+            if block then return errResponse("persistence_failed", tostring(block)) end
+        end
         if svc.state == "transitioning" then
             return errResponse("service_unavailable", "world transition or initialization in progress")
         end
         if not isInGameThread(svc) then
+            if #svc.pendingMutations >= MAX_MUTATION_ENTRIES then
+                return errResponse("queue_full", "mutation queue is full")
+            end
+            local args = json.encode({ a = a, b = b }, RPC_ENCODE_OPTS)
+            if not args then return errResponse("invalid_argument", "queued mutation arguments must be bounded JSON data") end
             local mutationId = "mut_" .. tostring(svc.nextMutationSeq)
             svc.nextMutationSeq = svc.nextMutationSeq + 1
             svc.pendingMutations[#svc.pendingMutations + 1] = {
-                mutationId = mutationId, method = methodName, a = a, b = b, queuedAt = getNow(svc),
+                mutationId = mutationId, method = methodName, args = args,
             }
             return okResponse({ queued = true, mutationId = mutationId, method = methodName })
         end
@@ -911,10 +1081,15 @@ local function drainMutationsLoop(svc, limit, results)
     local processed = 0
     while processed < limit and #svc.pendingMutations > 0 do
         local entry = table.remove(svc.pendingMutations, 1)
+        local args = json.decode(entry.args, RPC_DECODE_OPTS)
+        local response = invokeMethod(svc, entry.method, args.a, args.b)
+        local encoded = json.encode(response, RPC_ENCODE_OPTS)
+        if not encoded then
+            encoded = assert(json.encode(errResponse("response_unavailable", "mutation result cannot be encoded"), RPC_ENCODE_OPTS))
+        end
+        cacheBounded(svc.mutationResults, svc.mutationResultOrder, entry.mutationId, encoded, MAX_MUTATION_ENTRIES)
         results[#results + 1] = {
-            mutationId = entry.mutationId,
-            method = entry.method,
-            response = invokeMethod(svc, entry.method, entry.a, entry.b),
+            mutationId = entry.mutationId, method = entry.method, response = response,
         }
         processed = processed + 1
     end
@@ -972,7 +1147,7 @@ function M.new(deps)
         seenRpcReqIds = {}, seenRpcReqOrder = {},
         transferIdempotency = {}, transferIdempotencyOrder = {},
         pendingTransfers = {}, nextTransferSeq = 1,
-        pendingMutations = {}, nextMutationSeq = 1,
+        pendingMutations = {}, nextMutationSeq = 1, mutationResults = {}, mutationResultOrder = {},
         lastInventorySummaryAt = 0,
         _demandStore = nil, _reservationStore = nil, _eventBus = nil,
     }
@@ -1134,22 +1309,32 @@ local function processSingleRpcSlot(svc, modRef, slot, raw)
         return replyRpcErr(svc, modRef, slot, reqId, "invalid_argument", "params must be a table or null")
     end
 
-    local reqKey = tostring(reqId)
+    local source = type(reqObj.sourceMod) == "string" and reqObj.sourceMod or ""
+    if source ~= "" and params and params.sourceMod ~= nil and params.sourceMod ~= source then
+        return replyRpcErr(svc, modRef, slot, reqId, "source_mod_mismatch", "params.sourceMod does not match the request source")
+    end
+    local reqKey = assert(json.encode({ source, reqId }, RPC_ENCODE_OPTS))
+    if type(params) == "table" and params.sourceMod == nil and source ~= "" then
+        params = shallowCopy(params)
+        params.sourceMod = source
+    end
+    local signature = params and json.encode(params, RPC_ENCODE_OPTS)
+    if params and not signature then
+        return replyRpcErr(svc, modRef, slot, reqId, "invalid_argument", "request parameters cannot be encoded")
+    end
     local cached = svc.seenRpcReqIds[reqKey]
     if cached ~= nil then
-        writeRpcResponse(svc, modRef, slot, cached)
+        if method ~= cached.method or (params ~= nil and signature ~= cached.signature) then
+            return replyRpcErr(svc, modRef, slot, reqId, "idempotency_conflict", "request id already belongs to a different operation")
+        end
+        writeRpcResponse(svc, modRef, slot, cached.encoded)
         return
-    end
-
-    if type(params) == "table" and params.sourceMod == nil
-        and type(reqObj.sourceMod) == "string" and reqObj.sourceMod ~= "" then
-        params = shallowCopy(params)
-        params.sourceMod = reqObj.sourceMod
     end
 
     local env = invokeMethod(svc, method, params, nil)
     local encoded = encodeRpcResponse(reqId, svc.sessionToken, env)
-    cacheBounded(svc.seenRpcReqIds, svc.seenRpcReqOrder, reqKey, encoded, MAX_RPC_DEDUP_ENTRIES)
+    cacheBounded(svc.seenRpcReqIds, svc.seenRpcReqOrder, reqKey,
+        { method = method, signature = signature, encoded = encoded }, MAX_RPC_DEDUP_ENTRIES)
     writeRpcResponse(svc, modRef, slot, encoded)
 end
 
@@ -1214,7 +1399,8 @@ function M.resetSession(svc, newSessionToken, modRef)
     svc.seenRpcReqIds, svc.seenRpcReqOrder = {}, {}
     svc.pendingTransfers = {}
     svc.transferIdempotency, svc.transferIdempotencyOrder = {}, {}
-    svc.pendingMutations = {}
+    svc.pendingMutations, svc.mutationResults, svc.mutationResultOrder = {}, {}, {}
+    svc.persistenceFailed = nil
     svc.rpcCursor = 0
 
     local bus = getEventBus(svc)

@@ -1,0 +1,280 @@
+package.path = "PalIndustrialController/Scripts/?.lua;" .. package.path
+
+local config = require("industrial_config")
+local demand = require("industrial_demand")
+local goal = require("industrial_goal")
+local reservation = require("industrial_reservation")
+local util = require("industrial_util")
+local journal = require("industrial_journal")
+local passed, failed = 0, 0
+local function equal(actual, expected)
+    assert(actual == expected, ("expected %s, got %s"):format(tostring(expected), tostring(actual)))
+end
+local function test(name, fn)
+    local ok, err = xpcall(fn, debug.traceback)
+    if ok then passed = passed + 1; print("PASS " .. name)
+    else failed = failed + 1; print("FAIL " .. name .. "\n" .. tostring(err)) end
+end
+local function put(path, contents)
+    local file = assert(io.open(path, "wb"))
+    assert(file:write(contents))
+    assert(file:close())
+end
+local function withFile(fn)
+    local path = os.tmpname()
+    if package.config:sub(1, 1) == "\\" and path:sub(1, 1) == "\\" then
+        path = (os.getenv("TEMP") or ".") .. path
+    end
+    os.remove(path)
+    local ok, err = xpcall(function() fn(path) end, debug.traceback)
+    os.remove(path)
+    os.remove(path .. ".previous")
+    os.remove(path .. ".tmp")
+    assert(ok, err)
+end
+local a, b = ("a"):rep(32), ("b"):rep(32)
+local function snapshot(qtyA, qtyB)
+    local ca = qtyA and { id = a, stock = { Ingot = qtyA } } or nil
+    local cb = qtyB and { id = b, stock = { Ingot = qtyB } } or nil
+    return { stock = { Ingot = (qtyA or 0) + (qtyB or 0) }, campById = { [a] = ca, [b] = cb } }
+end
+local function request(key)
+    return { sourceMod = "pal_economy", itemId = "Ingot", quantity = 5, idempotencyKey = key }
+end
+
+test("Corrupt, orphaned and ambiguous external ledgers refuse mutation and preserve candidate files", function()
+    for _, module in ipairs({ demand, reservation }) do
+        withFile(function(path)
+            local original = module.newStore()
+            assert(module.write(path .. ".previous", original))
+            for _, scenario in ipairs({ "corrupt", "orphan" }) do
+                if scenario == "corrupt" then put(path, "bad\n")
+                else
+                    os.remove(path)
+                    put(path .. ".tmp", "interrupted write")
+                end
+                local blocked, err, recovery = module.read(path)
+                assert(blocked and err and blocked.loadError)
+                equal(recovery.backupAvailable, true)
+                equal(module.write(path, blocked), nil)
+                local rec
+                if module == demand then rec = module.submit(blocked, request("unsafe"), 1001)
+                else rec = module.reserve(blocked, snapshot(50, 50), request("unsafe"), 1001) end
+                equal(rec, nil)
+                assert(next(blocked.byId) == nil)
+            end
+        end)
+    end
+end)
+
+test("A demand retry conflicts on explicit changed parameters and preserves the original contract across edits and reload", function()
+    withFile(function(path)
+        local store = demand.newStore()
+        local req = request("same")
+        req.owner, req.deliveryCamp, req.meta = "test", a, { [2] = "numeric", ["2"] = "string", ready = false }
+        local original = assert(demand.submit(store, req, 1000))
+        assert(demand.update(store, original.demandId, { quantity = 8, meta = { stage = "updated" } }, 1001))
+        assert(demand.write(path, store))
+        local loaded, err = demand.read(path)
+        assert(loaded and not err, err)
+        local same, dup = demand.submit(loaded, req, 1002)
+        assert(same and dup)
+        equal(same.demandId, original.demandId)
+        equal(same.meta.stage, "updated")
+        equal(same.updatedAt, 1001)
+        req.deliveryCamp = b
+        equal(select(3, demand.submit(loaded, req, 1003)), "idempotency_conflict")
+        req.deliveryCamp, req.meta[2] = a, "changed"
+        equal(select(3, demand.submit(loaded, req, 1004)), "idempotency_conflict")
+        local other = request("sparse")
+        other.quantity, other.owner, other.deadlineAt = 9, "buyer", 2000
+        assert(demand.submit(store, other, 1005))
+        local sparse = request("sparse")
+        sparse.quantity = 9
+        equal(select(2, demand.submit(store, sparse, 1006)), true)
+    end)
+end)
+
+test("A reservation retry is available without a live snapshot and rejects conflicting intent after reload", function()
+    withFile(function(path)
+        local store = reservation.newStore()
+        local req = request("reserve")
+        req.allowPreempt, req.ttlSec, req.campId = false, 90, a
+        local original = assert(reservation.reserve(store, snapshot(20, 0), req, 1000))
+        assert(reservation.write(path, store))
+        local loaded, err = reservation.read(path)
+        assert(loaded and not err, err)
+        local retry, _, retryErr = reservation.reserve(loaded, nil, req, 1001)
+        assert(retry, retryErr)
+        equal(retry.reservationId, original.reservationId)
+        req.allowPreempt = true
+        equal(select(3, reservation.reserve(loaded, nil, req, 1002)), "idempotency_conflict")
+    end)
+end)
+
+test("Unknown camp freezes scoped and global holds, while known shortages and elapsed TTL still apply", function()
+    withFile(function(path)
+        local store = reservation.newStore()
+        local full = snapshot(50, 50)
+        local qa, qb, qg = request(), request(), request()
+        qa.campId, qb.campId, qg.campId = a, b, "*"
+        local ra = assert(reservation.reserve(store, full, qa, 1000))
+        local rb = assert(reservation.reserve(store, full, qb, 1000))
+        local rg = assert(reservation.reserve(store, full, qg, 1000))
+        local incomplete = snapshot(nil, 3)
+        incomplete.unavailableCamps = { [a] = "streamed_out" }
+        local conflicts = reservation.reconcile(store, incomplete, 1001)
+        equal(#conflicts, 1)
+        equal(conflicts[1].reservationId, rb.reservationId)
+        equal(conflicts[1].lostQty, 2)
+        assert(reservation.write(path, store))
+        local loaded, err = reservation.read(path)
+        assert(loaded and not err, err)
+        local all = reservation.list(loaded)
+        local byId = {}
+        for _, r in ipairs(all) do byId[r.reservationId] = r end
+        equal(byId[ra.reservationId].reservedQty, 5)
+        equal(byId[rb.reservationId].conflictQty, 2)
+        equal(byId[rb.reservationId].updatedAt, 1001)
+        equal(byId[rg.reservationId].reservedQty, 5)
+        equal(#reservation.expire(loaded, 1300), 3)
+    end)
+end)
+
+test("Demand delivery receipt survives each save boundary and stale links cannot credit new or redirected demand", function()
+    withFile(function(path)
+        local store = demand.newStore()
+        local old = assert(demand.submit(store, request(nil), 1000))
+        local nextOrder = assert(demand.submit(store, request(nil), 1001))
+        local allocs, replay, err = demand.allocateDelivery(store, "Ingot", a, 7, { old.demandId }, 1002, "P_1002:7")
+        assert(not replay and not err)
+        equal(#allocs, 1)
+        equal(allocs[1].granted, 5)
+        assert(allocs[1].completed)
+        equal(demand.getStatus(store, nextOrder.demandId).completedQty, 0)
+        assert(demand.write(path, store))
+        local loaded, loadErr = demand.read(path)
+        assert(loaded and not loadErr, loadErr)
+        local retry, didReplay = demand.allocateDelivery(loaded, "Ingot", a, 7, { old.demandId }, 1003, "P_1002:7")
+        assert(didReplay)
+        equal(retry[1].demandId, old.demandId)
+        equal(select(3, demand.allocateDelivery(loaded, "Ingot", a, 8, { old.demandId }, 1003, "P_1002:7")),
+            "receipt_conflict")
+        assert(demand.update(loaded, nextOrder.demandId, { deliveryCamp = b }, 1004))
+        equal(#demand.allocateDelivery(loaded, "Ingot", a, 5, { nextOrder.demandId }, 1005, "P_1005:5"), 0)
+        equal(demand.getStatus(loaded, nextOrder.demandId).completedQty, 0)
+    end)
+end)
+
+test("Reservation settlement cannot commit twice across restart and reconciles partial success", function()
+    withFile(function(path)
+        local store = reservation.newStore()
+        local held = assert(reservation.reserve(store, snapshot(12, 0), request(nil), 1000))
+        local result = assert(reservation.commit(store, held.reservationId, 2, 1001, "T_1001:2"))
+        equal(result.reservedQty, 3)
+        equal(result.committedQty, 2)
+        assert(reservation.write(path, store))
+        local loaded, err = reservation.read(path)
+        assert(loaded and not err, err)
+        local replay, commitErr, didReplay = reservation.commit(loaded, held.reservationId, 2, 1002, "T_1001:2")
+        assert(didReplay and not commitErr)
+        equal(replay.reservedQty, 3)
+        equal(replay.committedQty, 2)
+        equal(select(2, reservation.commit(loaded, held.reservationId, 3, 1003, "T_1001:2")), "receipt_conflict")
+        equal(assert(reservation.commit(loaded, held.reservationId, 3, 1003, "T_1001:5")).committedQty, 5)
+    end)
+end)
+
+test("A newly started same-item player batch rejects delivery linked to the previous batch after reload", function()
+    withFile(function(path)
+        local goals, store = {}, demand.newStore()
+        local demandId = goal.playerDemandId or function(g) return "plr:" .. g.id end
+        local _, first = goal.upsert(goals, a, "Ingot", 100, { batchCount = 100, baseStock = 0, newBatch = true })
+        demand.syncFromPlayerGoals(store, goals, snapshot(0, 0), 1000)
+        local firstId = demandId(first)
+        equal(#demand.allocateDelivery(store, "Ingot", a, 100, { firstId }, 1001), 1)
+        first.completed = true
+        demand.syncFromPlayerGoals(store, goals, snapshot(100, 0), 1001)
+        local _, second = goal.upsert(goals, a, "Ingot", 150, { batchCount = 50, baseStock = 100, completed = false, newBatch = true })
+        local secondId = demandId(second)
+        assert(firstId ~= secondId)
+        demand.syncFromPlayerGoals(store, goals, snapshot(100, 0), 1002)
+        equal(demand.getStatus(store, secondId).completedQty, 0)
+        assert(goal.write(path, goals))
+        local saved = assert(goal.read(path))
+        equal(demandId(saved[1]), secondId)
+        equal(#demand.allocateDelivery(store, "Ingot", a, 10, { firstId }, 1003), 0)
+        equal(demand.getStatus(store, secondId).completedQty, 0)
+    end)
+end)
+
+test("Journal distinguishes unreadable primary or recovery file from a genuinely new profile", function()
+    withFile(function(path)
+        local open = io.open
+        local inaccessible = path
+        local ok, err = xpcall(function()
+            io.open = function(name, ...)
+                if name == inaccessible then return nil, "permission denied", 13 end
+                return open(name, ...)
+            end
+            equal(journal.read(path), nil)
+            inaccessible = path .. ".previous"
+            equal(journal.read(path), nil)
+            inaccessible = nil
+            assert(journal.read(path))
+        end, debug.traceback)
+        io.open = open
+        assert(ok, err)
+    end)
+end)
+
+test("V4 round-trips a production receipt and rejects corrupt numeric metadata without throwing", function()
+    withFile(function(path)
+        local record = { orderId = "P_replay", kind = "P", item = "Ingot", recipe = "Recipe", first = a, second = b,
+            count = 8, delivered = 3, baseline = 5, seen = true, startedAt = 20, pendingAllocation = 3, allocationAt = 21 }
+        assert(journal.write(path, { P_replay = record }))
+        local loaded = assert(journal.read(path)).P_replay
+        equal(loaded.pendingAllocation, 3)
+        equal(loaded.allocationAt, 21)
+        equal(loaded.delivered, 3)
+        local file = assert(io.open(path, "rb")); local valid = file:read("*a"); file:close()
+        local wrong = valid:gsub('"pendingAllocation":3', '"pendingAllocation":"3"')
+        assert(wrong ~= valid)
+        put(path, wrong)
+        local bad, reason = journal.read(path)
+        equal(bad, nil)
+        assert(reason, "invalid V4 must report a recovery error")
+    end)
+end)
+
+test("A failed file replacement preserves the last committed bytes", function()
+    withFile(function(path)
+        assert(util.atomicReplace(path, "old"))
+        assert(util.atomicReplace(path, "current"))
+        local rename = os.rename
+        os.rename = function(from, to)
+            if from == path .. ".tmp" and to == path then return nil, "fault at commit" end
+            return rename(from, to)
+        end
+        local callOk, wrote, reason = pcall(util.atomicReplace, path, "uncommitted")
+        os.rename = rename
+        assert(callOk and not wrote and tostring(reason):find("fault at commit", 1, true), reason)
+        local content, state = util.readTsvLines(path)
+        equal(state, "ok")
+        equal(content[1], "current")
+        local open = io.open
+        local tempWrite = false
+        io.open = function(name, mode)
+            if name == path and mode == "rb" then return nil, "sharing violation", 13 end
+            if name == path .. ".tmp" and mode == "wb" then tempWrite = true end
+            return open(name, mode)
+        end
+        callOk, wrote = pcall(util.atomicReplace, path, "locked")
+        io.open = open
+        assert(callOk and not wrote)
+        equal(tempWrite, false)
+    end)
+end)
+
+if failed ~= 0 then error(("%d passed, %d failed"):format(passed, failed), 0) end
+print(("%d ledger regression cases passed (Lua 5.4)"):format(passed))

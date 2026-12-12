@@ -1,4 +1,5 @@
 local util = require("industrial_util")
+local json = require("industrial_json")
 
 local M = {}
 local entryPattern = "^([PT])\t([%w_%-]+)\t(%x+)\t(%x+)\t(%d+)\t(%d+)\t([01])\t([%w_%-]+)\t(%d+)\t([%x,]*)"
@@ -6,31 +7,18 @@ local orderSeq = 0
 
 -- A missing primary with a temporary or previous journal is ambiguous. Never
 -- replay work from an older version of the file after an interrupted replacement.
-local function exists(path)
-    local file = io.open(path, "rb")
-    if not file then return false end
-    file:close()
-    return true
+local function mayExist(path)
+    local file, _, code = io.open(path, "rb")
+    if file then file:close(); return true end
+    return code ~= 2
 end
 
--- Atomic replace that retains path .. ".previous" backup when replacing an existing file.
+-- Share the checked temporary-write/backup/replace implementation with the subsidiary ledgers.
 function M.replace(path, lines)
-    if type(path) ~= "string" or path == "" then return false, "invalid_path" end
-    local temp, backup = path .. ".tmp", path .. ".previous"
-    local text = type(lines) == "table" and (table.concat(lines, "\n") .. (#lines > 0 and "\n" or "")) or tostring(lines or "")
-    local file, reason = io.open(temp, "wb")
-    if not file then return nil, reason end
-    local written, writeErr = file:write(text)
-    local closed, closeErr = file:close()
-    if not written or not closed then return nil, writeErr or closeErr end
-    if os.rename(temp, path) then return true end
-    if not exists(path) then return nil, "无法写入 " .. path end
-    os.remove(backup)
-    local backedUp, backupErr = os.rename(path, backup)
-    if not backedUp then return nil, backupErr end
-    local moved, moveErr = os.rename(temp, path)
-    if not moved then os.rename(backup, path) end
-    return moved, moveErr
+    if type(lines) == "table" then
+        lines = table.concat(lines, "\n") .. (#lines > 0 and "\n" or "")
+    end
+    return util.atomicReplace(path, lines, true)
 end
 
 local function guid(v) return type(v) == "string" and #v == 32 and v:match("^%x+$") ~= nil end
@@ -134,23 +122,103 @@ function M.wrapRecords(records)
     return records
 end
 
+local META_LIMIT = { maxBytes = 2 * 1024 * 1024, sortKeys = true, maxDepth = 9 }
+local REQUEST_STATES = { queued = true, moving = true, partial = true, completed = true, failed = true, unconfirmed = true }
+local function jsonInt(n, min, max)
+    return type(n) == "number" and util.parseStrictInt(n, min, max or math.maxinteger)
+end
+
+local function validMove(m)
+    return type(m) == "table" and guid(m.source) and guid(m.destination) and m.source ~= m.destination
+        and guid(m.ticket) and jsonInt(m.slot, 0)
+        and jsonInt(m.beforeSource, 0) and jsonInt(m.beforeDestination, 0) and true or false
+end
+
+M.validMoveEvidence = validMove
+
+-- Compare the exact source/destination captured before the RPC. This is an
+-- observation, not native acknowledgement or permission to resend a move.
+function M.observeMove(record, snapshot)
+    local m = type(record) == "table" and record.move
+    if not validMove(m) or type(snapshot) ~= "table" or snapshot.incomplete then return "unobservable" end
+    local source = snapshot.storage and snapshot.storage[m.source]
+    local dest = snapshot.storage and snapshot.storage[m.destination]
+    if type(source) ~= "table" or type(dest) ~= "table"
+        or source.camp ~= record.first or dest.camp ~= record.second
+        or type(source.stock) ~= "table" or type(dest.stock) ~= "table" then return "unobservable" end
+    if not snapshot.campById or not snapshot.campById[record.first] or not snapshot.campById[record.second]
+        or (snapshot.unavailableCamps and (snapshot.unavailableCamps[record.first] or snapshot.unavailableCamps[record.second])) then
+        return "unobservable"
+    end
+    local fromNow = util.parseStrictInt(source.stock[record.item] or 0, 0)
+    local toNow = util.parseStrictInt(dest.stock[record.item] or 0, 0)
+    local limit = util.parseStrictInt(record.count, 1)
+    if not fromNow or not toNow or not limit then return "unobservable" end
+    local sent, got = m.beforeSource - fromNow, toNow - m.beforeDestination
+    if sent < 0 or got < 0 or sent > limit or got > limit then return "conflict" end
+    if sent == 0 or got == 0 then return "waiting" end
+    if sent ~= got then return "conflict" end
+    return sent == limit and "received" or "partial", sent
+end
+
+local function validMeta(meta, ids)
+    if type(meta) ~= "table" or not jsonInt(meta.seq, 1)
+        or type(meta.requests) ~= "table" or type(meta.orders) ~= "table" then return false end
+    local keys, count = {}, 0
+    for id, r in pairs(meta.requests) do
+        count = count + 1
+        if count > 1024 or type(r) ~= "table" or not validToken(id) or r.transferRequestId ~= id
+            or not validToken(r.sourceMod) or not validToken(r.itemId) or not guid(r.sourceCamp)
+            or not guid(r.destCamp) or r.sourceCamp == r.destCamp or not jsonInt(r.amount, 1, 1000000)
+            or not jsonInt(r.moved, 0, r.amount) or type(r.status) ~= "string" or not REQUEST_STATES[r.status]
+            or (r.reservationId ~= nil and not validToken(r.reservationId))
+            or (r.demandId ~= nil and not validDemandId(r.demandId)) then return false end
+        if r.idempotencyKey ~= nil then
+            if type(r.idempotencyKey) ~= "string" or r.idempotencyKey == "" or #r.idempotencyKey > 128
+                or util.hasControlOrTab(r.idempotencyKey) then return false end
+            local key = r.sourceMod .. "|" .. r.idempotencyKey
+            if keys[key] then return false end
+            keys[key] = true
+        end
+    end
+    for id, e in pairs(meta.orders) do
+        if not ids[id] or type(e) ~= "table"
+            or (e.reasonCode ~= nil and not validToken(e.reasonCode))
+            or (e.txnId ~= nil and not validToken(e.txnId))
+            or (e.collected ~= nil and not jsonInt(e.collected, 0))
+            or (e.pendingAllocation ~= nil and (not jsonInt(e.pendingAllocation, 1)
+                or not jsonInt(e.allocationAt, 1)))
+            or (e.pendingAllocation == nil and e.allocationAt ~= nil)
+            or (e.bufferKey ~= nil and (type(e.bufferKey) ~= "string" or not e.bufferKey:match("^%x+:%d+$")))
+            or (e.bufferedConfirmed ~= nil and not jsonInt(e.bufferedConfirmed, 0))
+            or (e.transferRequestId ~= nil and not meta.requests[e.transferRequestId])
+            or (e.move ~= nil and not validMove(e.move)) then return false end
+    end
+    return true
+end
+
 function M.read(path)
-    local file = io.open(path, "rb")
+    if type(path) ~= "string" or path == "" then return nil, "任务记录路径无效" end
+    local file, _, code = io.open(path, "rb")
     if not file then
-        if exists(path .. ".tmp") or exists(path .. ".previous") then return nil, "任务记录写入中断" end
+        if code ~= 2 then return nil, "任务记录无法读取 · 已暂停补货" end
+        if mayExist(path .. ".tmp") or mayExist(path .. ".previous") then return nil, "任务记录写入中断" end
         return M.wrapRecords({})
     end
     local records = {}
     local header = file:read("*l")
     if header then header = header:gsub("\r$", "") end
     local isV1, isV2, isV3 = header == "PalIndustrialJournal\t1", header == "PalIndustrialJournal\t2", header == "PalIndustrialJournal\t3"
-    local formatOk = isV1 or isV2 or isV3
+    local isV4 = header == "PalIndustrialJournal\t4"
+    local formatOk = isV1 or isV2 or isV3 or isV4
+    local meta, ordersById
     if isV1 or isV2 then
         local pattern = entryPattern .. (isV1 and "$" or "\t([01])$")
         local seenLegacy, usedIds = {}, {}
         for rawLine in file:lines() do
             local kind, item, first, second, count, baseline, seen, recipe, since, storageKey, manual = rawLine:gsub("\r$", ""):match(pattern)
-            local legacyKey = kind == "T" and false or item
+            local legacyKey = item
+            if kind == "T" then legacyKey = false end
             count = count and util.parseStrictInt(count, 1) or nil
             baseline = baseline and util.parseStrictInt(baseline, 0) or nil
             since = since and util.parseStrictInt(since, 0) or nil
@@ -163,10 +231,17 @@ function M.read(path)
             records[orderId] = makeRecord(orderId, kind, item, first, second, count, 0, baseline,
                 seen == "1", recipe, since, storageKey, manual == "1", 0, {})
         end
-    elseif isV3 then
+    elseif isV3 or isV4 then
         local seenOrderIds = {}
+        ordersById = {}
         for rawLine in file:lines() do
-            local cols = util.splitTabs(rawLine:gsub("\r$", ""))
+            local line = rawLine:gsub("\r$", "")
+            if isV4 and line:sub(1, 5) == "META\t" then
+                meta = json.decode(line:sub(6), META_LIMIT)
+                formatOk = validMeta(meta, seenOrderIds) and file:read(1) == nil
+                break
+            end
+            local cols = util.splitTabs(line)
             if #cols ~= 15 then formatOk = false; break end
             local orderId, kind, item, first, second = cols[1], cols[2], cols[3], cols[4], cols[5]
             local count, delivered, baseline = parseNonNegInt(cols[6]), parseNonNegInt(cols[7]), parseNonNegInt(cols[8])
@@ -185,16 +260,31 @@ function M.read(path)
             if kind == "T" and orderId:sub(1, 8) == "legacyT_" and records[false] == nil then
                 storeKey = false
             end
-            records[storeKey] = makeRecord(orderId, kind, item, first, second, count, delivered, baseline,
+            local r = makeRecord(orderId, kind, item, first, second, count, delivered, baseline,
                 seen == "1", recipe, since, storageKey, manual == "1", startedAt, demandIds)
+            records[storeKey], ordersById[orderId] = r, r
         end
     end
     file:close()
-    if not formatOk then return nil, "账本文件损坏，请先人工核验" end
+    if not formatOk or (isV4 and not meta) then return nil, "账本文件损坏，请先人工核验" end
+    if meta then
+        for id, e in pairs(meta.orders) do
+            local r = ordersById[id]
+            r.reasonCode, r.txnId, r.move, r.transferRequestId = e.reasonCode, e.txnId, e.move, e.transferRequestId
+            r.collected = e.collected and math.min(e.collected, r.count) or nil
+            if e.pendingAllocation ~= nil and (r.kind ~= "P" or e.pendingAllocation > r.delivered) then
+                return nil, "账本生产结算记录损坏，请先人工核验"
+            end
+            r.pendingAllocation, r.allocationAt = e.pendingAllocation, e.allocationAt
+            r.bufferKey = e.bufferKey
+            r.bufferedConfirmed = e.bufferedConfirmed and math.min(e.bufferedConfirmed, r.count) or nil
+        end
+        return M.wrapRecords(records), nil, { seq = meta.seq, requests = meta.requests }
+    end
     return M.wrapRecords(records)
 end
 
-function M.write(path, records)
+function M.write(path, records, state)
     local items, seenRec = {}, {}
     for key, record in pairs(records or {}) do
         if type(record) == "table" and not seenRec[record] then
@@ -238,12 +328,23 @@ function M.write(path, records)
         return a.key < b.key
     end)
 
-    local usedIds, collided, rows = {}, false, {}
+    local usedIds, collided, rows, extra = {}, false, {}, {}
     for i = 1, #items do
         local e = items[i]
         local r = e.record
         local orderId = allocateOrderId(usedIds, e.baseId)
         if orderId ~= e.baseId then collided = true end
+        if r.pendingAllocation ~= nil and (r.kind ~= "P" or type(r.pendingAllocation) ~= "number"
+            or r.pendingAllocation > math.min(e.count, tonumber(r.delivered) or 0)) then
+            return nil, "无效的生产结算记录"
+        end
+        if r.reasonCode or r.txnId or r.move or r.transferRequestId or r.collected ~= nil or r.bufferKey
+            or r.pendingAllocation ~= nil or r.allocationAt ~= nil then
+            extra[orderId] = { reasonCode = r.reasonCode, txnId = r.txnId, move = r.move,
+                transferRequestId = r.transferRequestId, collected = r.collected,
+                bufferKey = r.bufferKey, bufferedConfirmed = r.bufferedConfirmed,
+                pendingAllocation = r.pendingAllocation, allocationAt = r.allocationAt }
+        end
         rows[i] = {
             orderId = orderId,
             line = table.concat({
@@ -256,8 +357,16 @@ function M.write(path, records)
         }
     end
     if collided then table.sort(rows, function(a, b) return a.orderId < b.orderId end) end
-    local lines = { "PalIndustrialJournal\t3" }
+    local writeMeta = state ~= nil or next(extra) ~= nil
+    local lines = { writeMeta and "PalIndustrialJournal\t4" or "PalIndustrialJournal\t3" }
     for i = 1, #rows do lines[i + 1] = rows[i].line end
+    if writeMeta then
+        local meta = { seq = state and state.seq or 1, requests = state and state.requests or {}, orders = extra }
+        if not validMeta(meta, usedIds) then return nil, "账本附加字段无效" end
+        local encoded, reason = json.encode(meta, META_LIMIT)
+        if not encoded then return nil, reason end
+        lines[#lines + 1] = "META\t" .. encoded
+    end
     return M.replace(path, lines)
 end
 
@@ -428,30 +537,116 @@ function M.holdsStock(snapshot, item, campId)
     return stationId ~= nil
 end
 
+local function onlyEmptyChestsAdded(oldKey, newKey, storage, campId, item)
+    if type(oldKey) ~= "string" or type(newKey) ~= "string" or type(storage) ~= "table" then return false end
+    local remaining, count = {}, 0
+    for id in oldKey:gmatch("[^,]+") do
+        if not guid(id) or remaining[id] then return false end
+        remaining[id], count = true, count + 1
+    end
+    if count == 0 then return false end
+    local seen, added = {}, false
+    for id in newKey:gmatch("[^,]+") do
+        local chest = storage[id]
+        if not guid(id) or seen[id] or type(chest) ~= "table" or chest.camp ~= campId
+            or type(chest.stock) ~= "table" then return false end
+        seen[id] = true
+        if remaining[id] then
+            remaining[id], count = nil, count - 1
+        else
+            if chest.stock[item] ~= nil and chest.stock[item] ~= 0 then return false end
+            added = true
+        end
+    end
+    return count == 0 and added
+end
+
+function M.recordCollection(record, received)
+    if not record or record.kind ~= "P" or math.type(received) ~= "integer" or received < 1 then return false end
+    -- The earlier sample was observed before this live, verified pickup.
+    -- Close that interval so the post-RPC scan cannot count the pickup again.
+    local confirmed = math.min(record.count, math.max(record.collected or 0, record.bufferedConfirmed or 0) + received)
+    record.collected, record.bufferedConfirmed, record.bufferSample = confirmed, confirmed, nil
+    return true
+end
+
 function M.observe(record, snapshot, now)
     if record.manual then return "manual", nil, 0 end
-    local camp = snapshot.campById[record.second]
-    if not camp or camp.storageKey ~= record.storageKey then
-        record.manual = true
-        return "topology", nil, 0
-    end
+    local camp = snapshot.campById and snapshot.campById[record.second]
     local station = snapshot.stationIds and snapshot.stationIds[record.first]
-    local outstanding, progressed = 0, false
+    local unavailable = snapshot.incomplete or not camp or type(camp.stock) ~= "table"
+        or camp.unavailable == true or camp.storageError or camp.storageTopologyError == true
+        or (snapshot.baseAvailability and snapshot.baseAvailability[record.second] == "unloaded_or_inaccessible")
+        or (snapshot.unavailableCamps and snapshot.unavailableCamps[record.second])
+        or (snapshot.unavailableDevices and snapshot.unavailableDevices[record.first])
+        or (station and station.queueUnknown)
+    if unavailable then
+        record.missingSince, record.bufferSample = nil, nil
+        return "unobservable", nil, 0
+    end
+    if camp.storageKey ~= record.storageKey then
+        if not onlyEmptyChestsAdded(record.storageKey, camp.storageKey, snapshot.storage, record.second, record.item) then
+            record.manual = true
+            return "topology", nil, 0
+        end
+        record.storageKey = camp.storageKey
+    end
+    local outstanding, progressed, buffered = 0, false, 0
     if station and station.camp == record.second then
         local queued = station.activeRecipe == record.recipe and station.queueItem == record.item and station.queueCount or 0
-        local buffered = station.outputItem == record.item and station.outputCount or 0
+        buffered = station.outputItem == record.item and station.outputCount or 0
         outstanding = queued + buffered
         progressed = (queued > 0 or buffered > 0) and not record.seen
     end
-    local campDelta = math.max(0, (camp.stock[record.item] or 0) - record.baseline)
+    local stock = camp.stock[record.item] or 0
+    local campDelta = math.max(0, stock - record.baseline)
+    if station and station.camp == record.second and station.outputKnown == true
+        and guid(station.outputContainerId) and util.parseStrictInt(station.outputSlotIndex, 0) then
+        local key = station.outputContainerId .. ":" .. station.outputSlotIndex
+        local previous = record.bufferSample
+        if not record.bufferKey then record.bufferKey = key end
+        if key ~= record.bufferKey or (station.outputItem ~= nil and station.outputItem ~= record.item)
+            or (station.activeRecipe and station.activeRecipe ~= record.recipe) then
+            record.bufferSample = nil
+        else
+            if previous then
+                local observed = math.max(0, math.min(previous.quantity - buffered, stock - previous.stock))
+                if observed > 0 then
+                    record.bufferedConfirmed = math.min(record.count, (record.bufferedConfirmed or 0) + observed)
+                end
+            end
+            record.bufferSample = { quantity = buffered, stock = stock }
+        end
+    else
+        record.bufferSample = nil
+    end
     local prevDelivered = math.max(0, tonumber(record.delivered) or 0)
+    -- The active pickup and observed buffer can describe the same movement.
+    local verified = math.min(record.count, math.max(0, record.collected or 0, record.bufferedConfirmed or 0))
+    local verifiedDelta = math.max(0, verified - prevDelivered)
+    if verifiedDelta > 0 then record.delivered = verified end
+    if verified >= record.count then return "received", 0, verifiedDelta end
     local stationSwitchedRecipe = station ~= nil and type(station.activeRecipe) == "string"
         and station.activeRecipe ~= "" and station.activeRecipe ~= record.recipe and outstanding == 0
-    if record.seen and campDelta >= record.count
+    if not record.bufferKey and record.seen and campDelta >= record.count
         and ((station and station.camp == record.second and (station.idle or stationSwitchedRecipe)) or station == nil) then
         local finalDelta = math.max(0, record.count - prevDelivered)
         record.delivered = record.count
         return "received", 0, finalDelta
+    end
+    local nativeSlotEmpty = record.seen and station and station.camp == record.second and station.idle == true
+        and station.queueCount == 0 and station.outputKnown == true and station.outputCount == 0 and not station.activeRecipe
+        and record.bufferKey and guid(station.outputContainerId) and util.parseStrictInt(station.outputSlotIndex, 0)
+        and (station.outputContainerId .. ":" .. station.outputSlotIndex) == record.bufferKey
+    if nativeSlotEmpty then
+        -- An idle native station has no quantity in transit. A manual pickup
+        -- may have gone to a backpack, so do not credit it to the camp or retry.
+        if record.missingSince and now - record.missingSince >= 2 then
+            record.manual = true
+            return "native_ended", nil, verifiedDelta
+        end
+        if not record.missingSince or record.missingSince > now then record.missingSince = now end
+        return "checking_native_end", nil, verifiedDelta
     end
     if outstanding == 0 then
         if not record.missingSince or record.missingSince > now then record.missingSince = now end
@@ -460,12 +655,13 @@ function M.observe(record, snapshot, now)
     end
     if record.missingSince and now - record.missingSince >= 90 then
         record.manual = true
-        return "uncertain", nil, 0
+        return "uncertain", nil, verifiedDelta
     end
-    local producedBound = record.seen and math.max(0, record.count - outstanding) or 0
-    local deltaDelivered = math.max(0, math.min(producedBound, campDelta) - prevDelivered)
-    if deltaDelivered > 0 then record.delivered = prevDelivered + deltaDelivered end
-    local effectiveReceived = math.max(campDelta, tonumber(record.delivered) or 0)
+    local producedBound = not record.bufferKey and record.seen and math.max(0, record.count - outstanding) or 0
+    local inferredDelta = math.max(0, math.min(producedBound, campDelta) - math.max(prevDelivered, verified))
+    if inferredDelta > 0 then record.delivered = math.max(prevDelivered, verified) + inferredDelta end
+    local deltaDelivered = verifiedDelta + inferredDelta
+    local effectiveReceived = math.max(record.bufferKey and 0 or campDelta, tonumber(record.delivered) or 0)
     local missing = math.max(0, record.count - effectiveReceived - outstanding)
     return progressed and "seen" or "waiting", missing, deltaDelivered
 end
