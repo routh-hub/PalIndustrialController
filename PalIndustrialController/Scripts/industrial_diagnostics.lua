@@ -683,23 +683,24 @@ local function expeditionAutoCollecting(deps, expedition)
 end
 -- ============================================================================
 
-function M.buildDispatchedPals(deps, arg1, arg2, arg3)
-    deps = type(deps) == "table" and deps or {}
-    local snap, context, en
+local function resolveDispatchView(deps, arg1, arg2, arg3)
+    local snap, context, language
     if isSnapshotLike(arg1) then
         snap = arg1
         if type(arg2) == "boolean" or type(arg2) == "string" then
-            context = deps.context
-            en = select(2, resolveLangAndEn(arg2, deps.cfg))
+            context, language = deps.context, arg2
         else
-            context = arg2 or deps.context
-            en = select(2, resolveLangAndEn(arg3, deps.cfg))
+            context, language = arg2 or deps.context, arg3
         end
     else
-        context = arg1 or deps.context
-        snap = getSnap(deps)
-        en = select(2, resolveLangAndEn(arg2, deps.cfg))
+        context, snap, language = arg1 or deps.context, getSnap(deps), arg2
     end
+    return snap, context, select(2, resolveLangAndEn(language, deps.cfg))
+end
+
+function M.buildDispatchedPals(deps, arg1, arg2, arg3)
+    deps = type(deps) == "table" and deps or {}
+    local snap, context, en = resolveDispatchView(deps, arg1, arg2, arg3)
 
     local game = deps.game or {}
     local workforceSnapshot = deps.workforceSnapshot
@@ -916,21 +917,7 @@ end
 
 function M.buildExpeditionSummary(deps, arg1, arg2, arg3)
     deps = type(deps) == "table" and deps or {}
-    local snap, context, en
-    if isSnapshotLike(arg1) then
-        snap = arg1
-        if type(arg2) == "boolean" or type(arg2) == "string" then
-            context = deps.context
-            en = select(2, resolveLangAndEn(arg2, deps.cfg))
-        else
-            context = arg2 or deps.context
-            en = select(2, resolveLangAndEn(arg3, deps.cfg))
-        end
-    else
-        context = arg1 or deps.context
-        snap = getSnap(deps)
-        en = select(2, resolveLangAndEn(arg2, deps.cfg))
-    end
+    local snap, context, en = resolveDispatchView(deps, arg1, arg2, arg3)
 
     local exps = snap and snap.expeditions
     if type(exps) ~= "table" or #exps == 0 then return nil, nil end

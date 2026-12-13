@@ -624,6 +624,9 @@ local function scanPanelChildren(panelWidget, byPath, byIdx)
             local path = fullPath(child)
             if path then
                 byPath[path] = child
+                -- Removing a sibling shifts valid indices; refresh known input paths on this scan.
+                if buttonChildIdx[path] ~= nil then buttonChildIdx[path] = i end
+                if path == searchBoxPath then searchBoxChildIdx = i end
                 if byIdx then byIdx[path] = i end
             end
         end
@@ -1615,43 +1618,31 @@ local function drawGoalConsole(ui, data, en)
         end
     end
 
-    local chipStartX, chipW, chipStride
-    if pickedInVisible then
-        if candPages > 1 then
-            ui.button(48, 148, 32, 40, palette.button, { action = "goalCandPrev" },
-                "‹", 15, palette.text, palette.border)
-            ui.text(84, 158, 48, 20, ("%d/%d"):format(candPage, candPages), 12, palette.muted)
-            ui.button(136, 148, 32, 40, palette.button, { action = "goalCandNext" },
-                "›", 15, palette.text, palette.border)
-            chipStartX, chipW, chipStride = 180, 364, 376
-        else
-            chipStartX, chipW, chipStride = 48, 397, 409
+    local function pickedLabel(prefix, label, stock, status)
+        local text = prefix .. tostring(label)
+        if stock ~= nil then
+            local pending = tonumber(data.selectedPending) or 0
+            text = text .. (en and " · %d" or " · 存%d"):format(stock)
+            if pending > 0 then text = text .. (en and "/+%d" or "/产%d"):format(pending) end
         end
-    else
+        local shared = tonumber(data.selectedGuildShared) or 0
+        if shared > 0 then
+            return text .. (en and " · Guild %d" or " · 公会箱%d"):format(shared)
+        end
+        local statusText = productionLabel(status)
+        return statusText and text .. " · " .. statusText or text
+    end
+
+    if not pickedInVisible then
         local selectedBorder = not hasItem and palette.border
             or (data.selectedStatus == "blocked" and palette.danger
             or (data.selectedStatus == "ready" and palette.good or palette.borderFocus))
         ui.card(48, 148, 320, 40, palette.card, selectedBorder)
         local selectedText
         if hasItem then
-            local prefix = i18n.t(lang, "goal_selected_prefix")
-            local itemLabelStr = tostring(data.itemLabel or data.itemId)
-            if data.selectedStock ~= nil then
-                local stk = tonumber(data.selectedStock) or 0
-                local pnd = tonumber(data.selectedPending) or 0
-                if pnd > 0 then
-                    selectedText = prefix .. (en and "%s · %d/+%d" or "%s · 存%d/产%d"):format(itemLabelStr, stk, pnd)
-                else
-                    selectedText = prefix .. (en and "%s · %d" or "%s · 存%d"):format(itemLabelStr, stk)
-                end
-            else
-                selectedText = prefix .. itemLabelStr
-            end
-            local selectedStatus = productionLabel(data.selectedStatus)
-            local shared = tonumber(data.selectedGuildShared) or 0
-            if shared > 0 then
-                selectedText = selectedText .. (en and " · Guild %d" or " · 公会箱%d"):format(shared)
-            elseif selectedStatus then selectedText = selectedText .. " · " .. selectedStatus end
+            local stock = data.selectedStock ~= nil and (tonumber(data.selectedStock) or 0) or nil
+            selectedText = pickedLabel(i18n.t(lang, "goal_selected_prefix"), data.itemLabel or data.itemId,
+                stock, data.selectedStatus)
         else
             selectedText = (data.itemLabel and data.itemLabel ~= "" and data.itemLabel) or (en and "Pick an item →" or "请搜索或点选右侧物品 →")
         end
@@ -1659,17 +1650,19 @@ local function drawGoalConsole(ui, data, en)
             or (data.selectedStatus == "blocked" and palette.danger
             or (data.selectedStatus == "ready" and palette.good or palette.accent))
         ui.text(60, 157, 296, 22, selectedText, 13, selectedColor)
-
-        chipStartX, chipW, chipStride = 380, 314, 326
-        if candPages > 1 then
-            ui.button(380, 148, 32, 40, palette.button, { action = "goalCandPrev" },
-                "‹", 15, palette.text, palette.border)
-            ui.text(416, 158, 48, 20, ("%d/%d"):format(candPage, candPages), 12, palette.muted)
-            ui.button(468, 148, 32, 40, palette.button, { action = "goalCandNext" },
-                "›", 15, palette.text, palette.border)
-            chipStartX, chipW, chipStride = 512, 281, 293
-        end
     end
+
+    local chipStartX = pickedInVisible and 48 or 380
+    local chipW = pickedInVisible and 397 or 314
+    if candPages > 1 then
+        ui.button(chipStartX, 148, 32, 40, palette.button, { action = "goalCandPrev" },
+            "‹", 15, palette.text, palette.border)
+        ui.text(chipStartX + 36, 158, 48, 20, ("%d/%d"):format(candPage, candPages), 12, palette.muted)
+        ui.button(chipStartX + 88, 148, 32, 40, palette.button, { action = "goalCandNext" },
+            "›", 15, palette.text, palette.border)
+        chipStartX, chipW = chipStartX + 132, chipW - 33
+    end
+    local chipStride = chipW + 12
 
     for i = 1, visibleCandCount do
         local cand = candidates[i]
@@ -1679,21 +1672,7 @@ local function drawGoalConsole(ui, data, en)
         if isPicked then
             local label = tostring(cand.label or data.itemLabel or cand.id or "")
             local selStock = data.selectedStock ~= nil and tonumber(data.selectedStock) or (cand.stock ~= nil and tonumber(cand.stock) or nil)
-            local selPending = tonumber(data.selectedPending) or 0
-            local selStatusText = productionLabel(data.selectedStatus or cand.status)
-            if selStock ~= nil then
-                if selPending > 0 then
-                    chipLabel = (en and "✓ %s · %d/+%d" or "✓ %s · 存%d/产%d"):format(label, selStock, selPending)
-                else
-                    chipLabel = (en and "✓ %s · %d" or "✓ %s · 存%d"):format(label, selStock)
-                end
-            else
-                chipLabel = ("✓ %s"):format(label)
-            end
-            local shared = tonumber(data.selectedGuildShared) or 0
-            if shared > 0 then
-                chipLabel = chipLabel .. (en and " · Guild %d" or " · 公会箱%d"):format(shared)
-            elseif selStatusText then chipLabel = chipLabel .. " · " .. selStatusText end
+            chipLabel = pickedLabel("✓ ", label, selStock, data.selectedStatus or cand.status)
         else
             chipLabel = cand.label or tostring(cand.id or "")
             if cand.stock ~= nil then
@@ -2019,15 +1998,10 @@ local function drawGoalConsole(ui, data, en)
     end
     ui.box(1112, 668, 560, 1, palette.hairline)
 
-    if #exceptions == 0 then
+    if not hasAlerts then
         ui.box(1112, 686, 560, 76, palette.goodBg)
         ui.box(1112, 686, 3, 76, palette.good)
-        ui.text(1130, 700, 526, 24,
-            en and "✓ All systems nominal · No action needed" or "✓ 系统运行正常 · 无需人工干预",
-            14, palette.good)
-        ui.text(1130, 730, 526, 20,
-            en and "Production and maintenance run automatically." or "生产与库存维持正在后台自主运行。",
-            12, palette.muted)
+        ui.text(1130, 712, 526, 24, en and "✓ No alerts" or "✓ 暂无异常提醒", 14, palette.good)
     else
         local maxExc = (data.needsReview == true) and 3 or 4
         for i = 1, math.min(maxExc, #exceptions) do
@@ -2440,20 +2414,25 @@ function M.show(context, view)
     local usedSearchBox, usedTargetBox = false, false
     local currentSearchBox = nil
 
-    local function acquireBorder(x, y, w, h, fill, visibility)
-        borderUsed = borderUsed + 1
+    local function pooledWidget(pool, index, class, x, y, w, h)
         zOrder = zOrder + 1
-        local vis = visibility or 3
-        local path = borderPool[borderUsed]
+        local path = pool[index]
         local widget = path and resolveChild(children, usedFastPass, path) or nil
-        local slot
-        if not game.valid(widget) then
-            if path then slotState[path] = nil end
-            widget = construct("Border", tree)
-            slot = attachToCanvas(canvas, widget)
+        local slot, childIdx
+        local isNew = not game.valid(widget)
+        if isNew then
+            if path then
+                slotState[path] = nil
+                if pool == buttonPool then buttonChildIdx[path] = nil end
+            end
+            widget = construct(class, tree)
+            slot, childIdx = attachToCanvas(canvas, widget)
             path = fullPath(widget)
-            borderPool[borderUsed] = path
-            if path then slotState[path] = {} end
+            pool[index] = path
+            if path then
+                slotState[path] = {}
+                if pool == buttonPool then buttonChildIdx[path] = childIdx end
+            end
         end
         local st = path and slotState[path]
         if not st then
@@ -2463,6 +2442,13 @@ function M.show(context, view)
         if slot or st.x ~= x or st.y ~= y or st.w ~= w or st.h ~= h or st.z ~= zOrder then
             applyLayout(slot or getCanvasSlot(widget), st, x, y, w, h, zOrder)
         end
+        return widget, st, isNew, path
+    end
+
+    local function acquireBorder(x, y, w, h, fill, visibility)
+        borderUsed = borderUsed + 1
+        local vis = visibility or 3
+        local widget, st = pooledWidget(borderPool, borderUsed, "Border", x, y, w, h)
         if not sameColor(st.fill, fill) then
             widget:SetBrushColor(fill)
             st.fill = fill
@@ -2483,32 +2469,11 @@ function M.show(context, view)
 
     local function acquireLabel(x, y, w, h, value, size, fill, wrap, collapseWhenEmpty)
         labelUsed = labelUsed + 1
-        zOrder = zOrder + 1
+        local widget, st, isNew = pooledWidget(labelPool, labelUsed, "TextBlock", x, y, w, h)
         local wrapBool = (wrap == true)
         local rawText = value ~= nil and tostring(value) or ""
         local targetVis = (collapseWhenEmpty == true and rawText == "") and 1 or 3 -- 1 = Collapsed, 3 = HitTestInvisible
         local targetOverflow = wrapBool and 0 or 1 -- 0 = Clip, 1 = Ellipsis
-        local path = labelPool[labelUsed]
-        local widget = path and resolveChild(children, usedFastPass, path) or nil
-        local slot
-        local isNew = false
-        if not game.valid(widget) then
-            if path then slotState[path] = nil end
-            widget = construct("TextBlock", tree)
-            slot = attachToCanvas(canvas, widget)
-            path = fullPath(widget)
-            labelPool[labelUsed] = path
-            if path then slotState[path] = {} end
-            isNew = true
-        end
-        local st = path and slotState[path]
-        if not st then
-            st = {}
-            if path then slotState[path] = st end
-        end
-        if slot or st.x ~= x or st.y ~= y or st.w ~= w or st.h ~= h or st.z ~= zOrder then
-            applyLayout(slot or getCanvasSlot(widget), st, x, y, w, h, zOrder)
-        end
         local displayText
         if wrapBool then
             local wrapW = math.max(40, w - 8)
@@ -2561,37 +2526,7 @@ function M.show(context, view)
             acquireBorder(bx, by, math.min(width, x + w + 1) - bx, math.min(height, y + h + 1) - by, borderColor, 3)
         end
         buttonUsed = buttonUsed + 1
-        zOrder = zOrder + 1
-        local path = buttonPool[buttonUsed]
-        local widget = path and resolveChild(children, usedFastPass, path) or nil
-        local slot
-        local isNew = false
-        if not game.valid(widget) then
-            if path then
-                slotState[path] = nil
-                buttonChildIdx[path] = nil
-            end
-            widget = construct("Button", tree)
-            local childIdx
-            slot, childIdx = attachToCanvas(canvas, widget)
-            path = fullPath(widget)
-            buttonPool[buttonUsed] = path
-            if path then
-                slotState[path] = {}
-                if childIdx ~= nil then
-                    buttonChildIdx[path] = childIdx
-                end
-            end
-            isNew = true
-        end
-        local st = path and slotState[path]
-        if not st then
-            st = {}
-            if path then slotState[path] = st end
-        end
-        if slot or st.x ~= x or st.y ~= y or st.w ~= w or st.h ~= h or st.z ~= zOrder then
-            applyLayout(slot or getCanvasSlot(widget), st, x, y, w, h, zOrder)
-        end
+        local widget, st, isNew, path = pooledWidget(buttonPool, buttonUsed, "Button", x, y, w, h)
         if isNew then
             pcall(callSetColorAndOpacity, widget, palette.white)
         end
@@ -2772,27 +2707,16 @@ function M.show(context, view)
     end
 
     -- Collapse unused pooled slots instead of calling ClearChildren()
-    for i = borderUsed + 1, #borderPool do
-        local path = borderPool[i]
-        local st = path and slotState[path]
-        if not st or st.vis ~= 1 then
-            collapseWidget(resolveChild(children, usedFastPass, path), path)
+    local function collapseUnused(pool, used)
+        for i = used + 1, #pool do
+            local path = pool[i]
+            local st = path and slotState[path]
+            if not st or st.vis ~= 1 then collapseWidget(resolveChild(children, usedFastPass, path), path) end
         end
     end
-    for i = buttonUsed + 1, #buttonPool do
-        local path = buttonPool[i]
-        local st = path and slotState[path]
-        if not st or st.vis ~= 1 then
-            collapseWidget(resolveChild(children, usedFastPass, path), path)
-        end
-    end
-    for i = labelUsed + 1, #labelPool do
-        local path = labelPool[i]
-        local st = path and slotState[path]
-        if not st or st.vis ~= 1 then
-            collapseWidget(resolveChild(children, usedFastPass, path), path)
-        end
-    end
+    collapseUnused(borderPool, borderUsed)
+    collapseUnused(buttonPool, buttonUsed)
+    collapseUnused(labelPool, labelUsed)
     searchBoxActive = usedSearchBox
     if not usedSearchBox and searchBoxPath then
         searchBoxFocused = false

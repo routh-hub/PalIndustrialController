@@ -152,6 +152,79 @@ test("W01 reloaded fixed work is protected without current-session ownership", f
     equal(plan.assigns[1].instKey, "pal")
 end)
 
+local function liveDispatch(mode)
+    local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+    local function valid() return true end
+    local function unavailable() error("not synchronized") end
+    local camp = game.guid(guid(1))
+    local station = { id = "s", camp = camp, workId = "w", workGuid = guid(7), queueCount = 1,
+        workState = 1, workSuitability = 5, assignableFixedType = 0 }
+    local snap = { campById = { [camp] = { guid = guid(1) } }, stations = { station }, stationIds = { s = station } }
+    local function worker(id, rank)
+        return { IsValid = valid, BaseCampId = guid(1), IndividualId = { InstanceId = guid(id) }, SaveParameter = {},
+            GetWorkSuitabilityRankWithCharacterRank = function(_, s) return s == 5 and rank or 0 end }
+    end
+    local first, second = worker(2, 4), worker(3, 1)
+    local lock = { IsValid = valid, IsAssigned = valid, IsFixed = function() return mode == "locked" end,
+        GetAssignedIndividualId = function() return first.IndividualId end }
+    local items = { { WorkAssign = lock } }
+    if mode == "lock_error" then lock.IsFixed = unavailable end
+    if mode == "lock_wrapper_error" then items[1] = { get = unavailable } end
+    if mode == "lock_missing_id" then lock.IsFixed, lock.GetAssignedIndividualId = valid, function() return nil end end
+    if mode == "lock_missing_state" then lock.IsFixed = function() return nil end end
+    if mode == "truncated" then for i = 2, 17 do items[i] = items[1] end end
+    if mode == "missing_items" then items = nil end
+    if mode == "expedition_error" then first.IsAssignedToExpedition = unavailable end
+    if mode == "expedition_unknown" then first.IsAssignedToExpedition = function() return nil end end
+    if mode == "disabled_error" then first.SaveParameter.WorkSuitabilityOptionInfo = setmetatable({}, { __index = unavailable }) end
+    if mode == "entry_error" then
+        first.SaveParameter.WorkSuitabilityOptionInfo = { OffWorkSuitabilityList = { { get = unavailable } } }
+    end
+    local oldFind = FindAllOf
+    FindAllOf = function(cls)
+        if cls == "PalIndividualCharacterParameter" then return { first, second } end
+        if cls == "PalWorkBase" then
+            if mode == "scan_error" then unavailable() end
+            if mode == "unknown_scan" then return nil end
+            return { { IsValid = valid, BaseCampIdBelongTo = guid(1), GetId = function() return guid(9) end,
+                AssignRepInfoArray = { Items = items } } }
+        end
+        return {}
+    end
+    local ok, workers = pcall(workforce.scanLiveWorkers, {}, snap)
+    FindAllOf = oldFind
+    assert(ok, workers)
+    equal(workers.totalWorkers, 2)
+    local opts = { now = 200, requirePalIdTable = true, palAutoDispatch = true }
+    local managed = { [game.guid(guid(2))] = { stationId = "s", workId = "w", campKey = camp, assignedAt = 100 } }
+    return dispatch.dispatchPlan(snap, workers, {}, {}, opts), dispatch.dispatchPlan(snap, workers, managed, {}, opts)
+end
+
+test("W01 incomplete fixed-work scans cannot unlock workers or drop existing assignments", function()
+    for _, mode in ipairs({ "scan_error", "unknown_scan", "lock_error", "truncated",
+        "lock_wrapper_error", "lock_missing_id", "lock_missing_state", "missing_items" }) do
+        local fresh, held = liveDispatch(mode)
+        equal(fresh.mode, "advisory")
+        equal(#fresh.assigns, 0)
+        equal(#held.unassigns, 0)
+        equal(#held.assigns, 0)
+    end
+    local locked = liveDispatch("locked")
+    equal(locked.assigns[1].instKey, "00000003000000000000000000000000")
+end)
+
+test("W01 per-worker read errors protect that worker only, without breaking older optional APIs", function()
+    for _, mode in ipairs({ "expedition_error", "expedition_unknown", "disabled_error", "entry_error" }) do
+        local fresh, held = liveDispatch(mode)
+        equal(#fresh.assigns, 1)
+        equal(fresh.assigns[1].instKey, "00000003000000000000000000000000")
+        equal(#held.unassigns, 0)
+        equal(#held.assigns, 0)
+    end
+    local legacy = liveDispatch("optional_apis_absent")
+    equal(legacy.assigns[1].instKey, "00000002000000000000000000000000")
+end)
+
 test("W02 release checks exact fresh camp, station, work and fixed Pal identity", function()
     local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
     local function valid() return true end

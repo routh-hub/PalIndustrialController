@@ -20,7 +20,6 @@ local eventsMod = optionalRequire("industrial_events")
 local demandMod = optionalRequire("industrial_demand")
 local reservationMod = optionalRequire("industrial_reservation")
 local serviceMod = optionalRequire("industrial_service")
-optionalRequire("industrial_json")
 
 local snapshot, snapshotProfile, workforceSnapshot
 local goals, changedLabels = {}, {}
@@ -515,7 +514,10 @@ local function planningInputs(snap)
     }
     enrichPlanOptions(options, targetSnap)
     local effectiveGoals, demandByGoalId = p3Ops.compileEffectiveGoals(targetSnap)
-    return goals, options, effectiveGoals, demandByGoalId
+    local held = targetSnap and targetSnap.heldNativeDemandIds
+    -- An empty filtered list is meaningful, not a reason to restore old targets.
+    local fallbackGoals = held and next(held) and #effectiveGoals == 0 and {} or goals
+    return fallbackGoals, options, effectiveGoals, demandByGoalId
 end
 
 local function buildSimOptions(context, snap)
@@ -801,10 +803,6 @@ local function draw(context, plan, drawOpts)
         local page = math.max(1, math.min(ui.viewPage or 1, totalPages))
         local pageStart = (page - 1) * pageSize + 1
         local pageEnd = math.min(#goalRows, pageStart + pageSize - 1)
-        local goalById = {}
-        for _, g in ipairs(displayGoals or {}) do
-            if g.id then goalById[g.id] = g end
-        end
         for i = pageStart, pageEnd do
             local row = goalRows[i]
             if row then
@@ -813,7 +811,7 @@ local function draw(context, plan, drawOpts)
                     row.etaHint = ""
                 else
                     local simKey = table.concat({
-                        tostring(row.id), tostring(row.target), tostring(row.current),
+                        tostring(row.id), tostring(row.need), tostring(row.current),
                         tostring(row.pending), tostring(row.state), tostring(snapshot.at),
                         tostring(p2.externalConflictCount), tostring(lang),
                         tostring(rt.goalListVersion), tostring(row.exception and row.exception.code or ""),
@@ -825,7 +823,9 @@ local function draw(context, plan, drawOpts)
                         if not sharedSimOpts then
                             sharedSimOpts = buildSimOptions(context, snapshot)
                         end
-                        local okSim, simRes = pcall(planner.simulateGoal, snapshot, goalById[row.id] or row, sharedSimOpts)
+                        local okSim, simRes = pcall(planner.simulateGoal, snapshot, {
+                            itemId = row.itemId, campId = row.campId, target = row.current + row.need,
+                        }, sharedSimOpts)
                         if okSim and type(simRes) == "table" then
                             local tpStep = nil
                             if type(simRes.steps) == "table" and #simRes.steps > 0 then
@@ -990,45 +990,13 @@ local function draw(context, plan, drawOpts)
         palAutoDispatch = cfg.palAutoDispatch ~= false,
         page = ui.viewPage,
     })
-    if content.rows then
-        local perPage = 7
-        content.pages = math.max(1, math.ceil(#content.rows / perPage))
-        content.page = math.max(1, math.min(ui.viewPage, content.pages))
-        ui.viewPage = content.page
-        content.first = (content.page - 1) * perPage + 1
-        content.last = math.min(content.page * perPage, #content.rows)
-    end
-    content.page = content.page or ui.viewPage
-    content.selectedException = ui.selectedException
-    content.exceptionDetail = ui.selectedException
-    content.reviewModal = reviewModal
-    content.inspectorOpen = ui.inspectorOpen == true
-    content.inspector = inspector
-    content.hasExternalDemands = externalCount > 0
-    content.externalDemandCount = externalCount
-    content.activeReservationCount = reservationCount
-    local modeLabel = blocked and t("status_manual") or (automation and t("status_running") or t("status_paused"))
+    ui.viewPage = content.page
     local showStart = os.clock()
-    local shown, clamped = pcall(panel.show, context, {
-        title = t("goal_console_title"),
-        modeLabel = modeLabel,
-        section = "goal_console",
-        lang = lang,
-        automation = automation,
-        blocked = blocked,
-        content = content,
-        reviewModal = reviewModal,
-        inspector = inspector,
-        inspectorOpen = ui.inspectorOpen == true,
-        exceptionDetail = ui.selectedException,
-        selectedException = ui.selectedException,
-    })
+    local shown, err = pcall(panel.show, context, { lang = lang, content = content })
     local panelShowMs = (os.clock() - showStart) * 1000
-    if shown then
-        if type(clamped) == "number" then ui.viewPage = math.max(1, clamped) end
-    else
+    if not shown then
         pcall(closePanel, context)
-        log("Panel unavailable: " .. tostring(clamped))
+        log("Panel unavailable: " .. tostring(err))
     end
     local drawMs = (os.clock() - drawStart) * 1000
     if drawMs >= 25 then
@@ -1292,6 +1260,7 @@ local function reconcileDeliveries(nextSnapshot)
     local awaitingSubmission = false
     nextSnapshot.submissionHeldCamps = {}
     nextSnapshot.awaitingNativeEnd = false
+    nextSnapshot.heldNativeDemandIds = {}
     local now = os.time()
     local keys, settledReceipts, completed = {}, {}, {}
     for key in pairs(deliveries) do
@@ -1413,6 +1382,9 @@ local function reconcileDeliveries(nextSnapshot)
                             table.concat(record.demandIds or {}, ",")))
                     else
                         if state == "checking_native_end" then nextSnapshot.awaitingNativeEnd = true end
+                        if state == "unobservable" and record.seen and record.managedPickup then
+                            for _, id in ipairs(record.demandIds or {}) do nextSnapshot.heldNativeDemandIds[id] = true end
+                        end
                         if state == "topology" or state == "uncertain" or state == "native_ended" then
                             p3Ops.emit(eventsMod and eventsMod.TOPICS.ORDER_MANUAL_REVIEW, {
                                 orderId = record.orderId,
@@ -1796,6 +1768,13 @@ function p3Ops.finishTransferRequest(req, status, moved, retired)
     return false
 end
 
+function p3Ops.transferReservation(req)
+    local store = p3.reservationStore
+    local row = store and store.byId[req.reservationId]
+    if row and row.sourceMod == req.sourceMod and row.itemId == req.itemId and row.demandId == req.demandId
+        and (row.campId == req.sourceCamp or row.campId == "*") then return row end
+end
+
 function p3Ops.settleVerifiedServiceTransfer(req, intent, now)
     local moved = intent.delivered
     if math.type(moved) ~= "integer" or moved < 1 or moved > intent.count then return false end
@@ -1814,7 +1793,7 @@ function p3Ops.settleVerifiedServiceTransfer(req, intent, now)
     end
     local receipt, reservations = nil, p3.reservationStore
     if req.reservationId then
-        if not reservationMod or not reservations then return hold() end
+        if not reservationMod or not reservations or not p3Ops.transferReservation(req) then return hold() end
         local ok, rec = pcall(reservationMod.commit, reservations, req.reservationId, moved, now, receiptId)
         if not ok or not rec or not p3Ops.persistReservationsIfDirty() then return hold() end
         receipt = rec
@@ -1849,8 +1828,8 @@ function p3Ops.drainPendingServiceTransfers(context, nextSnapshot)
         local dstAvail = nextSnapshot.baseAvailability and nextSnapshot.baseAvailability[req.destCamp]
         local srcCamp = nextSnapshot.campById and nextSnapshot.campById[req.sourceCamp]
         local dstCamp = nextSnapshot.campById and nextSnapshot.campById[req.destCamp]
-        local held = nextSnapshot.submissionHeldCamps
-        if held and (held[req.sourceCamp] or held[req.destCamp]) then
+        local held, linkedHold = nextSnapshot.submissionHeldCamps, nextSnapshot.heldNativeDemandIds
+        if (held and (held[req.sourceCamp] or held[req.destCamp])) or (linkedHold and linkedHold[req.demandId]) then
             p3.pendingServiceTransfers[#p3.pendingServiceTransfers + 1] = req
         elseif not srcCamp or not dstCamp or srcAvail == "unloaded_or_inaccessible" or dstAvail == "unloaded_or_inaccessible" then
             p3Ops.emit(eventsMod and eventsMod.TOPICS.TRANSFER_FAILED, {
@@ -1872,20 +1851,7 @@ function p3Ops.drainPendingServiceTransfers(context, nextSnapshot)
         else
             local transferAllowed = true
             if reservationMod and p3.reservationStore then
-                local safetyFloors = nil
-                if type(goalList) == "table" and #goalList > 0 then
-                    safetyFloors = { byCamp = {}, global = {} }
-                    for _, g in ipairs(goalList) do
-                        if g.enabled ~= false and g.batchCount == nil and g.itemId and (g.target or 0) > 0 then
-                            if g.campId == "*" then
-                                safetyFloors.global[g.itemId] = math.max(safetyFloors.global[g.itemId] or 0, g.target)
-                            elseif type(g.campId) == "string" then
-                                safetyFloors.byCamp[g.campId] = safetyFloors.byCamp[g.campId] or {}
-                                safetyFloors.byCamp[g.campId][g.itemId] = math.max(safetyFloors.byCamp[g.campId][g.itemId] or 0, g.target)
-                            end
-                        end
-                    end
-                end
+                local safetyFloors = reservationMod.playerSafetyFloors(goalList)
                 local usable, reason = reservationMod.getTransferableWithReservation(
                     p3.reservationStore, nextSnapshot, req.sourceCamp, req.itemId, req.sourceMod,
                     req.reservationId, safetyFloors, nil, req.demandId, now)
@@ -2812,13 +2778,6 @@ local function runPalAutoDispatch(context, nextSnapshot, allowAssign)
         if u.skipRpc == true then
             local dropKey = u.instKey or u.dwellKey
             if dropKey then modManagedPals[dropKey] = nil end
-            if u.reason == "reallocated_to_power" then
-                recordSelfHeal({
-                    at = now, kind = "power_emergency", camp = u.campKey,
-                    station = u.targetStationId or u.stationId, item = u.productItem,
-                    pal = u.palName, outcome = "recovered", detail = "reallocated_to_power",
-                })
-            end
             log(("Pal auto-dispatch dropped tracking for %s (%s)"):format(
                 tostring(u.palName or u.instKey), tostring(u.reason or "reconciled")))
         elseif game.unassignWorker then
@@ -3313,6 +3272,9 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
                 rt.lastPlanIdleLogKey = nil
                 rt.lastTickMessage = execute(context, nextSnapshot, action)
             else
+                if why.code == "covered" and next(nextSnapshot.heldNativeDemandIds) then
+                    why = { code = "queue", message = "原工位状态不可读 · 暂缓该批次的新请求" }
+                end
                 rt.lastTickMessage = why.message
                 plannedInRefresh = true
                 refreshPlan, refreshWhy, refreshNextExpiry = nil, why, nextExpiry
@@ -3592,6 +3554,17 @@ local function advancePreview(job)
         timingStr ~= "" and (" | " .. timingStr) or ""))
 end
 
+function p3Ops.loadServiceLedger(mod, path, label)
+    if not mod then return nil end
+    local ok, store, err = pcall(mod.read, path)
+    if not ok or err or type(store) ~= "table" then
+        rt.serviceLedgerError = rt.serviceLedgerError or (label .. "不可读取 · 补货已暂停")
+        log(label .. ": " .. tostring(ok and err or store))
+        return nil
+    end
+    return store
+end
+
 function p3Ops.initForProfile(profile, transferState)
     p3.sessionToken = p3Ops.makeSessionToken()
     p3.baseCache = {}
@@ -3615,15 +3588,8 @@ function p3Ops.initForProfile(profile, transferState)
     p3.demandsPath = directory .. "../demands-" .. profile .. ".tsv"
     p3.reservationsPath = directory .. "../reservations-" .. profile .. ".tsv"
     rt.serviceLedgerError = nil
-    if demandMod then
-        local dStore, dErr = demandMod.read(p3.demandsPath)
-        if dErr then
-            log("Demands file warning (" .. profile .. "): " .. tostring(dErr))
-            rt.serviceLedgerError = "外部需求账本不可读取 · 补货已暂停"
-        end
-        p3.demandStore = dStore or demandMod.newStore()
-        p3Ops.syncPlayerDemands(nil)
-    end
+    p3.demandStore = p3Ops.loadServiceLedger(demandMod, p3.demandsPath, "外部需求账本")
+    p3Ops.syncPlayerDemands(nil)
     -- Missing files otherwise look like a fresh profile and can issue the
     -- same external ID to a different request before the first reconciliation.
     local missingOwner = "待结算的订单或调拨缺少外部需求记录 · 补货已暂停"
@@ -3637,17 +3603,20 @@ function p3Ops.initForProfile(profile, transferState)
             rt.serviceLedgerError = rt.serviceLedgerError or missingOwner
         end
     end
-    if reservationMod then
-        local rStore, rErr = reservationMod.read(p3.reservationsPath)
-        if rErr then
-            log("Reservations file warning (" .. profile .. "): " .. tostring(rErr))
-            rt.serviceLedgerError = "库存预留账本不可读取 · 补货已暂停"
+    p3.reservationStore = p3Ops.loadServiceLedger(reservationMod, p3.reservationsPath, "库存预留账本")
+    local missingReservation = "未完成的调拨缺少原预留记录 · 补货已暂停"
+    for _, req in pairs(p3.knownServiceTransfers) do
+        if req.reservationId and req.status ~= "completed" and req.status ~= "failed" and not p3Ops.transferReservation(req) then
+            rt.serviceLedgerError = rt.serviceLedgerError or missingReservation
         end
-        p3.reservationStore = rStore or reservationMod.newStore()
-        for _, rec in pairs(deliveries) do
-            local req = rec.transferRequestId and p3.knownServiceTransfers[rec.transferRequestId]
-            if req and req.reservationId and p3.reservationStore.byId[req.reservationId] then
+    end
+    for _, rec in pairs(deliveries) do
+        local req = rec.transferRequestId and p3.knownServiceTransfers[rec.transferRequestId]
+        if req and req.reservationId then
+            if p3Ops.transferReservation(req) then
                 p3.reservationStore.inFlight[req.reservationId] = true
+            else
+                rt.serviceLedgerError = rt.serviceLedgerError or missingReservation
             end
         end
     end
@@ -3884,7 +3853,7 @@ local function handle(action, step)
         ui.goalSearchDraft = raw
         ui.goalCandPage = 1
         local cands = rtOps.findGoalCandidates(context, ui.goalQuery, 1)
-        if cands[1] then ui.goalItemId = cands[1].id end
+        ui.goalItemId = cands[1] and cands[1].id
         draw(context, rt.cachedPlan, { forceSearchText = false, forceTargetText = false })
         return
     end
@@ -3900,19 +3869,8 @@ local function handle(action, step)
         end
     end
 
-    local function upsertGoalAndStart(campId, item, rawQty, runNow)
+    local function upsertGoalAndStart(campId, item, batchQty)
         local isMaintain = (ui.goalMode == "maintain")
-        local batchQty = math.floor(tonumber(rawQty) or 0)
-        if batchQty < 1 or batchQty > 1000000 then
-            if isMaintain then
-                return false, cfg.language == "en-US"
-                    and "Enter a target stock between 1 and 1000000."
-                    or "请输入 1 到 1000000 之间的目标库存。"
-            end
-            return false, cfg.language == "en-US"
-                and "Enter a craft quantity between 1 and 1000000."
-                or "请输入 1 到 1000000 之间的制造数量。"
-        end
         refresh(context, false, false, false)
         if not snapshot or snapshot.incomplete then
             return false, cfg.language == "en-US"
@@ -3971,9 +3929,8 @@ local function handle(action, step)
                 syncLegacyGoalsFromList()
                 return false, tostring(errSave)
             end
-            log(("Player goal saved: item=%s camp=%s value=%d mode=%s batch=%s runNow=%s"):format(
-                item, campId, batchQty, isMaintain and "maintain" or "batch",
-                entry.batchId or "-", tostring(runNow == true)))
+            log(("Player goal saved: item=%s camp=%s value=%d mode=%s batch=%s"):format(
+                item, campId, batchQty, isMaintain and "maintain" or "batch", entry.batchId or "-"))
             if goalRuntime and goalRuntime.met then goalRuntime.met[gid] = nil end
             if resetArbitration and goalRuntime.readySkips then goalRuntime.readySkips[gid] = nil end
             if goalRuntime and goalRuntime.goalDiagnostics then goalRuntime.goalDiagnostics[gid] = nil end
@@ -3990,7 +3947,7 @@ local function handle(action, step)
             selfHealState.expSkipCount = 0
             selfHealState.expBackoffUntil = 0
         end
-        if runNow and not blocked then
+        if not blocked then
             automation = true
             rt.planDirty = true
             if netNeeded > 0 then
@@ -4146,7 +4103,7 @@ local function handle(action, step)
         ui.goalCandPage = 1
         ui.goalSearchDraft = nil
         local cands = snapshot and rtOps.findGoalCandidates(context, ui.goalQuery, 1) or {}
-        if cands[1] then ui.goalItemId = cands[1].id end
+        ui.goalItemId = cands[1] and cands[1].id
         ui.goalTargetError = nil
     elseif action == "goalPickItem" and type(step) == "table" and step.id then
         ui.goalItemId = step.id
@@ -4178,7 +4135,7 @@ local function handle(action, step)
                 end
             else
                 local campId = normalizeGoalCampId()
-                local okUp, errUp = upsertGoalAndStart(campId, item, batchQty, true)
+                local okUp, errUp = upsertGoalAndStart(campId, item, batchQty)
                 if okUp then
                     forceTargetText = true
                 else
@@ -4607,13 +4564,18 @@ local function onHudTickImpl(hudParam)
             if okP and ctx and ctx.world and ctx.guild then
                 local prof = ctx.world .. "-" .. ctx.guild
                 if prof ~= snapshotProfile then
-                    pcall(p3Ops.switchProfile, ctx, prof)
+                    local switched, err = pcall(p3Ops.switchProfile, ctx, prof)
+                    if not switched then
+                        rt.serviceLedgerError = rt.serviceLedgerError or "档案初始化未完成 · 补货已暂停"
+                        automation, blocked = false, rt.serviceLedgerError
+                        log("Profile initialization failed: " .. tostring(err))
+                    end
                 end
             end
         end
         p3Ops.expireReservations(nowSec)
         if serviceMod and svc then
-            if svc.state == "transitioning" and snapshotProfile ~= nil then
+            if svc.state == "transitioning" and snapshotProfile ~= nil and not rt.serviceLedgerError then
                 pcall(serviceMod.setReady, svc, true, modRef)
                 p3Ops.emit(eventsMod and eventsMod.TOPICS.SYSTEM_SESSION_READY, {
                     sessionToken = p3.sessionToken,
@@ -4843,4 +4805,4 @@ else
     log("Input/timer driver: legacy keybind/async fallback")
 end
 
-log("Loaded v" .. (serviceMod and serviceMod.MOD_VERSION or "1.0.2-rc.3"))
+log("Loaded v" .. (serviceMod and serviceMod.MOD_VERSION or "1.0.2-rc.4"))

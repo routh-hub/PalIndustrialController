@@ -3,6 +3,7 @@
 -- P4.4 guild base availability classification, and extensible abstractSimHook registry.
 -- Zero coroutines, zero global variable leaks, pure dependency injection.
 
+local util = require("industrial_util")
 local okJson, jsonMod = pcall(require, "industrial_json")
 if not okJson or type(jsonMod) ~= "table" then
     jsonMod = nil
@@ -61,10 +62,6 @@ end
 function TimerQueue:clear()
     self._entries = {}
     self._clearEpoch = self._clearEpoch + 1
-end
-
-function TimerQueue:size()
-    return #self._entries
 end
 
 function TimerQueue:drain(nowClk, currentSessionGen, logFn)
@@ -271,7 +268,6 @@ function M.newInputState(gameMod, logFn, envHooks)
         input.resetAllKeyStates()
         input.fkeyCache = nil
         input.fkeyMaker = nil
-        input.cachedPalUi = nil
         input.cachedPalUiFinder = nil
         input.tickContext.pc = nil
         local baseClk = isFiniteNumber(nowClk) and nowClk or os.clock()
@@ -728,7 +724,6 @@ local function addCampId(set, list, id)
 end
 
 function M.classifyBases(snapshot, context, prevBaseCache, deliveries, cfg)
-    local _ = cfg -- reserved for future availability overrides
     if type(snapshot) ~= "table" then
         return {}, {}
     end
@@ -1014,7 +1009,7 @@ local function sanitizeSimPayload(raw)
     end
 
     if type(clean.note) == "string" and clean.note ~= "" then
-        result.note = #clean.note > 256 and clean.note:sub(1, 256) or clean.note
+        result.note = util.truncateUtf8Bytes(clean.note, 256)
         hasField = true
     end
 

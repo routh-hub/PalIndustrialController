@@ -158,6 +158,25 @@ test("R02 and R04 a specified reservation constrains quantity, age, demand and i
     equal(next(w.requests), nil)
 end)
 
+test("Expired reservations reject fresh commits but still settle an in-flight receipt exactly once", function()
+    local w = fixture()
+    local r = w.svc.ReserveResources({ sourceMod = "one", itemId = "Ore", campId = "A", quantity = 10, ttlSec = 30 }).data.reservation
+    local id = r.reservationId
+    w.now = r.expiresAt
+    local seq = w.bus.seq
+    code(w.svc.CommitReservation(id, 4), "reservation_not_active")
+    equal(w.r.byId[id].reservedQty, 10)
+    equal(w.r.byId[id].committedQty, 0)
+    equal(w.bus.seq, seq)
+    w.r.inFlight[id] = true
+    equal(assert(reservation.commit(w.r, id, 4, w.now, "T_1029:4")).committedQty, 4)
+    w.r.inFlight[id] = nil
+    reservation.expire(w.r, w.now)
+    local replay, _, repeated = reservation.commit(w.r, id, 4, w.now + 1, "T_1029:4")
+    equal(repeated, true)
+    equal(replay.committedQty, 4)
+end)
+
 test("S09 and S10 preserve active deliveries and release reservations when changing destination before submission", function()
     local w = fixture()
     local d = w.svc.SubmitDemand({ sourceMod = "one", itemId = "Ore", quantity = 20, deliveryCamp = "B" }).data.demandId
@@ -214,6 +233,20 @@ test("I03 and I04 inventory keeps readable buffers separate from usable stock", 
     equal(localView.guildShared, nil)
     local allView = assert(w.svc.GetInventory({}).data)
     equal(allView.guildShared.stock.Ore, 10)
+end)
+
+test("Shared player floors ignore batch and disabled goals without dropping per-base maxima", function()
+    local a = ("1"):rep(32)
+    local floors = reservation.playerSafetyFloors({
+        { campId = "*", itemId = "Ore", target = 12 },
+        { campId = a, itemId = "Ore", target = 7 },
+        { campId = a, itemId = "Ore", target = 9.9 },
+        { campId = a, itemId = "Ore", target = 200, batchCount = 10 },
+        { campId = a, itemId = "Ore", target = 300, enabled = false },
+    })
+    equal(floors.global.Ore, 12)
+    equal(floors.byCamp[a].Ore, 9)
+    equal(reservation.playerSafetyFloors({}), nil)
 end)
 
 print(("%d service cases passed, %d failed"):format(passed, failed))

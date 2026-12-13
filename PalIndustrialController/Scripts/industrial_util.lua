@@ -31,19 +31,6 @@ function M.parseStrictInt(value, minVal, maxVal)
     return n
 end
 
-function M.parseTimestamp(value, allowZero)
-    if value == nil or value == "" or value == "-" then return nil end
-    local n = M.parseStrictInt(value, 0)
-    if not n then return nil end
-    if n == 0 and not allowZero then return nil end
-    return n
-end
-
-function M.trim(s)
-    if type(s) ~= "string" then return "" end
-    return (s:match("^%s*(.-)%s*$")) or ""
-end
-
 function M.hasControlOrTab(s)
     return type(s) ~= "string" or s:find("[\t\r\n%z]") ~= nil
 end
@@ -366,6 +353,19 @@ function M.modRefSet(modRef, key, value)
     local ok, err = pcall(rawSetShared, modRef, key, value)
     if not ok then return false, tostring(err) end
     return true
+end
+
+function M.truncateUtf8Bytes(value, limit)
+    local valid, firstInvalid = utf8.len(value)
+    if not valid then value = value:sub(1, firstInvalid - 1) end
+    if #value <= limit then return value end
+    return value:sub(1, utf8.offset(value, 0, limit + 1) - 1)
+end
+
+function M.writeLedger(path, lines, customWriter)
+    if type(customWriter) == "function" then return customWriter(path, lines) end
+    if type(lines) == "table" then lines = table.concat(lines, "\n") .. (#lines > 0 and "\n" or "") end
+    return M.atomicReplace(path, lines, true)
 end
 
 return M

@@ -59,7 +59,7 @@ function M.plan(snapshot, workforce, diagnostic, state, options)
         suitDistribution = {},
         summary = "",
     }
-    if not workforce or not workforce.readable then
+    if not workforce or not workforce.readable or workforce.fixedScanIncomplete then
         result.summary = "未读取实时帕鲁数据，跳过岗位优化分析。"
         return result
     end
@@ -117,7 +117,7 @@ function M.plan(snapshot, workforce, diagnostic, state, options)
             local bestReassign = nil
             for _, pal in ipairs(workers) do
                 local rank = pal.suitabilities and pal.suitabilities[suit] or 0
-                if rank > 0 and not (pal.disabled and pal.disabled[suit]) then
+                if not pal.dispatchUnknown and rank > 0 and not (pal.disabled and pal.disabled[suit]) then
                     if isUnhealthy(pal) then
                         result.actions[#result.actions + 1] = {
                             kind = "rest", camp = campId, palName = pal.name, suit = suit,
@@ -291,6 +291,7 @@ local function evaluateManagedRelease(entry, instKey, snapshot, wfReadable, palB
     if pal and pal.isFixed and pal.fixedWorkId and entry.workId and pal.fixedWorkId ~= entry.workId then
         return "player_reassigned", true, nil
     end
+    if pal and pal.dispatchUnknown then return nil, false, nil end
     if snapshot then
         if entry.kind == "gather" or entry.kind == "farm" then
             st = findById(snapshot.gatherers, entry.stationId)
@@ -439,6 +440,11 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
         summary = "",
     }
 
+    if workforce and workforce.fixedScanIncomplete then
+        result.mode, result.summary = "advisory", "固定派工信息未同步，保留当前岗位，暂不派工。"
+        return result
+    end
+
     local palByInst = {}
     local wfReadable = workforce ~= nil and workforce.readable == true
     if wfReadable then
@@ -577,7 +583,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
         for _, pal in ipairs(workforce.camps[campId] or {}) do
             local instKey = pal.instKey or ((campId or "") .. "/" .. (pal.characterId or pal.name or ""))
             local curSuit = pal.currentSuitability
-            if isTransportCapable(pal) and not isUnhealthy(pal) and (not pal.sleeping or isNocturnal(pal))
+            if not pal.dispatchUnknown and isTransportCapable(pal) and not isUnhealthy(pal) and (not pal.sleeping or isNocturnal(pal))
                 and not pal.isFixed and not activeManagedPals[instKey] and not busyOnActiveStation[instKey]
                 and not busyOnAnyRanch[instKey] and not (curSuit ~= nil and criticalInfraSuits[curSuit] == true)
                 and not releasedPals[instKey] and not chosenPals[instKey] then
@@ -611,7 +617,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
         local onCriticalInfra = curSuit ~= nil and criticalInfraSuits[curSuit] == true and curSuit ~= suit
         local protectTransport = suit ~= 12 and campId ~= nil and campHasBuffered[campId] == true
             and isTransportCapable(pal) and (freeTransportCount[campId] or 0) <= 1
-        if rank <= 0 or (pal.disabled and pal.disabled[suit]) or pal.isFixed
+        if pal.dispatchUnknown or rank <= 0 or (pal.disabled and pal.disabled[suit]) or pal.isFixed
             or activeManagedPals[instKey] or busyOnActiveStation[instKey]
             or (excludeMap and excludeMap[instKey]) or isStallExcluded(stationId, instKey)
             or onCriticalInfra or protectTransport or releasedPals[instKey] or chosenPals[instKey]
@@ -679,7 +685,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                         local blockedByTransport = suit ~= 12 and target.camp ~= nil
                             and campHasBuffered[target.camp] == true and isTransportCapable(pal)
                             and (freeTransportCount[target.camp] or 0) == 0
-                        if pal and not playerFixedElsewhere and not busyElsewhere
+                        if pal and not pal.dispatchUnknown and not playerFixedElsewhere and not busyElsewhere
                             and (not spec.checkRanch or not busyOnAnyRanch[instKey])
                             and not onCriticalInfra and not blockedByTransport
                             and not isStallExcluded(target.id, instKey)

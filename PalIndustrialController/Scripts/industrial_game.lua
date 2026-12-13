@@ -2696,6 +2696,28 @@ function M.experimentalAssignWorker(context, campId, workId, individualId, optio
     return callBaseCampWorkerRpc(context, campId, workId, individualId, "RequestFixedAssignWorkInBaseCamp_ToServer")
 end
 
+-- A Ready snapshot can become stale between native mission, team and start calls.
+local function requireReadyExpedition(model)
+    if not M.valid(model) or model.bDisposed then error("远征所已移除", 0) end
+    if model.State ~= 1 then error("远征所未处于待命状态", 0) end
+end
+
+local function releaseExpeditionTeam(context, expedition, allowFallback)
+    if not context.pc.HasAuthority or not context.pc:HasAuthority() then return false end
+    local model, ui = expedition.model, expedition.uiModel
+    requireReadyExpedition(model)
+    if M.valid(ui) and ui.RequestUnselectAll then
+        local released = pcall(function() ui:RequestUnselectAll() end)
+        if released or not allowFallback then return released end
+    end
+    local player = context.playerState
+    local pid = player and (player.GetPlayerId and player:GetPlayerId() or player.PlayerId)
+    if type(pid) ~= "number" or not model.RequestUnselectAll_ServerInternal then return false end
+    requireReadyExpedition(model)
+    model:RequestUnselectAll_ServerInternal(pid)
+    return true
+end
+
 -- Expedition auto-dispatch supporting both UPalUIMapObjectCharacterTeamMissionModel (mission select +
 -- auto-team + CanStartMission + start) and direct UPalMapObjectCharacterTeamMissionModel fallback.
 -- Verified signatures in CXXHeaderDump/Pal.hpp:26694-26696 & 36531-36552.
@@ -2726,7 +2748,7 @@ function M.startExpedition(context, expedition, options)
             error("仅限单人或房主权威端执行")
         end
         local model = expedition.model
-        if model.bDisposed then error("远征所已移除") end
+        requireReadyExpedition(model)
 
         if options.requireMissionMatch then
             if not missionId or missionId == "" then return false, "没有与短缺材料匹配的远征任务" end
@@ -2748,20 +2770,21 @@ function M.startExpedition(context, expedition, options)
                 um:RequestSelectMission(FName(missionId))
             end
             if um.RequestSelectAuto then
+                requireReadyExpedition(model)
                 didSelect = true
                 um:RequestSelectAuto()
             end
             if um.CanStartMission and um:CanStartMission() ~= true then
-                return false, "帕鲁终端可用帕鲁或属性战力未满足远征要求（已自动释放选队）"
+                return false, "帕鲁终端可用帕鲁或属性战力未满足远征要求"
             end
-            if um.RequestStartMission then
-                um:RequestStartMission()
-            end
+            if not um.RequestStartMission then return false, "远征所发车接口不可用" end
+            requireReadyExpedition(model)
+            um:RequestStartMission()
             local st = (um.GetCurrentState and um:GetCurrentState()) or model.State
             if st == 2 or model.State == 2 then
                 return true, missionId or expedition.targetMissionId
             end
-            return false, "远征队条件未满足，未出发（已自动释放选队）"
+            return false, "远征队条件未满足，未出发"
         end
 
         local playerId = context.playerState.GetPlayerId and context.playerState:GetPlayerId() or context.playerState.PlayerId
@@ -2772,34 +2795,21 @@ function M.startExpedition(context, expedition, options)
             error("远征所发车接口不可用")
         end
         if model.RequestSelectAuto_ServerInternal then
+            requireReadyExpedition(model)
             didSelect = true
             model:RequestSelectAuto_ServerInternal(playerId)
         end
+        requireReadyExpedition(model)
         model:RequestStartMission_ServerInternal(playerId)
         if model.State == 2 then
             return true, missionId
         end
-        return false, "远征队条件未满足，未出发（已自动释放选队）"
+        return false, "远征队条件未满足，未出发"
     end)
 
-    -- CRITICAL: Guarantee rollback even if an exception was thrown after RequestSelectAuto*!
-    if didSelect and (not ok or started ~= true) and M.valid(expedition.model) then
-        local stNow = nil
-        pcall(function() stNow = expedition.model.State end)
-        if stNow ~= 2 then
-            local rolledBack = false
-            if hasUi and M.valid(expedition.uiModel) and expedition.uiModel.RequestUnselectAll then
-                rolledBack = pcall(function() expedition.uiModel:RequestUnselectAll() end)
-            end
-            if not rolledBack and expedition.model.RequestUnselectAll_ServerInternal then
-                pcall(function()
-                    local pid = context.playerState.GetPlayerId and context.playerState:GetPlayerId() or context.playerState.PlayerId
-                    if type(pid) == "number" then
-                        expedition.model:RequestUnselectAll_ServerInternal(pid)
-                    end
-                end)
-            end
-        end
+    -- A failed call can still have changed the native state. Only release a confirmed idle team.
+    if didSelect and (not ok or started ~= true) then
+        pcall(releaseExpeditionTeam, context, expedition, true)
     end
 
     if not ok then
@@ -2817,19 +2827,7 @@ function M.unselectExpeditionPals(context, expedition)
         return false
     end
     if expedition.state ~= 1 then return false end
-    local ok, done = pcall(function()
-        if not context.pc.HasAuthority or not context.pc:HasAuthority() then return false end
-        if M.valid(expedition.uiModel) and expedition.uiModel.RequestUnselectAll then
-            expedition.uiModel:RequestUnselectAll()
-            return true
-        end
-        local playerId = context.playerState and (context.playerState.GetPlayerId and context.playerState:GetPlayerId() or context.playerState.PlayerId)
-        if type(playerId) == "number" and expedition.model.RequestUnselectAll_ServerInternal then
-            expedition.model:RequestUnselectAll_ServerInternal(playerId)
-            return true
-        end
-        return false
-    end)
+    local ok, done = pcall(releaseExpeditionTeam, context, expedition, false)
     return ok and done == true
 end
 

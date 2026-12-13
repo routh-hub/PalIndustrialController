@@ -5,3 +5,7 @@
 /PalIndustrialController/orders-*.tsv*
 /PalIndustrialController/config-*.tsv*
 /PalIndustrialController/blueprint-*.tsv*
+
+# Local service ledgers and atomic counterparts
+demands-*.tsv*
+reservations-*.tsv*

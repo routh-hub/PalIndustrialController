@@ -564,6 +564,7 @@ function M.goalConsole(snapshot, goalRows, state)
         itemLabel = state.itemLabel,
         itemId = state.itemId,
         selectedStock = state.selectedStock,
+        selectedGuildShared = state.selectedGuildShared,
         selectedStatus = state.selectedStatus,
         selectedReason = state.selectedReason,
         selectedPending = state.selectedPending,

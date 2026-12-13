@@ -137,7 +137,7 @@
   - `hysteresisPct` (`integer`, 可选, 默认 `10`): `0..50`
   - `idempotencyKey` (`string`, 可选): `1..128` 字符，按 `sourceMod|idempotencyKey` 幂等去重
   - `owner` (`string`, 可选, 默认 `sourceMod`): `1..64` 字符
-  - `meta` (`table`, 可选): 最多保留 8 个键值，字符串截断至 128 字符
+  - `meta` (`table`, 可选): 最多保留 8 个键值，字符串最多保留 128 字节，保留完整 UTF-8 字符
 - **返回 `data`**：`{ demandId, status, deduplicated, demand }`。非去重创建时触发 `demand.created` 事件。
 
 #### 4. `UpdateDemand(demandId, changes)` / `UpdateDemand({ demandId, changes | ... })`
@@ -251,7 +251,7 @@
 
 `industrial_events` 维护严格 FIFO 队列与 64 槽环形缓冲区（`ringSize = 64`，`maxPending = 256`，每 tick 最多刷新 `maxFlushPerTick = 32`）。
 
-- **去重策略**：**非终态事件**默认有 `dedupCooldownSec = 2` 秒去重冷却（按 `topic|dedupKey/demandId/orderId`）；**终态事件（15 个）永不因去重或队列满丢弃**。
+- **去重策略**：**非终态事件**默认有 `dedupCooldownSec = 2` 秒去重冷却（按 `topic|dedupKey/demandId/orderId`）；终态事件不走去重冷却，满队列时优先保留；如果整条队列都是终态且仍有新终态进入，最旧事件会被淘汰。消费者重连或发现序号缺口时应重新查询状态。
 
 | 分类 | 主题 (`topic`) | 终态 (`TERMINAL_TOPICS`) | 典型触发时机 |
 | --- | --- | --- | --- |

@@ -3,9 +3,6 @@ local M = {}
 local util = require("industrial_util")
 local json = require("industrial_json")
 
-local okJournal, journal = pcall(require, "industrial_journal")
-if not okJournal or type(journal) ~= "table" then journal = nil end
-
 local okGoal, goalMod = pcall(require, "industrial_goal")
 if not okGoal or type(goalMod) ~= "table" then goalMod = nil end
 
@@ -28,12 +25,6 @@ local ACTIVE_STATUS = { pending = true, running = true, blocked = true }
 local HEALTHY_DIAG_CODES = {
     ready = true, queue = true, delivery = true, prerequisite = true, covered = true,
 }
-
-local function replaceFile(path, lines, replaceFn)
-    if type(replaceFn) == "function" then return replaceFn(path, lines) end
-    if journal and type(journal.replace) == "function" then return journal.replace(path, lines) end
-    return util.atomicReplace(path, #lines > 0 and (table.concat(lines, "\n") .. "\n") or "")
-end
 
 local function nowTs(now)
     local n = tonumber(now)
@@ -96,7 +87,7 @@ local function sanitizeMeta(rawMeta)
         local v = rawMeta[k]
         if type(v) == "string" then
             v = v:gsub("[\r\n\t%z]", " ")
-            if #v > 128 then v = v:sub(1, 128) end
+            v = util.truncateUtf8Bytes(v, 128)
         end
         out[k] = v
     end
@@ -492,7 +483,7 @@ function M.write(path, store, replaceFn)
     end
     lines[#lines + 1] = "END\t" .. (#lines - 1)
 
-    local ok, err = replaceFile(path, lines, replaceFn)
+    local ok, err = util.writeLedger(path, lines, replaceFn)
     if ok then store.dirty = false end
     return ok, err
 end
@@ -761,12 +752,14 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
     store = ensureStore(store)
     local compiled, demandByGoalId = {}, {}
     local groups, seenPlayerDemand, hasActiveExternal = {}, {}, false
+    local held = snapshot and snapshot.heldNativeDemandIds or {}
     now = nowTs(now)
 
     -- Single pass over store.byId: detect active externals and group active demands simultaneously.
     if store then
         for _, d in pairs(store.byId) do
-            if type(d) == "table" and ACTIVE_STATUS[d.status] and (d.deadlineAt == nil or now < d.deadlineAt) then
+            if type(d) == "table" and not held[d.demandId] and ACTIVE_STATUS[d.status]
+                and (d.deadlineAt == nil or now < d.deadlineAt) then
                 if d.sourceMod == "player" then seenPlayerDemand[d.demandId] = true
                 else hasActiveExternal = true end
                 local campId = util.normalizeCampId(d.deliveryCamp)
@@ -778,7 +771,7 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
     -- Backwards-compatible fast path: zero active external demands -> exact v0.8.0 solo-player behavior.
     if not hasActiveExternal then
         for _, g in ipairs(playerGoalList or {}) do
-            if type(g) == "table" and g.itemId then
+            if type(g) == "table" and g.itemId and not held[playerDemandId(g)] then
                 local cloned, goalId, demandId = clonePlayerGoal(g, snapshot)
                 compiled[#compiled + 1] = cloned
                 demandByGoalId[goalId] = { demandId }
@@ -794,7 +787,7 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
             local goalId = g.id or makeGoalId(campId, g.itemId)
             playerGoalById[goalId] = g
             local plrDemandId = playerDemandId(g)
-            if not seenPlayerDemand[plrDemandId] and store.byId[plrDemandId] == nil
+            if not held[plrDemandId] and not seenPlayerDemand[plrDemandId] and store.byId[plrDemandId] == nil
                 and g.enabled ~= false and not (g.batchCount ~= nil and g.completed == true) then
                 local isBatch = g.batchCount ~= nil
                 addGroupDemand(groups, goalId, campId, g.itemId, {

@@ -590,6 +590,22 @@ test("2.1 EventBus covers all 23 topics, dedup cooldown & terminal topic immunit
     assert(t1 and t2 and t2.seq == t1.seq + 1, "terminal topic must never be deduplicated")
 end)
 
+test("2.2 EventBus never evicts a full terminal queue for progress", function()
+    local bus = events.newBus({ maxPending = 2 })
+    local seen = {}
+    events.subscribe(bus, "watch", "*", function(env) seen[#seen + 1] = env.topic end)
+    events.emit(bus, events.TOPICS.DEMAND_COMPLETED, {}, 100)
+    events.emit(bus, events.TOPICS.TRANSFER_COMPLETED, {}, 100)
+    events.emit(bus, events.TOPICS.DEMAND_PROGRESS, {}, 100)
+    equal(bus.droppedCount, 1)
+    equal(events.flush(bus), 2)
+    equal(seen[1], events.TOPICS.DEMAND_COMPLETED)
+    equal(seen[2], events.TOPICS.TRANSFER_COMPLETED)
+    equal(bus.seq, 2)
+    -- Rejected progress neither advances the ring cursor nor suppresses a retry.
+    equal(assert(events.emit(bus, events.TOPICS.DEMAND_PROGRESS, {}, 100)).seq, 3)
+end)
+
 test("2.2 EventBus re-entrancy, storm cap, strict ModRef primitives, 64-slot ring wrap-around & session reset", function()
     local bus = events.newBus({
         sessionToken = "sess_ring",

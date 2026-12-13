@@ -20,7 +20,7 @@ local isFiniteNumber, normalizeCampId = util.isFiniteNumber, util.normalizeCampI
 local M = {}
 
 M.API_VERSION = "1.0.0"
-M.MOD_VERSION = "1.0.2-rc.3"
+M.MOD_VERSION = "1.0.2-rc.4"
 M.PROTOCOL = "json-modref-v1"
 M.RPC_SLOTS = 16
 M.MAX_RPC_PER_TICK = 8
@@ -154,24 +154,7 @@ local function getEventBus(svc) return getDepTable(svc, "getEventBus", "eventBus
 local function resolveSafetyFloors(svc, snap)
     local floors = resolveDep(svc.deps, "getSafetyFloors", nil, nil, snap)
     if floors then return floors end
-    local goals = resolveDep(svc.deps, "getPlayerGoals", nil, nil)
-    if not goals or #goals == 0 then return nil end
-    local globalFloors, byCamp, hasAny = {}, {}, false
-    for i = 1, #goals do
-        local g = goals[i]
-        if type(g) == "table" and g.enabled ~= false and type(g.itemId) == "string" and g.itemId ~= ""
-            and g.batchCount == nil and isFiniteNumber(g.target) and g.target > 0 then
-            local target, cid = math.floor(g.target), normalizeCampId(g.campId)
-            if cid == "*" then
-                globalFloors[g.itemId] = math.max(globalFloors[g.itemId] or 0, target)
-            else
-                byCamp[cid] = byCamp[cid] or {}
-                byCamp[cid][g.itemId] = math.max(byCamp[cid][g.itemId] or 0, target)
-            end
-            hasAny = true
-        end
-    end
-    return hasAny and { global = globalFloors, byCamp = byCamp } or nil
+    return reservationMod.playerSafetyFloors(resolveDep(svc.deps, "getPlayerGoals", nil, nil))
 end
 
 local function persistenceError()

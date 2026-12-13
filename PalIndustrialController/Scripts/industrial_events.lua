@@ -242,18 +242,51 @@ function M.emit(bus, topic, payload, optsOrNow)
     end
 
     -- Dedup cooldown for non-terminal topics only; terminal topics are never dropped by dedup.
+    local dk
     if not M.TERMINAL_TOPICS[topic] then
         local keySuffix = dedupKey
         if keySuffix == nil then keySuffix = demandId end
         if keySuffix == nil then keySuffix = orderId end
-        local dk = topic .. "|" .. tostring(keySuffix or "")
+        dk = topic .. "|" .. tostring(keySuffix or "")
         local lastAt = bus.dedupAt[dk]
         if lastAt ~= nil and (now - lastAt) < bus.dedupCooldownSec then return nil, "deduplicated" end
-        if lastAt == nil then bus._dedupCount = (bus._dedupCount or 0) + 1 end
+    end
+
+    local pending = bus.pending
+    local head, tail = bus.pendingHead, bus.pendingTail
+    if not bus.dispatching then
+        head, tail = 1, #pending
+        bus.pendingHead = 1
+    end
+    if (tail - head + 1) >= bus.maxPending then
+        local dropIdx
+        for i = head, tail do
+            local entry = pending[i]
+            if entry ~= nil and not M.TERMINAL_TOPICS[entry.topic] then
+                dropIdx = i
+                break
+            end
+        end
+        bus.droppedCount = bus.droppedCount + 1
+        if not dropIdx and not M.TERMINAL_TOPICS[topic] then
+            if immediate and not bus.dispatching then M.flush(bus, modRef, now) end
+            return nil, "queue_full"
+        end
+        dropIdx = dropIdx or head
+        if dropIdx == head and bus.dispatching then
+            pending[head] = nil
+            bus.pendingHead = head + 1
+        else
+            for i = dropIdx, tail - 1 do pending[i] = pending[i + 1] end
+            pending[tail] = nil
+            tail = tail - 1
+        end
+    end
+    if dk then
+        if bus.dedupAt[dk] == nil then bus._dedupCount = (bus._dedupCount or 0) + 1 end
         bus.dedupAt[dk] = now
         pruneDedupIfNeeded(bus, now)
     end
-
     local cleanPayload = json.sanitize(payload)
     bus.seq = bus.seq + 1
     local seq = bus.seq
@@ -263,31 +296,6 @@ function M.emit(bus, topic, payload, optsOrNow)
     }
     bus.ring[((seq - 1) % bus.ringSize) + 1] = envelope
 
-    local pending = bus.pending
-    local head, tail = bus.pendingHead, bus.pendingTail
-    if not bus.dispatching then
-        head, tail = 1, #pending
-        bus.pendingHead = 1
-    end
-    if (tail - head + 1) >= bus.maxPending then
-        local dropIdx = head
-        for i = head, tail do
-            local entry = pending[i]
-            if entry ~= nil and not M.TERMINAL_TOPICS[entry.topic] then
-                dropIdx = i
-                break
-            end
-        end
-        if dropIdx == head and bus.dispatching then
-            pending[head] = nil
-            bus.pendingHead = head + 1
-        else
-            for i = dropIdx, tail - 1 do pending[i] = pending[i + 1] end
-            pending[tail] = nil
-            tail = tail - 1
-        end
-        bus.droppedCount = bus.droppedCount + 1
-    end
     tail = tail + 1
     pending[tail] = envelope
     bus.pendingTail = tail

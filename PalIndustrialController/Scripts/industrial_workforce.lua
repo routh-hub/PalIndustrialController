@@ -867,31 +867,39 @@ end
 local function scanOneWorkAssignItem(items, i, work, idState, fixedByPal)
     local elem = unwrapParam(items[i])
     local wa = elem and elem.WorkAssign
-    if not isValid(wa) then return end
-    if wa.IsAssigned and wa:IsAssigned() == true and wa.IsFixed and wa:IsFixed() == true then
-        local idObj = (wa.GetAssignedIndividualId and wa:GetAssignedIndividualId()) or wa.AssignedIndividualId
-        local instKey = idObj and guidHex(idObj.InstanceId)
-        if instKey then
-            if not idState.resolved then
-                idState.resolved = true
-                local okWk, wk = pcall(readWorkIdHex, work)
-                if okWk then idState.workKey = wk end
-            end
-            fixedByPal[instKey] = idState.workKey or ""
-        end
+    if not isValid(wa) then return false end
+    local assigned = wa:IsAssigned()
+    if type(assigned) ~= "boolean" then return false end
+    if not assigned then return end
+    local fixed = wa:IsFixed()
+    if type(fixed) ~= "boolean" then return false end
+    if not fixed then return end
+    local idObj = (wa.GetAssignedIndividualId and wa:GetAssignedIndividualId()) or wa.AssignedIndividualId
+    local instKey = idObj and guidHex(idObj.InstanceId)
+    if not instKey then return false end
+    if not idState.resolved then
+        idState.resolved = true
+        local okWk, wk = pcall(readWorkIdHex, work)
+        if okWk then idState.workKey = wk end
     end
+    fixedByPal[instKey] = idState.workKey or ""
 end
 
 local function scanOneWorkBase(work, campById, fixedByPal)
     if not isValid(work) then return end
     local okBc, workCampHex = pcall(readWorkCampHex, work)
     if okBc and workCampHex and not campById[workCampHex] then return end
-    local items = work.AssignRepInfoArray and work.AssignRepInfoArray.Items
-    if not items then return end
+    local rep = work.AssignRepInfoArray
+    if not rep then return end
+    local items = rep.Items
+    if not items then return false end
     local idState = { resolved = false, workKey = nil }
+    local complete = #items <= 16
     for i = 1, math.min(#items, 16) do
-        pcall(scanOneWorkAssignItem, items, i, work, idState, fixedByPal)
+        local ok, read = pcall(scanOneWorkAssignItem, items, i, work, idState, fixedByPal)
+        if not ok or read == false then complete = false end
     end
+    return complete
 end
 
 local function readSlotContainerHex(save)
@@ -902,6 +910,11 @@ end
 local function readIndivBaseCampHex(indiv)
     local rawBc = indiv.BaseCampId or (indiv.GetBaseCampId and indiv:GetBaseCampId())
     return guidHex(rawBc)
+end
+
+local function readExpeditionState(indiv)
+    if not indiv.IsAssignedToExpedition then return false end -- older builds
+    return indiv:IsAssignedToExpedition()
 end
 
 local function checkIsOtomo(indiv)
@@ -928,13 +941,16 @@ end
 local function readDisabledSuitabilities(save, disabled)
     local offList = save and save.WorkSuitabilityOptionInfo and save.WorkSuitabilityOptionInfo.OffWorkSuitabilityList
     if not offList then return end
+    local complete = #offList <= 32
     for i = 1, math.min(#offList, 32) do
         local val = unwrapParam(offList[i])
-        if isFiniteNumber(val) then
-            local idx = math.floor(val)
-            if idx == val and idx >= 1 and idx <= 13 then disabled[idx] = true end
+        if not isFiniteNumber(val) then
+            complete = false
+        elseif val == math.floor(val) and val >= 1 and val <= 13 then
+            disabled[val] = true
         end
     end
+    return complete
 end
 
 local function readStomachRate(indiv, save)
@@ -1004,7 +1020,7 @@ local function scanOneWorker(indiv, campByContainerId, campById, fixedByPal, acc
     end
     if not campKey then return end
 
-    local okExp, onExpedition = pcall(readPalField, indiv, nil, "IsAssignedToExpedition", nil)
+    local okExp, onExpedition = pcall(readExpeditionState, indiv)
     if okExp and onExpedition == true then return end
 
     local okOtomo, isOtomo = pcall(checkIsOtomo, indiv)
@@ -1042,7 +1058,7 @@ local function scanOneWorker(indiv, campByContainerId, campById, fixedByPal, acc
 
     local passives, disabled = {}, {}
     pcall(readPassiveSkills, save, passives)
-    pcall(readDisabledSuitabilities, save, disabled)
+    local okDisabled, disabledRead = pcall(readDisabledSuitabilities, save, disabled)
 
     local okSan, rawSan = pcall(readPalField, indiv, save, "GetSanityValue", "SanityValue")
     local sanity = (okSan and isFiniteNumber(rawSan)) and math.max(0, math.min(100, rawSan)) or 100
@@ -1076,6 +1092,8 @@ local function scanOneWorker(indiv, campByContainerId, campById, fixedByPal, acc
         craftSpeeds = craftSpeeds,
         passives = passives,
         disabled = disabled,
+        -- Retain the worker for existing assignments; a failed read is not permission to dispatch.
+        dispatchUnknown = not okExp or onExpedition ~= false or not okDisabled or disabledRead == false,
         sanity = sanity,
         stomachRate = stomachRate,
         sickType = sickType,
@@ -1120,8 +1138,11 @@ function M.scanLiveWorkers(context, snapshot)
     local okWorks, works = pcall(FindAllOf, "PalWorkBase")
     if okWorks and type(works) == "table" then
         for _, work in ipairs(works) do
-            pcall(scanOneWorkBase, work, campById, fixedByPal)
+            local ok, complete = pcall(scanOneWorkBase, work, campById, fixedByPal)
+            if not ok or complete == false then result.fixedScanIncomplete = true end
         end
+    else
+        result.fixedScanIncomplete = true
     end
 
     -- 3. Enumerate UPalIndividualCharacterParameter and join with campByContainerId

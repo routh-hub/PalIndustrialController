@@ -1,10 +1,10 @@
-# 帕鲁工业总控 v1.0.2-rc.3
+# 帕鲁工业总控 v1.0.2-rc.4
 
 这是待实机验证的隔离候选，不是已发布更新。先在独立游戏副本与独立档案中验收，不要用候选覆盖正式游戏或正式存档。
 
 ## 安装与升级
 
-目标环境为 Windows Steam 版《幻兽帕鲁》与 UE4SS Experimental (Palworld)。完整技术文档见仓库 [docs/](../docs/) 目录与 [测试报告](../docs/TEST_REPORT.md)。
+目标环境为 Windows Steam 版《幻兽帕鲁》与 UE4SS Experimental (Palworld)。正式版文档见 [GitHub 仓库](https://github.com/routh-hub/PalIndustrialController)；测试包请按对应候选的隔离验收清单验证。
 
 1. **备份与准备**：关闭游戏，备份 `%LOCALAPPDATA%\Pal\Saved\SaveGames` 和旧版 `PalIndustrialController` 整个目录（含所有 `*.tsv`）。
 2. **安装 UE4SS**：在 Steam 创意工坊或 GitHub 安装并启用 UE4SS Experimental (Palworld)。
@@ -39,6 +39,4 @@ v1.0.0 重构为 **中性深石板（Neutral Dark Slate）** 低疲劳配色，�
 
 - **100% 单线程 GameThread & 跨 MOD 协同**：所有逻辑运行于 `TickWorldHUDs` 主线程；对外同时暴露 `_G.PalIndustrialService`（17 方法 + `abstractSimHook`）与 16 槽位纯原始类型 `ModRef` JSON-RPC（`json-modref-v1`）及 64 槽位事件环形缓冲。总控卸载或切图时通过 `RegisterLoadMapPreHook` 原子轮转 `PIC_SESSION_TOKEN` 并清理内存态与旧世界定时器。
 - **跨据点并发与守恒**：Journal v3 支持不同据点并发制造同一物品并支持大批量部分交付推进外部需求进度；同据点同物仍保持串行以保证基线差额守恒。
-- **卸载与回滚**：
-  - 禁用或卸载：先暂停补货并关闭游戏，将 `PalIndustrialController` 移出 `UE4SS/Mods/` 即可，原版已受理队列随存档保留。
-  - 回滚至 v0.8.0：暂停补货并关闭游戏，还原升级前备份的 `11` 脚本目录与 `orders-*.tsv`（v0.8.0 不读取 Journal v3），并移除 `demands-*.tsv` 与 `reservations-*.tsv`。详见 [升级与故障排查](../docs/UPGRADE_AND_TROUBLESHOOTING.md)。
+- **只禁用或卸载**：先暂停补货、关闭游戏，再移出 `PalIndustrialController`。原版已受理队列不会随之消失。回滚按上方流程还原同一时点的文件。

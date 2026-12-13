@@ -421,5 +421,34 @@ test("Exact already-moved cargo can settle a paused versioned player batch witho
     equal(#demand.allocateDelivery(store, "Ore", camp, 1, nil, 101, "plan:T_unlinked", true), 0)
 end)
 
+test("A temporarily unobservable station holds only its linked demands", function()
+    local store = demand.newStore()
+    local a, b = ("1"):rep(32), ("2"):rep(32)
+    local goals = {
+        { campId = a, itemId = "Ingot", target = 10, batchCount = 10, batchId = "a1" },
+        { campId = b, itemId = "Ingot", target = 10, batchCount = 10, batchId = "b1" },
+    }
+    demand.syncFromPlayerGoals(store, goals, {}, 100)
+    local snap = { heldNativeDemandIds = { [goal.playerDemandId(goals[1])] = true } }
+    local planned = demand.compilePlannerGoals(store, goals, snap, 101)
+    equal(#planned, 1); equal(planned[1].campId, b)
+    local ext = assert(demand.submit(store,
+        { sourceMod = "collector", itemId = "Ingot", deliveryCamp = "*", quantity = 10 }, 100))
+    snap.heldNativeDemandIds[ext.demandId] = true
+    planned = demand.compilePlannerGoals(store, goals, snap, 101)
+    equal(#planned, 1); equal(planned[1].campId, b)
+    snap.heldNativeDemandIds = nil
+    equal(#demand.compilePlannerGoals(store, goals, snap, 102), 3)
+end)
+
+test("Chinese metadata keeps complete UTF-8 characters at the 128-byte limit", function()
+    local store = demand.newStore()
+    local rec = assert(demand.submit(store, {
+        sourceMod = "utf8_test", itemId = "Ore", quantity = 1, meta = { label = ("铁"):rep(43) },
+    }, 100))
+    equal(#rec.meta.label, 126)
+    equal(utf8.len(rec.meta.label), 42)
+end)
+
 if failed ~= 0 then error(("%d passed, %d failed"):format(passed, failed), 0) end
 print(("%d ledger regression cases passed (Lua 5.4)"):format(passed))

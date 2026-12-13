@@ -481,5 +481,100 @@ test("I07 manual invalidation refreshes unlock eligibility and world reset reloa
     equal(snap.recipeAvailability.ChangedCore.unlocked, true)
 end)
 
+local function expeditionAttempt(path, state, onCall, retarget)
+    local calls = {}
+    local ctx = { pc = { IsValid = valid, HasAuthority = valid }, playerState = { IsValid = valid, PlayerId = 42 } }
+    local model = { IsValid = valid, State = state, TargetMissionId = name(retarget and "Other" or "Mine") }
+    local function callback(action)
+        return function()
+            calls[#calls + 1] = action
+            if action == "mission" then model.TargetMissionId = name("Mine") end
+            if onCall then onCall(model, action) end
+        end
+    end
+    model.RequestSelectAuto_ServerInternal = callback("team")
+    model.RequestStartMission_ServerInternal = callback("start")
+    model.RequestUnselectAll_ServerInternal = callback("release")
+    local ui = { IsValid = valid, CanStartMission = valid, RequestSelectMission = callback("mission"),
+        RequestSelectAuto = callback("team"), RequestStartMission = callback("start"),
+        RequestUnselectAll = callback("release"), GetCurrentState = function() return model.State end }
+    local exp = { state = 1, targetMissionId = "Mine", model = model, uiModel = path == "ui" and ui or nil }
+    local priorName = FName
+    FName = name
+    local ok, started, detail = pcall(game.startExpedition, ctx, exp,
+        { autoExpedition = true, missionId = "Mine", requireMissionMatch = true })
+    FName = priorName
+    assert(ok, started)
+    return started, table.concat(calls, ","), detail
+end
+
+test("Expedition rejects a stale Ready snapshot before choosing a mission or a team", function()
+    for _, path in ipairs({ "ui", "direct" }) do
+        for _, state in ipairs({ 2, 3, 0, false }) do
+            local started, calls = expeditionAttempt(path, state or nil)
+            equal(calls, "")
+            equal(started, false)
+        end
+    end
+    local started, calls = expeditionAttempt("ui", 3, nil, true)
+    equal(calls, "")
+    equal(started, false)
+end)
+
+test("Expedition rechecks native readiness after mission and team selection", function()
+    local started, calls = expeditionAttempt("ui", 1, function(model, action)
+        if action == "mission" then model.State = 3 end
+    end, true)
+    equal(calls, "mission")
+    equal(started, false)
+    for _, path in ipairs({ "ui", "direct" }) do
+        started, calls = expeditionAttempt(path, 1, function(model, action)
+            if action == "team" then model.State = 2 end
+        end)
+        equal(calls, "team")
+        equal(started, false)
+    end
+end)
+
+test("Expedition rollback requires confirmed Ready even on a launch exception", function()
+    for _, path in ipairs({ "ui", "direct" }) do
+        for _, state in ipairs({ 1, 2, 3, 0, false }) do
+            local started, calls = expeditionAttempt(path, 1, function(model, action)
+                if action == "start" then model.State = state or nil; error("launch failed") end
+            end)
+            equal(started, false)
+            equal(calls, state == 1 and "team,start,release" or "team,start")
+        end
+    end
+    local started, calls = expeditionAttempt("ui", 1, function(model, action)
+        if action == "release" then model.State = 3; error("UI closed") end
+    end)
+    equal(started, false)
+    equal(calls, "team,start,release")
+end)
+
+test("Explicit expedition cleanup also checks the live station", function()
+    local calls = 0
+    local ctx = { pc = { IsValid = valid, HasAuthority = valid } }
+    local exp = { state = 1, model = { IsValid = valid, State = 3 },
+        uiModel = { IsValid = valid, RequestUnselectAll = function() calls = calls + 1 end } }
+    equal(game.unselectExpeditionPals(ctx, exp), false)
+    equal(calls, 0)
+    exp.model.State = 1
+    equal(game.unselectExpeditionPals(ctx, exp), true)
+    equal(calls, 1)
+end)
+
+test("Goal panel receives separately authorized shared stock without changing normal stock", function()
+    local dashboard = require("industrial_dashboard")
+    local content = dashboard.goalConsole({ camps = {}, stock = { Ore = 3 } }, {},
+        { itemId = "Ore", selectedStock = 3, selectedPending = 2, selectedGuildShared = 8 })
+    equal(content.selectedStock, 3)
+    equal(content.selectedPending, 2)
+    equal(content.selectedGuildShared, 8)
+    local hidden = dashboard.goalConsole({ camps = {}, stock = { Ore = 3 } }, {}, { itemId = "Ore", selectedStock = 3 })
+    equal(hidden.selectedGuildShared, nil)
+end)
+
 print(("%d inventory cases passed, %d failed"):format(passed, failed))
 if failed > 0 then os.exit(1) end

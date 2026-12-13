@@ -3,9 +3,6 @@ local M = {}
 local util = require("industrial_util")
 local json = require("industrial_json")
 
-local okJournal, journal = pcall(require, "industrial_journal")
-if not okJournal or type(journal) ~= "table" then journal = nil end
-
 local HEADER_V1 = "PalIndustrialReservations\t1"
 local HEADER = "PalIndustrialReservations\t2"
 local CORRUPT_MSG = "预留配置文件损坏"
@@ -19,10 +16,20 @@ local VALID_STATUS = {
 }
 local LIVE_STATUS = { active = true, partial = true }
 
-local function replaceFile(path, lines, replaceFn)
-    if type(replaceFn) == "function" then return replaceFn(path, lines) end
-    if journal and type(journal.replace) == "function" then return journal.replace(path, lines) end
-    return util.atomicReplace(path, #lines > 0 and (table.concat(lines, "\n") .. "\n") or "")
+function M.playerSafetyFloors(goals)
+    if type(goals) ~= "table" or #goals == 0 then return nil end
+    local global, byCamp, hasAny = {}, {}, false
+    for _, g in ipairs(goals) do
+        if type(g) == "table" and g.enabled ~= false and type(g.itemId) == "string" and g.itemId ~= ""
+            and g.batchCount == nil and util.isFiniteNumber(g.target) and g.target > 0 then
+            local camp = util.normalizeCampId(g.campId)
+            if camp ~= "*" then byCamp[camp] = byCamp[camp] or {} end
+            local floors = byCamp[camp] or global
+            floors[g.itemId] = math.max(floors[g.itemId] or 0, math.floor(g.target))
+            hasAny = true
+        end
+    end
+    return hasAny and { global = global, byCamp = byCamp } or nil
 end
 
 local function nowTs(now)
@@ -392,7 +399,7 @@ function M.write(path, store, replaceFn)
     end
     lines[#lines + 1] = "END\t" .. (#lines - 1)
 
-    local ok, err = replaceFile(path, lines, replaceFn)
+    local ok, err = util.writeLedger(path, lines, replaceFn)
     if ok then store.dirty = false end
     return ok, err
 end
@@ -771,13 +778,17 @@ function M.commit(store, reservationId, amount, now, receiptId)
             return copyReservation(r), nil, true
         end
     elseif store.inFlight[reservationId] then return nil, "reservation_in_flight" end
-    if not LIVE_STATUS[r.status] then return nil, "reservation_not_active" end
+    -- Expiry blocks new commitments, not settlement of a verified move.
+    now = nowTs(now)
+    if not LIVE_STATUS[r.status] or (not receiptId and r.expiresAt and now >= r.expiresAt) then
+        return nil, "reservation_not_active"
+    end
     if (r.reservedQty or 0) <= 0 then return nil, "reservation_empty" end
 
     if receiptId and requested and requested > r.reservedQty then return nil, "reservation_amount_exceeded" end
     local commitAmt = requested and math.min(r.reservedQty, requested) or r.reservedQty
 
-    r.committedQty, r.reservedQty, r.updatedAt = (r.committedQty or 0) + commitAmt, r.reservedQty - commitAmt, nowTs(now)
+    r.committedQty, r.reservedQty, r.updatedAt = (r.committedQty or 0) + commitAmt, r.reservedQty - commitAmt, now
     if r.reservedQty <= 0 then r.reservedQty, r.status = 0, "committed" end
     if receiptId then store.receipts[receiptId] = { reservationId = reservationId, amount = requested } end
     store.dirty = true

@@ -9344,7 +9344,7 @@ test("Main alerts on unchanged staged output at 90 seconds and clears it after v
         equal(output.StackCount, 0)
         equal(h.world.stockByCamp[destination][ingot], 2)
         equal(h.hasActiveText(notice), false)
-        equal(h.hasActiveText("无需人工干预"), true)
+        equal(h.hasActiveText("暂无异常提醒"), true)
         equal(assert(journal.read(h.ordersPath))[ingot], nil)
         equal(assert(require("industrial_goal").read(h.goalsPath))[1].completed, true)
     end, debug.traceback)
@@ -17545,6 +17545,103 @@ test("v1.0.2 F10 first empty output sample blocks remote production and transfer
     end
 end)
 
+local function checkUnreadableBatch(owner, remoteOre, failure)
+    local goal, observe, wall = require("industrial_goal"), journal.observe, 1700200900
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50, Ingot = 0 } },
+            { name = "Beta", stock = { Ore = remoteOre } } },
+        fixedTime = function() return wall end, preSeed = seedRemoteConfig,
+    })
+    local ok, err = xpcall(function()
+        local alpha, beta = h.world.camps[1], h.world.camps[2]
+        local furnace, remote = h.world.stations[1], h.addStation(beta, 302, { "refine_ingot" })
+        local output = managedOutput(h, 1)
+        local slot = output:GetSlotId()
+        output.ContainerId, output.SlotIndex = slot.ContainerId, slot.SlotIndex
+        local requests, moves, unreadable, empty = {}, 0, 0, 0
+        h.controls.productionRequest = function(factory, count)
+            local request = { factory = factory, count = count }
+            requests[#requests + 1] = request
+            local records = assert(journal.read(h.ordersPath))
+            local row = assert(journal.findByStation(records, game.guid(factory:GetInstanceId())))
+            request.id = row.demandIds[1]
+        end
+        h.controls.moveRequest = function() moves = moves + 1 end
+        journal.observe = function(record, snap, now)
+            local state, missing, delta = observe(record, snap, now)
+            if state == "unobservable" and record.second == alpha.hex then unreadable = unreadable + 1 end
+            if state == "checking_native_end" then empty = empty + 1 end
+            return state, missing, delta
+        end
+        local function tick()
+            wall = wall + 10
+            h.advanceClock(10); h.fireLoop(); h.runAllDelays()
+        end
+        h.pressKey("F10"); h.runAllDelays()
+        local api = _G.PalIndustrialService
+        local function submit(source, camp, quantity)
+            local env = api.SubmitDemand({ sourceMod = source, deliveryCamp = camp,
+                mode = "batch", quantity = quantity, itemId = "Ingot" })
+            assert(env.ok, env.error and env.error.code)
+            return env.data.demandId
+        end
+        local id
+        if owner == "player" then
+            h.clickButtonByText("金属锭"); h.setTargetInput("10")
+            h.clickButtonByText("设定并执行"); h.runAllDelays(); tick()
+            id = goal.playerDemandId(assert(goal.read(h.goalsPath))[1])
+        else
+            id = submit("Primary", "*", 10)
+            h.clickButtonByText("继续运行"); h.runAllDelays(); tick(); tick()
+        end
+        local initial = assert(journal.read(h.ordersPath)).Ingot
+        assert(initial.seen and initial.managedPickup and initial.bufferKey)
+        equal(initial.demandIds[1], id); equal(initial.second, alpha.hex)
+        equal(#requests, 1); equal(requests[1].factory, furnace); equal(requests[1].count, 10)
+        equal(requests[1].id, id)
+        local getter = furnace[failure]
+        if failure == "camp" then
+            alpha.active, h.world.currentCampIndex = false, 2
+        else
+            furnace[failure] = function() error("simulated native read failure") end
+        end
+        tick(); tick()
+        assert(unreadable > 0 and empty == 0, "must lose visibility without a prior empty-slot sample")
+        equal(#requests, 1); equal(moves, 0); equal(remote._remain, 0)
+        local held = assert(journal.read(h.ordersPath)).Ingot
+        equal(held.orderId, initial.orderId); equal(held.demandIds[1], id)
+        equal(held.delivered, 0); equal(held.manual, false)
+        if remoteOre > 0 and owner == "player" then
+            -- Another base's independent batch of the same item is not a replacement.
+            local other = submit("Independent", beta.hex, 3)
+            tick()
+            equal(#requests, 2); equal(requests[2].id, other)
+            equal(requests[2].factory, remote); equal(requests[2].count, 3)
+        elseif remoteOre > 0 and failure ~= "camp" then
+            -- Once the original queue is readable, three newly requested units are legitimate.
+            furnace[failure] = getter
+            assert(api.UpdateDemand({ sourceMod = "Primary", demandId = id, quantity = 13 }).ok)
+            tick()
+            equal(#requests, 2); equal(requests[2].id, id)
+            equal(requests[2].factory, remote); equal(requests[2].count, 3)
+        end
+    end, debug.traceback)
+    journal.observe = observe
+    h.cleanup()
+    if not ok then error(owner .. "/" .. failure .. ": " .. err, 0) end
+end
+
+test("v1.0.2 unreadable managed production neither duplicates a batch nor stalls independent work", function()
+    checkUnreadableBatch("player", 50, "GetProductSlot")
+    checkUnreadableBatch("external", 50, "GetProductSlot")
+    checkUnreadableBatch("external", 50, "camp")
+end)
+
+test("v1.0.2 an unreadable accepted queue must not trigger remote replacement material transfers", function()
+    checkUnreadableBatch("player", 0, "GetRemainCreateNum")
+    checkUnreadableBatch("external", 0, "GetRemainCreateNum")
+end)
+
 test("v1.0.2 F10 edits keep the active batch, but acknowledging a deleted batch cannot pause its replacement", function()
     withLivePlayerBatch(function(h, station, output, stock, read, tick, set)
         local first, order = read()
@@ -18106,6 +18203,96 @@ for _, kind in ipairs({ "gatherer", "expedition" }) do
         end)
     end
 end
+
+test("Unmatched live and button searches clear the old selection; paging preserves a deliberate pick", function()
+    local h = newMainHarness({
+        hookMode = true, recipes = {}, stations = false,
+        camps = { { name = "Alpha", stock = { Ore = 3, B = 2, C = 2, D = 2, E = 2 } } },
+        itemNames = { Ore = "A_Ore", B = "Bravo", C = "Charlie", D = "Delta", E = "Echo" },
+    })
+    local ok, err = xpcall(function()
+        local function click(label)
+            local button = assert(h.findButtonByText(label), label)
+            button._pressed = true; h.tickHud(0.016)
+            button._pressed = false; h.tickHud(0.016)
+        end
+        h.tickHud(0.016)
+        h.setKey("F10", true); h.tickHud(0.016); h.setKey("F10", false)
+        for _ = 1, 32 do h.tickHud(0.016) end
+        local goal = require("industrial_goal")
+        for _, live in ipairs({ false, true }) do
+            h.setSearchInput("Ore"); click("搜索")
+            assert(h.hasActiveText("✓ A_Ore"))
+            if live then h.panel.focusSearch({ pc = h.pc }) end
+            h.setSearchInput("ZzzzNoMatch")
+            if live then h.tickHud(0.25) else click("搜索") end
+            equal(h.hasActiveText("A_Ore"), false)
+            h.setTargetInput("12"); click("设定并执行")
+            assert(h.hasActiveText("请先搜索或点选目标物品"))
+            equal(#assert(goal.read(h.goalsPath)), 0)
+        end
+        h.setSearchInput(""); click("搜索"); click("Bravo"); click("›")
+        assert(h.hasActiveText("已选：Bravo"))
+        h.setTargetInput("12"); click("设定并执行")
+        local rows = assert(goal.read(h.goalsPath))
+        equal(#rows, 1)
+        equal(rows[1].itemId, "B")
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end)
+
+test("v1.0.2 a throwing ledger reader on HUD reentry cannot reuse IDs or accept writes before recovery", function()
+    local demand, reservation = require("industrial_demand"), require("industrial_reservation")
+    for _, ledger in ipairs({ demand, reservation }) do
+        local read, attempts = ledger.read, 0
+        local h = newMainHarness({
+            hookMode = true, fixedTime = 1700020011,
+            camps = { { name = "Alpha", stock = { Ore = 30 } } },
+        })
+        local ok, err = xpcall(function()
+            local function submit(qty)
+                return _G.PalIndustrialService.SubmitDemand({
+                    sourceMod = "read_fault", itemId = "Ore", quantity = qty, mode = "batch",
+                })
+            end
+            local path = h.ordersPath:gsub("orders%-", "demands-")
+            local function bytes()
+                local f = assert(io.open(path, "rb"))
+                local data = f:read("*a"); f:close()
+                return data
+            end
+            h.tickHud(3)
+            local first = submit(7)
+            assert(first.ok, first.error and first.error.code)
+            local before = bytes()
+            h.fireLoadMapPre()
+            ledger.read = function()
+                attempts = attempts + 1
+                error("interrupted ledger read")
+            end
+            h.tickHud(3); h.tickHud(2)
+            assert(attempts > 0)
+            local denied = submit(2)
+            equal(denied.ok, false)
+            assert(denied.error.code == "persistence_failed" or denied.error.code == "service_unavailable")
+            equal(bytes(), before)
+            h.fireLoadMapPre()
+            equal(bytes(), before)
+            ledger.read = read
+            h.tickHud(3)
+            local recovered = submit(2)
+            assert(recovered.ok, recovered.error and recovered.error.code)
+            assert(recovered.data.demandId ~= first.data.demandId)
+            local rows = assert(demand.read(path)).byId
+            equal(rows[first.data.demandId].quantity, 7)
+            equal(rows[recovered.data.demandId].quantity, 2)
+        end, debug.traceback)
+        ledger.read = read
+        h.cleanup()
+        if not ok then error(err, 0) end
+    end
+end)
 
 assert(loadfile("PalIndustrialController/Scripts/main.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_config.lua"))

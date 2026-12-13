@@ -14,12 +14,7 @@ local function mayExist(path)
 end
 
 -- Share the checked temporary-write/backup/replace implementation with the subsidiary ledgers.
-function M.replace(path, lines)
-    if type(lines) == "table" then
-        lines = table.concat(lines, "\n") .. (#lines > 0 and "\n" or "")
-    end
-    return util.atomicReplace(path, lines, true)
-end
+M.replace = util.writeLedger
 
 local function guid(v) return type(v) == "string" and #v == 32 and v:match("^%x+$") ~= nil end
 local function validToken(v) return type(v) == "string" and v ~= "" and v:match("^[%w_%-]+$") ~= nil end
@@ -432,19 +427,6 @@ function M.findByStation(records, stationId)
     return bestRec
 end
 
-function M.findByCampAndItem(records, campId, itemId)
-    if type(records) ~= "table" or type(campId) ~= "string" or campId == "" or type(itemId) ~= "string" or itemId == "" then
-        return nil
-    end
-    local bestRec, bestKey
-    for key, rec in pairs(records) do
-        if type(rec) == "table" and rec.kind == "P" and rec.item == itemId and rec.second == campId then
-            if not bestRec or recordSortLess(rec, key, bestRec, bestKey) then bestRec, bestKey = rec, key end
-        end
-    end
-    return bestRec
-end
-
 -- Old linked transfer intents still need review, even without the new
 -- transaction marker. Only marked, previously verified moves can settle.
 function M.isLinkedPlannerTransfer(record)
@@ -461,18 +443,6 @@ function M.plannerTransferReceiptId(record)
         and record.delivered > 0 and record.delivered <= record.count then
         return "plan:" .. record.orderId
     end
-end
-
-function M.hasTransferForCampItem(records, campId, itemId)
-    if type(records) ~= "table" or type(campId) ~= "string" or campId == "" or type(itemId) ~= "string" or itemId == "" then
-        return false
-    end
-    for _, rec in pairs(records) do
-        if type(rec) == "table" and rec.kind == "T" and rec.item == itemId and recordMatchesCamp(rec, campId) then
-            return true
-        end
-    end
-    return false
 end
 
 local function extractAwaitingStationId(val)
