@@ -1,14 +1,35 @@
 # 帕鲁工业总控 · Pal Industrial Controller
-**v1.0.1 稳定性更新**：实际游戏中验证了三类成品的生产与入箱。升级前备份存档与 MOD 账本；详见[发布说明与回滚方法](docs/RELEASE_V1.0.1.md)。
 
+设好库存目标，剩下的交给工厂。按 F10 打开帕鲁工业总控：缺什么就按缺口安排什么，材料够不够、卡在哪一步，打开面板就能看见。
 
-《幻兽帕鲁》的 UE4SS Lua 工业总控 MOD。**v1.0.0** 提供 17 个工业服务 API、23 个事件主题、跨 MOD 需求与库存预留、跨据点同物并发生产、部分交付核验及据点状态检视器。
+## 核心功能
+- 按目标补货：支持一次性制造和维持库存；多个目标可共用前置材料，不必逐个工位下单。
+- 跨据点分工：汇总可读取的库存，在可用据点安排生产、调拨物资、将总控接管的成品送入仓库。
+- 看得见的生产链：追踪订单、库存、在途与阻塞。异常时要求核对，不把手动领走的物品算进仓库。公会箱独立显示。
+- 可选帕鲁派工、远征自动化与外部 MOD 接入；本 MOD 可独立使用，不需要安装帕鲁帝国。
 
-> 19 个发布脚本通过静态检查，181 项自动化回归通过。隔离存档已观察到原版远征队伍校验，完整自动领奖流程仍待实机验证。详见[测试报告](docs/TEST_REPORT.md)。
+## 帕鲁帝国 · 开发中
+今天你在安排一条产线；以后，这一箱矿可能是一座城的底气。帕鲁工业总控是工业底座，贸易、势力和领地的故事，还在后面。不是本次更新内容。
 
 ---
 
-## v1.0.0 核心特性
+Set a stock target and let your bases handle the rest. Press F10 to see what needs making, what is in transit, and what is holding up production.
+
+- Craft a batch once or maintain a stock level automatically.
+- Share prerequisite batches, route goods between available bases, and move managed output to storage.
+- Track orders, stock and exceptions. Manual pickups are not credited as deposits; guild chest stock is shown separately.
+- Optional Pal assignment, expedition automation and integration hooks. This mod works on its own.
+
+## Pal Empire · In development
+Today you run a production line. Tomorrow, that crate of ore could keep a city running. Trade, factions and territory are not part of this build.
+
+Windows Steam 版《幻兽帕鲁》＋ UE4SS Experimental (Palworld)。升级前关闭游戏，备份存档及旧版 MOD 目录内的 TSV 账本。回退时一起恢复旧 Lua 和升级前账本。 / Requires Palworld on Steam for Windows and UE4SS Experimental (Palworld). Back up saves and TSV ledgers. Restore both the previous Lua files and pre-upgrade ledgers to roll back.
+
+[下载 v1.0.2-rc.4 与更新说明](https://github.com/routh-hub/PalIndustrialController/releases/tag/v1.0.2-rc.4) · [v1.0.1](https://github.com/routh-hub/PalIndustrialController/releases/tag/v1.0.1)
+
+---
+
+## v1.0.0 技术档案
 
 - **19 个 Lua 5.4 模块**在 GameThread 上运行。界面刷新与切图清理由 `TickWorldHUDs` 和 `RegisterLoadMapPreHook` 驱动。详见[系统架构](docs/ARCHITECTURE.md)。
 - **自动远征**会后台刷新远征所状态。开启选项并继续运行后，完成奖励会尝试送入远征所所在据点的仓库。派遣仍须通过游戏的目的地和队伍战力检查。
