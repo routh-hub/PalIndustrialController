@@ -231,6 +231,59 @@ test("P07 v2 allows production plus one same-item transfer but rejects two T row
         assert(not journal.read(p))
     end)
 end)
+test("T legacy linked moves stay under review but never fabricate a receipt", function()
+    withFile(function(path)
+        local record = {
+            orderId = "T_100_7", kind = "T", item = "Ingot", first = id(1), second = id(2),
+            count = 10, delivered = 0, baseline = 0, startedAt = 100, manual = true,
+            demandIds = { "dem_1_owner" },
+            move = { source = id(11), destination = id(12), slot = 4, ticket = id(13),
+                beforeSource = 20, beforeDestination = 0 },
+        }
+        assert(journal.write(path, { [false] = record }))
+        local saved = assert(journal.read(path))[false]
+        eq(journal.isLinkedPlannerTransfer(saved), true)
+        eq(journal.plannerTransferReceiptId(saved), nil)
+
+        local oldMove = saved.move
+        saved.move = nil
+        assert(journal.write(path, { [false] = saved }))
+        local preTicket = assert(journal.read(path))[false]
+        eq(journal.isLinkedPlannerTransfer(preTicket), true)
+        eq(journal.plannerTransferReceiptId(preTicket), nil)
+        preTicket.txnId, preTicket.delivered = preTicket.orderId, 4
+        eq(journal.plannerTransferReceiptId(preTicket), nil)
+        saved.move = oldMove
+
+        saved.txnId, saved.delivered = saved.orderId, 4
+        eq(journal.plannerTransferReceiptId(saved), "plan:T_100_7")
+        saved.delivered = 11
+        eq(journal.plannerTransferReceiptId(saved), nil)
+    end)
+end)
+
+test("Only tagged, linked same-camp collection can be recovered as batch delivery", function()
+    withFile(function(path)
+        local record = {
+            orderId = "T_100_collect_9", kind = "T", item = "Ore", first = id(1), second = id(1),
+            txnId = "T_100_collect_9", count = 10, delivered = 4, baseline = 0, startedAt = 100, manual = true,
+            demandIds = { "dem_1_owner" },
+            move = { source = id(11), destination = id(12), slot = 4, ticket = id(13),
+                beforeSource = 10, beforeDestination = 0 },
+        }
+        eq(journal.plannerTransferReceiptId(record), nil)
+        record.reasonCode = "collect_unconfirmed"
+        assert(journal.write(path, { [false] = record }))
+        local restored = assert(journal.read(path))[false]
+        eq(journal.plannerTransferReceiptId(restored), "plan:T_100_collect_9")
+        restored.delivered = 0
+        eq(journal.isLinkedPlannerTransfer(restored), true)
+        eq(journal.plannerTransferReceiptId(restored), nil)
+        restored.demandIds = {}
+        eq(journal.isLinkedPlannerTransfer(restored), false)
+    end)
+end)
+
 local function native()
     game.resetCaches()
     FName = function(s) return { ToString = function() return s end } end

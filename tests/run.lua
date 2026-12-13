@@ -9507,6 +9507,12 @@ test("Main quick reopen + goalAddAndStart forces authoritative refresh for live 
         h.runAllDelays()
         equal(h.stats.slicedSnapshots, prevSliced)
 
+        -- Explicitly retire the batch before opening a fresh one. Unrelated
+        -- stock changes alone no longer complete a receipt-tracked batch.
+        h.clickButtonByText("单次制造")
+        h.setTargetInput("42")
+        h.clickButtonByText("设定并执行"); h.runAllDelays()
+        h.clickButtonByText("维持库存"); h.runAllDelays()
         -- Quick reopen (<2s freshAuth=true, non-displayOnly, NO previewScan): live stock changes 42 -> 70
         h.clickButtonByText("暂停运行")
         h.advanceClock(0.2)
@@ -9527,6 +9533,7 @@ test("Main quick reopen + goalAddAndStart forces authoritative refresh for live 
         end
         equal(oreGoal2.baseStock, 70)
         equal(oreGoal2.target, 73)
+        assert(oreGoal2.batchId and oreGoal2.batchId ~= oreGoal.batchId)
 
         -- Now cycle camp to Beta, then dismantle Beta BEFORE submitting goalAddAndStart -> MUST fail closed!
         h.clickButtonByText("暂停运行")
@@ -17436,6 +17443,228 @@ test("v1.0.2 native review shortcut cannot clear a pending order when goals are 
     end)
 end)
 
+local function withLivePlayerBatch(check)
+    local now, goal = 1700200000, require("industrial_goal")
+    local originalWrite = goal.write
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50, Ingot = 0 } } },
+        fixedTime = function() return now end,
+    })
+    local ok, err = xpcall(function()
+        local output = managedOutput(h, 1)
+        local slot = output:GetSlotId()
+        output.ContainerId, output.SlotIndex = slot.ContainerId, slot.SlotIndex
+        local station = h.world.stations[1]
+        local function read()
+            return assert(goal.read(h.goalsPath))[1], assert(journal.read(h.ordersPath)).Ingot
+        end
+        local function tick()
+            now = now + 10
+            h.advanceClock(10); h.fireLoop(); h.runAllDelays()
+        end
+        local function set(qty)
+            h.setTargetInput(tostring(qty))
+            h.clickButtonByText("设定并执行"); h.runAllDelays()
+        end
+        h.pressKey("F10"); h.runAllDelays()
+        submitMainBatch(h, "金属锭"); tick()
+        local first, order = read()
+        assert(first.batchId and order.seen and order.managedPickup)
+        equal(order.demandIds[1], goal.playerDemandId(first))
+        check(h, station, output, h.world.stockByCamp[h.world.camps[1].hex], read, tick, set)
+    end, debug.traceback)
+    goal.write = originalWrite
+    h.cleanup()
+    if not ok then error(err, 0) end
+end
+
+test("v1.0.2 F10 edits keep the active batch, but acknowledging a deleted batch cannot pause its replacement", function()
+    withLivePlayerBatch(function(h, station, output, stock, read, tick, set)
+        local first, order = read()
+        stock.Ingot = 3 -- unrelated inventory must not close the active generation
+        tick()
+        set(7)
+        equal(read().batchId, first.batchId)
+        stock.Ingot = 0
+        station._currentRecipe, station._remain, output.StackCount = "None", 0, 2
+        tick()
+        output.StackCount = 0 -- taken by hand, never entered camp stock
+        tick(); tick()
+        equal(stock.Ingot, 0)
+        local _, pending = read()
+        equal(pending.reasonCode, "native_order_ended")
+        h.clickButtonByText("删除"); h.runAllDelays()
+        equal(read(), nil)
+        equal(station._cancelCalls, nil)
+        set(7)
+        local replacement, retained = read()
+        assert(replacement.enabled and replacement.batchId ~= first.batchId)
+        equal(retained.demandIds[1], order.demandIds[1])
+        h.clickButtonByText("点击核验接管"); h.runAllDelays()
+        h.clickButtonByText("仅解锁（保持暂停）"); h.runAllDelays()
+        local current, cleared = read()
+        equal(cleared, nil)
+        equal(current.enabled, true)
+        equal(current.batchId, replacement.batchId)
+    end)
+end)
+
+test("v1.0.2 F10 replacement rejects an old pickup after failed cancellation even at the stock threshold", function()
+    for _, baseline in ipairs({ 3, 0 }) do
+        withLivePlayerBatch(function(h, station, output, stock, read, tick, set)
+            local first, order = read()
+            local calls = 0
+            station.Cancel_ServerInternal = function() calls = calls + 1 end -- no native confirmation
+            h.clickButtonByText("删除"); h.runAllDelays()
+            equal(calls, 1)
+            equal(read(), nil)
+            stock.Ingot = baseline
+            set(2)
+            local replacement, retained = read()
+            assert(replacement.batchId ~= first.batchId and not replacement.completed)
+            equal(replacement.target, baseline + 2)
+            equal(retained.demandIds[1], order.demandIds[1])
+            stock.Ingot = 0 -- consume the baseline before the old order arrives
+            station._currentRecipe, station._remain = "None", 0
+            output.StackCount, output.limit = 2, 2
+            tick()
+            local current, fresh = read()
+            equal(stock.Ingot, 2)
+            equal(current.completed, false)
+            equal(current.deliveredQty, 0)
+            equal(fresh.demandIds[1], require("industrial_goal").playerDemandId(current))
+            equal(fresh.count, 2)
+        end)
+    end
+end)
+
+test("v1.0.2 F10 partial player credit survives a failed goal save and replay after reload", function()
+    withLivePlayerBatch(function(h, station, output, stock, read, tick)
+        local goal = require("industrial_goal")
+        local originalWrite, failures = goal.write, 0
+        local first = read()
+        goal.write = function() failures = failures + 1; return nil, "interrupted player credit" end
+        station._currentRecipe, station._remain = "None", 0
+        output.StackCount, output.limit = 2, 1
+        tick()
+        goal.write = originalWrite
+        equal(failures, 1)
+        local unchanged, pending = read()
+        equal(unchanged.deliveredQty, 0)
+        equal(pending.pendingAllocation, 1)
+        equal(output.StackCount, 1)
+        equal(stock.Ingot, 1)
+        stock.Ingot = 0
+        h.fireLoadMapPre(); h.pressKey("F10"); h.runAllDelays()
+        tick(); tick()
+        local restored, partial = read()
+        equal(restored.batchId, first.batchId)
+        equal(restored.deliveredQty, 1)
+        equal(restored.completed, false)
+        equal(partial.pendingAllocation, nil)
+        equal(partial.delivered, 1)
+        output.limit = 1
+        h.clickButtonByText("继续运行"); h.runAllDelays()
+        tick()
+        local done, cleared = read()
+        equal(stock.Ingot, 1)
+        equal(done.deliveredQty, 2)
+        equal(done.completed, true)
+        equal(cleared, nil)
+    end)
+end)
+
+test("v1.0.2 F10 versioned progress uses linked receipts even when stock is replaced or consumed", function()
+    local goal = require("industrial_goal")
+    local snap = { stock = { Ingot = 20 }, pending = { Ingot = 2 }, stations = {}, recipes = {} }
+    local g = { campId = "*", itemId = "Ingot", target = 10, baseStock = 0, batchCount = 10,
+        batchId = "aa", deliveredQty = 4 }
+    local runtime = goal.newRuntimeState()
+    local function row() return goal.evaluate(snap, { g }, runtime).rows[1] end
+    local partial = row()
+    equal(partial.batchProduced, 4); equal(partial.completed, false)
+    equal(partial.need, 6); equal(partial.netNeed, 4)
+    snap.stock.Ingot = 0
+    equal(row().batchProduced, 4); equal(row().netNeed, 4)
+    g.batchCount, g.target = 4, 4
+    assert(row().justCompleted and row().completed)
+    g.completed, g.batchId, g.deliveredQty = false, "bb", 0
+    equal(row().completed, false)
+    g.batchId, g.deliveredQty = nil, nil -- v1.0.1 goals still count camp stock
+    snap.stock.Ingot = 4
+    assert(row().completed)
+end)
+
+local function checkPlayerTransferBatch(pauseBeforeCredit)
+    local demand = require("industrial_demand")
+    local write = demand.write
+    local goal = require("industrial_goal")
+    local wall = 1700062300
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ingot = 0 } }, { name = "Beta", stock = { Ingot = 20 } } },
+        fixedTime = function() return wall end, preSeed = seedRemoteConfig,
+    })
+    local ok, err = xpcall(function()
+        local dest, src = h.world.stockByCamp[h.world.camps[1].hex], h.world.stockByCamp[h.world.camps[2].hex]
+        local function read() return assert(goal.read(h.goalsPath))[1] end
+        local function open() h.pressKey("F10"); h.runAllDelays() end
+        local function tick() wall = wall + 25; h.advanceClock(25); h.fireLoop(); h.runAllDelays() end
+        local calls = {}
+        h.controls.moveRequest = function(_, _, _, moves)
+            local order = assert(journal.read(h.ordersPath))[false]
+            equal(order.demandIds[1], goal.playerDemandId(read()))
+            calls[#calls + 1] = moves[1].Num
+            local amount = #calls == 1 and 4 or moves[1].Num
+            src.Ingot, dest.Ingot = src.Ingot - amount, dest.Ingot + amount
+        end
+        open()
+        if pauseBeforeCredit then
+            demand.write = function(path, store, ...)
+                if #calls > 0 and next(store.receipts) then return nil, "interrupted player receipt" end
+                return write(path, store, ...)
+            end
+        end
+        h.clickButtonByText("金属锭"); h.setTargetInput("10")
+        h.clickButtonByText("设定并执行"); h.runAllDelays()
+        local first = read()
+        equal(calls[1], 10); equal(first.deliveredQty, pauseBeforeCredit and 0 or 4)
+        equal(src.Ingot, 16); equal(dest.Ingot, 4)
+        dest.Ingot = 0
+        h.fireLoadMapPre()
+        demand.write = write
+        open()
+        if pauseBeforeCredit then
+            local function pending() return assert(journal.read(h.ordersPath))[false] end
+            equal(pending().delivered, 4)
+            h.clickButtonByText("暂停"); h.runAllDelays()
+            equal(read().enabled, false)
+            tick(); tick()
+            local paused = read()
+            equal(paused.batchId, first.batchId); equal(paused.enabled, false)
+            equal(paused.deliveredQty, 4); equal(paused.completed, false)
+            equal(pending(), nil); equal(#calls, 1)
+            h.clickButtonByText("启用"); h.runAllDelays()
+        end
+        h.clickButtonByText("继续运行"); h.runAllDelays()
+        tick(); tick()
+        local done = read()
+        equal(#calls, 2); equal(calls[2], 6)
+        equal(src.Ingot, 10); equal(dest.Ingot, 6)
+        equal(done.batchId, first.batchId); equal(done.deliveredQty, 10); equal(done.completed, true)
+    end, debug.traceback)
+    demand.write = write
+    h.cleanup()
+    if not ok then error(err, 0) end
+end
+
+test("v1.0.2 F10 partial transfer consumed before reload does not increase the batch", function()
+    checkPlayerTransferBatch(false)
+end)
+
+test("v1.0.2 F10 paused batch recovers its exact verified receipt without resuming work", function()
+    checkPlayerTransferBatch(true)
+end)
+
 test("v1.0.1 reservation TTL expires on the profile clock without inventory scans", function()
     local wall, path, reservationId = 1700069000, nil, nil
     local h = newMainHarness({
@@ -17525,6 +17754,291 @@ test("v1.0.2 manual review durably pauses linked external batches, not maintain 
         if not ok then error(err, 0) end
     end
 end)
+
+local function checkAutoTransferBatch(scenario)
+    local demand = require("industrial_demand")
+    local originalDemandWrite, originalJournalWrite = demand.write, journal.write
+    local goal = require("industrial_goal")
+    local readDemand, readGoal, allocate = demand.read, goal.read, demand.allocateDelivery
+    local wall = 1700062000
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ingot = 0 } }, { name = "Beta", stock = { Ingot = 20 } } },
+        fixedTime = function() return wall end, preSeed = seedRemoteConfig,
+    })
+    local ok, err = xpcall(function()
+        local alpha, beta = h.world.camps[1].hex, h.world.camps[2].hex
+        local dest, src = h.world.stockByCamp[alpha], h.world.stockByCamp[beta]
+        local path = h.ordersPath:gsub("orders%-", "demands-")
+        local function open() h.pressKey("F10"); h.runAllDelays() end
+        local function run() h.clickButtonByText("继续运行"); h.runAllDelays() end
+        local function tick() wall = wall + 25; h.advanceClock(25); h.fireLoop(); h.runAllDelays() end
+        open()
+        local env = _G.PalIndustrialService.SubmitDemand({
+            sourceMod = "AutoSupply", itemId = scenario == "prerequisite" and "Nail" or "Ingot",
+            deliveryCamp = alpha, quantity = 10, mode = scenario == "maintain" and "maintain" or "batch",
+            deadlineAt = scenario == "deadline" and wall + 40 or nil,
+        })
+        assert(env.ok, env.error and env.error.code)
+        local id = env.data.demandId
+        local function persisted() return assert(demand.read(path)).byId[id] end
+        local function hasPlannerReceipt()
+            for key in pairs(assert(demand.read(path)).receipts) do
+                if key:match("^plan:") then return true end
+            end
+            return false
+        end
+        local function transfer() return assert(journal.read(h.ordersPath))[false] end
+        local calls, interrupted = 0, false
+        local beforeCredit = scenario == "demand" or scenario == "missing" or scenario == "deadline"
+        local partial = beforeCredit or scenario == "journal"
+        h.controls.moveRequest = function(_, _, _, moves)
+            calls = calls + 1
+            local row = assert(transfer(), "automatic transfer must be journaled before the RPC")
+            equal(row.first, beta); equal(row.second, alpha); equal(row.item, "Ingot")
+            equal(row.demandIds[1], id)
+            assert(journal.validMoveEvidence(row.move))
+            equal(row.move.beforeSource, src.Ingot); equal(row.move.beforeDestination, dest.Ingot)
+            local amount = moves[1].Num
+            equal(amount, scenario == "prerequisite" and 5 or (calls == 1 and 10 or 6))
+            if scenario == "unconfirmed" then return end -- Both endpoint deltas remain zero.
+            if partial and calls == 1 then amount = 4 end
+            src.Ingot, dest.Ingot = src.Ingot - amount, dest.Ingot + amount
+        end
+        if beforeCredit then
+            demand.write = function(target, store, ...)
+                if calls > 0 and store.byId[id].completedQty > 0 then
+                    interrupted = true
+                    return nil, "interrupted before automatic transfer credit"
+                end
+                return originalDemandWrite(target, store, ...)
+            end
+        elseif scenario == "journal" then
+            journal.write = function(target, rows, ...)
+                if calls > 0 and not rows[false] and persisted().completedQty == 4 then
+                    interrupted = true
+                    return nil, "interrupted after automatic transfer credit"
+                end
+                return originalJournalWrite(target, rows, ...)
+            end
+        end
+        run(); tick()
+        equal(calls, 1)
+        if scenario == "unconfirmed" then
+            equal(transfer().delivered, 0); equal(transfer().manual, true)
+            equal(dest.Ingot, 0); equal(src.Ingot, 20)
+            -- Even a later matching stock change is not a receipt for this RPC.
+            dest.Ingot, src.Ingot = 10, 10
+            h.fireLoadMapPre(); open(); tick()
+            equal(transfer().delivered, 0); equal(persisted().completedQty, 0)
+            h.clickButtonByText("点击核验接管"); h.runAllDelays()
+            assert(not h.findButtonByText("解锁并继续运行"), "uncertain transfer cannot auto-resume")
+            h.clickButtonByText("仅解锁（保持暂停）"); h.runAllDelays()
+            equal(transfer(), nil); equal(persisted().status, "paused")
+            h.fireLoadMapPre(); open(); run(); tick(); tick()
+            equal(calls, 1); equal(persisted().status, "paused")
+            equal(persisted().completedQty, 0); equal(hasPlannerReceipt(), false)
+            return
+        end
+        if scenario == "prerequisite" or scenario == "maintain" then
+            if scenario == "maintain" then tick() end
+            equal(calls, 1); equal(dest.Ingot, scenario == "prerequisite" and 5 or 10)
+            equal(persisted().completedQty, 0); equal(transfer(), nil)
+            return
+        end
+        if partial then
+            assert(interrupted, "expected an interrupted settlement of four verified units")
+            equal(transfer().delivered, 4)
+            h.clickButtonByText("点击核验接管"); h.runAllDelays()
+            assert(not h.findButtonByText("仅解锁（保持暂停）"), "verified delivery still needs settlement")
+            assert(not h.findButtonByText("解锁并继续运行"), "verified delivery cannot be dismissed")
+            h.fireLoadMapPre()
+            equal(persisted().completedQty, beforeCredit and 0 or 4)
+            equal(hasPlannerReceipt(), scenario == "journal")
+            demand.write, journal.write = originalDemandWrite, originalJournalWrite
+            if scenario == "missing" then
+                demand.read = function() return readDemand(path .. ".missing") end
+                open(); tick(); tick()
+                demand.read = readDemand
+                equal(transfer().delivered, 4)
+                local replacement = _G.PalIndustrialService.SubmitDemand({
+                    sourceMod = "AutoSupply", itemId = "Ingot", deliveryCamp = alpha, quantity = 4, mode = "batch",
+                })
+                equal(replacement.ok, false)
+                equal(replacement.error.code, "persistence_failed")
+                equal(calls, 1); equal(dest.Ingot, 4); equal(src.Ingot, 16)
+                h.fireLoadMapPre()
+            elseif scenario == "deadline" then
+                -- The transfer happened before the deadline, but goals could not
+                -- be loaded until later. Never expire its owner ahead of replay.
+                goal.read = function() return {}, "unreadable goals" end
+                open(); tick(); tick()
+                goal.read = readGoal
+                equal(transfer().delivered, 4)
+                equal(persisted().status, "pending")
+                h.fireLoadMapPre()
+                demand.allocateDelivery = function() return nil, false, "deferred settlement" end
+                open(); tick()
+                demand.allocateDelivery = allocate
+                equal(transfer().delivered, 4)
+                equal(persisted().status, "pending")
+                tick(); tick()
+                equal(calls, 1); equal(dest.Ingot, 4); equal(src.Ingot, 16)
+                equal(transfer(), nil); equal(persisted().completedQty, 4)
+                equal(persisted().status, "expired")
+                return
+            end
+            open(); tick(); tick()
+            equal(calls, 1); equal(dest.Ingot, 4); equal(src.Ingot, 16)
+            equal(persisted().completedQty, 4); equal(transfer(), nil); equal(hasPlannerReceipt(), false)
+            run(); tick() -- Only the remaining six may be requested after explicit resume.
+        end
+        tick(); tick()
+        equal(calls, partial and 2 or 1)
+        equal(dest.Ingot, 10); equal(src.Ingot, 10); equal(transfer(), nil)
+        equal(persisted().completedQty, 10); equal(persisted().status, "completed")
+        equal(hasPlannerReceipt(), false)
+        equal(_G.PalIndustrialService.GetDemandStatus(id).data.demand.completedQty, 10)
+    end, debug.traceback)
+    demand.write, journal.write = originalDemandWrite, originalJournalWrite
+    demand.read, goal.read, demand.allocateDelivery = readDemand, readGoal, allocate
+    h.cleanup()
+    if not ok then error(err, 0) end
+end
+
+test("v1.0.2 automatic transfer of an external batch settles exactly once", function()
+    checkAutoTransferBatch("batch")
+end)
+
+test("v1.0.2 partial automatic transfer survives interruption before or after demand credit", function()
+    checkAutoTransferBatch("demand")
+    checkAutoTransferBatch("journal")
+end)
+
+test("v1.0.2 a missing external ledger cannot recycle an ID while a verified transfer needs credit", function()
+    checkAutoTransferBatch("missing")
+end)
+
+test("v1.0.2 a blocked pre-deadline transfer is credited before expiring its remainder", function()
+    checkAutoTransferBatch("deadline")
+end)
+
+test("v1.0.2 automatic transfers of prerequisites and maintain stock do not complete a batch", function()
+    checkAutoTransferBatch("prerequisite")
+    checkAutoTransferBatch("maintain")
+end)
+
+test("v1.0.2 an unconfirmed automatic transfer cannot auto-resume or credit a later stock change", function()
+    checkAutoTransferBatch("unconfirmed")
+end)
+
+-- Use the real collection adapters; only the two native container mutations are simulated.
+local function checkRawReceipt(kind, owner, scope)
+    local wall = 1700070000
+    local goalMod = require("industrial_goal")
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 0 } } },
+        fixedTime = function() return wall end,
+        preSeed = function(paths)
+            local config = require("industrial_config")
+            local cfg = config.defaults()
+            cfg.palAutoDispatch, cfg.experimentalAutoExpedition = false, kind == "expedition"
+            assert(config.write(paths.configPath, cfg))
+            if owner == "player" then
+                local goals = {}
+                assert(goalMod.upsert(goals, scope or paths.world.camps[1].hex, "Ore", 10,
+                    { enabled = true, baseStock = 0, batchCount = 10, newBatch = true }))
+                assert(goals[1].batchId and goalMod.write(paths.goalsPath, goals))
+            end
+        end,
+    })
+    local ok, err = xpcall(function()
+        local camp = h.world.camps[1]
+        local stock = h.world.stockByCamp[camp.hex]
+        local function guid(n) return { A = n, B = 0, C = 0, D = 0 } end
+        local function valid() return true end
+        local sourceId = { ID = guid(804) }
+        local slot = {
+            IsValid = valid, StackCount = 10, ItemId = { StaticId = FName("Ore") },
+            GetSlotId = function() return { ContainerId = sourceId, SlotIndex = 0 } end,
+        }
+        local source = {
+            IsValid = valid, ItemSlotArray = { slot },
+            GetId = function() return sourceId end,
+            GetItemStackCount64 = function() return slot.StackCount end,
+        }
+        local model = {
+            _idA = 803, _valid = true, IsValid = valid, bIsWorkable = true, State = 3,
+            GetBaseCampIdBelongTo = function() return camp.guid end,
+            GetInstanceId = function() return guid(803) end,
+            GetModelInstanceId = function() return guid(803) end,
+            GetProductItemId = function() return FName("Ore") end,
+            GetItemContainer = function() return source end,
+            GetItemContainerModule = function()
+                return { IsValid = valid, GetContainer = function() return source end }
+            end,
+        }
+        if kind == "expedition" then h.world.expeditions[1] = model else h.world.gatherers[1] = model end
+        local function open() h.pressKey("F10"); h.runAllDelays() end
+        local function run() h.clickButtonByText("继续运行"); h.runAllDelays() end
+        local function tick() wall = wall + 25; h.advanceClock(25); h.fireLoop(); h.runAllDelays() end
+        open()
+        local function submit(item)
+            local env = _G.PalIndustrialService.SubmitDemand({ sourceMod = "RawSupply", itemId = item,
+                deliveryCamp = scope or camp.hex, quantity = 10, mode = "batch" })
+            assert(env.ok, env.error and env.error.code)
+            return env.data.demandId
+        end
+        local id = owner == "player" and goalMod.playerDemandId(assert(goalMod.read(h.goalsPath))[1]) or submit("Ore")
+        local unrelated, paused = submit("Wood"), submit("Ore")
+        assert(_G.PalIndustrialService.PauseDemand({ sourceMod = "RawSupply", demandId = paused }).ok)
+        local function status(key) return _G.PalIndustrialService.GetDemandStatus(key).data.demand end
+        local moves = {}
+        h.controls.moveRequest = function(_, _, _, slots)
+            local row = assert(journal.read(h.ordersPath))[false]
+            assert(row and row.first == camp.hex and row.second == camp.hex and row.item == "Ore")
+            assert(journal.validMoveEvidence(row.move))
+            equal(row.move.source, game.guid(sourceId.ID))
+            equal(row.move.destination, game.guid(camp.container:GetId().ID))
+            equal(row.move.beforeSource, slot.StackCount); equal(row.move.beforeDestination, stock.Ore)
+            equal(slots[1].Num, slot.StackCount)
+            moves[#moves + 1] = row
+            local qty = #moves == 1 and 4 or slots[1].Num
+            slot.StackCount, stock.Ore = slot.StackCount - qty, stock.Ore + qty
+            if slot.StackCount == 0 then model.State = 1 end
+        end
+        local function check(n, delivered)
+            equal(#moves, n)
+            equal(slot.StackCount, 10 - delivered)
+            equal(status(id).completedQty, delivered)
+            equal(status(unrelated).completedQty, 0); equal(status(paused).completedQty, 0)
+            equal(status(paused).status, "paused")
+            equal(#moves[n].demandIds, 1); equal(moves[n].demandIds[1], id)
+            equal(assert(journal.read(h.ordersPath))[false], nil)
+            if owner == "player" then
+                local g = assert(goalMod.read(h.goalsPath))[1]
+                equal(goalMod.playerDemandId(g), id)
+                equal(g.deliveredQty, delivered); equal(g.completed, delivered == 10)
+            end
+        end
+        run(); tick(); equal(stock.Ore, 4); check(1, 4)
+        stock.Ore = 0 -- The first four are consumed before a world reload.
+        h.fireLoadMapPre(); open(); tick(); check(1, 4)
+        run(); tick(); tick(); equal(stock.Ore, 6); check(2, 10)
+        h.fireLoadMapPre(); open(); run(); tick(); check(2, 10)
+        equal(status(id).status, "completed")
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(kind .. "/" .. owner .. "/" .. (scope or "local") .. ": " .. err, 0) end
+end
+
+for _, kind in ipairs({ "gatherer", "expedition" }) do
+    for _, owner in ipairs({ "player", "external" }) do
+        test("v1.0.2 " .. kind .. " exact receipts survive consumption and reload for local and global " .. owner .. " batches", function()
+            checkRawReceipt(kind, owner)
+            checkRawReceipt(kind, owner, "*")
+        end)
+    end
+end
 
 assert(loadfile("PalIndustrialController/Scripts/main.lua"))
 assert(loadfile("PalIndustrialController/Scripts/industrial_config.lua"))

@@ -108,10 +108,56 @@ test("I01 reads one trusted shared inventory without counting it as camp stock o
     ctx.pc.GetPlayerUId = function() return guid(99) end
     equal(game.snapshot(ctx).guildStorage.status, "unavailable"); equal(visits, 1)
     ctx.pc.GetPlayerUId = function() return guid(47) end
-    chest(1, 52, shared)
+    chest(1, 52, container(440, { slot("Ore", 8) })) -- unflagged object reporting the same ID
     local duplicate = game.snapshot(ctx).guildStorage
     equal(duplicate.status, "already_counted")
     equal(duplicate.stock, nil)
+end)
+
+test("I01 a flagged guild alias never enters ordinary scans or bypasses denied slot access", function()
+    local ctx, _, _, _, container, chest = fixture()
+    local uid, allowed, reads = guid(47), false, 0
+    ctx.playerId = game.guid(uid)
+    ctx.pc = { IsValid = valid, HasAuthority = valid, GetPlayerUId = function() return uid end }
+    ctx.playerState.IsValid = valid
+    local shared = container(440, nil)
+    shared.bIsGuildChestContainer = true
+    setmetatable(shared, { __index = function(_, key)
+        if key == "ItemSlotArray" then reads = reads + 1; return { slot("Ore", 8, 440) } end
+    end })
+    local guild = ctx.playerState.GuildBelongTo
+    guild.IsValid, guild.GetId = valid, function() return guid(9) end
+    guild.CheckGuildChestAccess = function() return allowed end
+    guild.ItemStorage = { IsValid = valid, ItemContainer = shared }
+    local a, b = container(51, { slot("Ore", 3) }), container(52, { slot("Ore", 5) })
+    chest(1, 51, a); chest(2, 52, b); chest(2, 53, b)
+    chest(1, 54, shared)
+    local function check(snap, sync)
+        equal(snap.incomplete, nil)
+        equal(snap.chests, 2); equal(snap.stock.Ore, 8)
+        equal(snap.camps[1].stock.Ore, 3); equal(snap.camps[2].stock.Ore, 5)
+        equal(snap.storage[game.guid(guid(440))], nil)
+        for i, ordinary in ipairs({ a, b }) do
+            equal(snap.camps[i].storageKey, game.guid(ordinary:GetId().ID))
+            equal(#snap.camps[i].containers, sync and 1 or 0)
+            if sync then equal(snap.camps[i].containers[1], ordinary) end
+        end
+        equal(snap.guildStorage.status, allowed and "known" or "denied")
+        equal(snap.guildStorage.stock and snap.guildStorage.stock.Ore, allowed and 8 or nil)
+    end
+    local function scanBoth()
+        check(game.snapshot(ctx), true)
+        local stepper = game.createPreviewStepper(ctx)
+        for i = 1, 64 do
+            local done, snap = stepper:step(ctx, 0)
+            if done then check(snap, false); return end
+        end
+        error("sliced storage scan did not finish")
+    end
+    scanBoth(); equal(reads, 0)
+    allowed = true
+    chest(2, 55, shared)
+    scanBoth(); equal(reads, 2)
 end)
 
 test("W native multi-role stations expose each role and its own progress", function()

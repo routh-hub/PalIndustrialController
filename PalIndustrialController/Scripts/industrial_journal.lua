@@ -445,6 +445,24 @@ function M.findByCampAndItem(records, campId, itemId)
     return bestRec
 end
 
+-- Old linked transfer intents still need review, even without the new
+-- transaction marker. Only marked, previously verified moves can settle.
+function M.isLinkedPlannerTransfer(record)
+    if not record or record.kind ~= "T" or record.transferRequestId or type(record.orderId) ~= "string"
+        or type(record.demandIds) ~= "table" or #record.demandIds == 0 then return false end
+    if record.first ~= record.second then return true end
+    return record.txnId == record.orderId and (record.reasonCode == "collect_unconfirmed"
+        or record.reasonCode == "expedition_reward_unconfirmed")
+end
+
+function M.plannerTransferReceiptId(record)
+    if M.isLinkedPlannerTransfer(record) and record.txnId == record.orderId and M.validMoveEvidence(record.move)
+        and math.type(record.count) == "integer" and math.type(record.delivered) == "integer"
+        and record.delivered > 0 and record.delivered <= record.count then
+        return "plan:" .. record.orderId
+    end
+end
+
 function M.hasTransferForCampItem(records, campId, itemId)
     if type(records) ~= "table" or type(campId) ~= "string" or campId == "" or type(itemId) ~= "string" or itemId == "" then
         return false

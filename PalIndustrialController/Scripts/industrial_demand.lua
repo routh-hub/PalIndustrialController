@@ -537,7 +537,7 @@ function M.syncFromPlayerGoals(store, goalList, snapshot, now)
                     demandId = demandId, sourceMod = "player", owner = "player",
                     itemId = g.itemId, quantity = quantity, mode = mode, priority = priority,
                     deliveryCamp = campId, completedQty = completedQty, reservedQty = 0,
-                    hysteresisPct = hyst, baseStock = baseStock, status = status,
+                    hysteresisPct = hyst, baseStock = baseStock, status = status, batchId = g.batchId,
                     createdAt = now, updatedAt = now, deadlineAt = nil,
                     blockReason = nil, idempotencyKey = nil, meta = nil,
                 }
@@ -545,11 +545,12 @@ function M.syncFromPlayerGoals(store, goalList, snapshot, now)
             elseif existing.itemId ~= g.itemId or existing.quantity ~= quantity or existing.mode ~= mode
                 or existing.priority ~= priority or existing.deliveryCamp ~= campId
                 or existing.completedQty ~= completedQty or existing.hysteresisPct ~= hyst
-                or existing.baseStock ~= baseStock or existing.status ~= status then
+                or existing.baseStock ~= baseStock or existing.status ~= status or existing.batchId ~= g.batchId then
                 existing.itemId, existing.quantity, existing.mode = g.itemId, quantity, mode
                 existing.priority, existing.deliveryCamp = priority, campId
                 existing.completedQty, existing.hysteresisPct = completedQty, hyst
                 existing.baseStock, existing.status, existing.updatedAt = baseStock, status, now
+                existing.batchId = g.batchId
                 changed = true
             end
         end
@@ -689,13 +690,35 @@ function M.list(store, filter)
     return out
 end
 
-function M.expireDeadlines(store, now)
+-- Freeze only direct final batches that may be filled by this native move.
+function M.collectableBatchIds(store, itemId, campId, quantity, now, covered)
+    local room = util.parseStrictInt(quantity, 1, MAX_QUANTITY)
+    if not room then return {} end
+    local camp, ids = util.normalizeCampId(campId), {}
+    now = nowTs(now)
+    for _, d in ipairs(M.list(store, { itemId = itemId, activeOnly = true })) do
+        local remaining = d.quantity - (d.completedQty or 0)
+        if d.mode == "batch" and remaining > 0 and not (covered and covered[d.demandId])
+            and (d.deliveryCamp == camp or d.deliveryCamp == "*")
+            and (d.deadlineAt == nil or now < d.deadlineAt) then
+            ids[#ids + 1] = d.demandId
+            room = room - remaining
+            if room <= 0 then break end
+        end
+    end
+    return ids
+end
+
+function M.expireDeadlines(store, now, pendingDemandIds)
     store = ensureStore(store)
     if not store then return {} end
     now = nowTs(now)
     local expired = {}
-    for _, d in pairs(store.byId) do
-        if type(d) == "table" and not TERMINAL_STATUS[d.status] and d.deadlineAt ~= nil and now >= d.deadlineAt then
+    local pending = type(pendingDemandIds) == "table" and pendingDemandIds or nil
+    for id, d in pairs(store.byId) do
+        -- Settle a verified pre-deadline receipt before expiring its demand.
+        if not (pending and pending[id] == true) and type(d) == "table"
+            and not TERMINAL_STATUS[d.status] and d.deadlineAt ~= nil and now >= d.deadlineAt then
             d.status, d.reservedQty, d.blockReason, d.updatedAt = "expired", 0, nil, now
             if d.sourceMod ~= "player" then store.dirty = true end
             expired[#expired + 1] = d
@@ -707,12 +730,18 @@ function M.expireDeadlines(store, now)
     return out
 end
 
-local function clonePlayerGoal(g)
+local function clonePlayerGoal(g, snapshot)
     local campId = util.normalizeCampId(g.campId)
     local goalId = g.id or makeGoalId(campId, g.itemId)
     local demandId = playerDemandId(g)
+    local target = g.target
+    if g.batchId and g.batchCount then
+        -- Use verified deliveries, not a consumable stock baseline, for the
+        -- remaining amount. The planner subtracts current stock and pending.
+        target = campStock(snapshot, campId, g.itemId) + math.max(0, g.batchCount - (g.deliveredQty or 0))
+    end
     return {
-        id = goalId, campId = campId, itemId = g.itemId, target = g.target,
+        id = goalId, campId = campId, itemId = g.itemId, target = target,
         enabled = g.enabled ~= false, priority = g.priority or 0,
         hysteresisPct = g.hysteresisPct, baseStock = g.baseStock,
         batchCount = g.batchCount, completed = g.completed, demandIds = { demandId },
@@ -732,11 +761,12 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
     store = ensureStore(store)
     local compiled, demandByGoalId = {}, {}
     local groups, seenPlayerDemand, hasActiveExternal = {}, {}, false
+    now = nowTs(now)
 
     -- Single pass over store.byId: detect active externals and group active demands simultaneously.
     if store then
         for _, d in pairs(store.byId) do
-            if type(d) == "table" and ACTIVE_STATUS[d.status] then
+            if type(d) == "table" and ACTIVE_STATUS[d.status] and (d.deadlineAt == nil or now < d.deadlineAt) then
                 if d.sourceMod == "player" then seenPlayerDemand[d.demandId] = true
                 else hasActiveExternal = true end
                 local campId = util.normalizeCampId(d.deliveryCamp)
@@ -749,7 +779,7 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
     if not hasActiveExternal then
         for _, g in ipairs(playerGoalList or {}) do
             if type(g) == "table" and g.itemId then
-                local cloned, goalId, demandId = clonePlayerGoal(g)
+                local cloned, goalId, demandId = clonePlayerGoal(g, snapshot)
                 compiled[#compiled + 1] = cloned
                 demandByGoalId[goalId] = { demandId }
             end
@@ -781,7 +811,7 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
     for goalId, group in pairs(groups) do
         local demands, pg = group.demands, playerGoalById[goalId]
         if #demands == 1 and demands[1].sourceMod == "player" and pg ~= nil then
-            local cloned, gId, demandId = clonePlayerGoal(pg)
+            local cloned, gId, demandId = clonePlayerGoal(pg, snapshot)
             compiled[#compiled + 1] = cloned
             demandByGoalId[gId] = { demandId }
         else
@@ -869,7 +899,7 @@ function M.allocateDelivery(store, itemId, campId, deltaDelivered, linkedDemandI
     for _, d in pairs(store.byId) do
         if type(d) == "table" and d.mode == "batch"
             and (ACTIVE_STATUS[d.status] or (settlePaused and d.status == "paused"
-                and d.sourceMod ~= "player" and linkedSet[d.demandId]))
+                and (d.sourceMod ~= "player" or d.batchId ~= nil) and linkedSet[d.demandId]))
             and d.itemId == itemId
             and (d.deliveryCamp == normCamp or d.deliveryCamp == "*" or (normCamp == "*" and not receiptId))
             and (d.deadlineAt == nil or now < d.deadlineAt)

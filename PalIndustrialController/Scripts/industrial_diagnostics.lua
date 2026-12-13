@@ -1969,8 +1969,32 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
             local reasonLabel, checkHint = M.reviewReasonCopy(deps, reasonCode, en)
             local evidence = (en and "Source stock %s · Dest stock %s" or "来源库存 %s · 目标库存 %s")
                 :format(srcStock or "?", dstStock or "?")
+            local localCollection = pendingTransfer.first == pendingTransfer.second
             local location = srcCamp .. " → " .. dstCamp
-            if pendingTransfer.transferRequestId then
+            if localCollection then
+                local fromExpedition = reasonCode == "expedition_reward_unconfirmed"
+                location = (fromExpedition and (en and "Expedition Station" or "远征所")
+                    or (en and "Output slot" or "设备出料槽")) .. " → " .. dstCamp
+            end
+            local settlementPending = journal.plannerTransferReceiptId(pendingTransfer) ~= nil
+            if settlementPending then
+                reasonLabel = en and "Moved · settlement pending" or "实物已到 · 待补记"
+                evidence = (en and "Verified transfer: %d" or "已核对实搬：%d"):format(pendingTransfer.delivered)
+                checkHint = en and "The transfer is retained for recovery and will not be sent again."
+                    or "保留原调拨供恢复结算，不会再次搬运。"
+            elseif journal.isLinkedPlannerTransfer(pendingTransfer) then
+                reasonCode = "planner_transfer_unconfirmed"
+                if localCollection then
+                    reasonLabel = en and "Batch collection needs review" or "关联批次入箱待核验"
+                    evidence = (en and "Destination stock %s" or "目标库存 %s"):format(dstStock or "?")
+                    checkHint = en and "Verify the output or reward slot and the destination chest. Unlocking keeps the batch paused."
+                        or "核对出料槽或奖励栏与收货箱；解锁后关联批次保持暂停。"
+                else
+                    reasonLabel = en and "Batch transfer needs review" or "关联批次调拨待核验"
+                    checkHint = en and "Verify both chests; unlocking keeps related one-time demands paused."
+                        or "先核对两端仓库；解锁后关联的单次需求保持暂停。"
+                end
+            elseif pendingTransfer.transferRequestId then
                 local status, observed = journal.observeMove(pendingTransfer, snap)
                 local m = pendingTransfer.move
                 local text
@@ -1997,9 +2021,14 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
                     evidence = en and "Expedition Station → Base storage" or "远征所 → 据点仓库"
                 end
             end
+            local pauseHint
+            if reasonCode == "planner_transfer_unconfirmed" and (deps.nativeAckBlocked or rt.goalError) then
+                pauseHint = en and "Cannot safely pause the linked goal. The transfer is still retained."
+                    or "无法安全暂停关联目标，已保留该调拨。"
+            end
             items[#items + 1] = {
-                kind = "transfer", orderId = pendingTransfer.orderId,
-                readOnly = pendingTransfer.transferRequestId ~= nil,
+                kind = "transfer", orderId = pendingTransfer.orderId, pauseHint = pauseHint,
+                readOnly = pendingTransfer.transferRequestId ~= nil or settlementPending,
                 reasonCode = reasonCode,
                 reasonLabel = reasonLabel,
                 camp = location,

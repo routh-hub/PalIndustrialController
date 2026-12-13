@@ -210,12 +210,17 @@ function p3Ops.persistDemandsIfDirty()
     return false, reason
 end
 
-function p3Ops.pauseEndedOrderDemands(linked)
+function p3Ops.missingExternalDemand(id)
+    local store = p3.demandStore
+    return id and id:match("^dem_%d+_") and not (store and store.byId and store.byId[id])
+end
+
+function p3Ops.pauseLinkedBatches(linked)
     local store = p3.demandStore
     local candidates = {}
     for id in pairs(linked) do
         local d = store and store.byId and store.byId[id]
-        if not d and id:match("^dem_%d+_") then return false end
+        if p3Ops.missingExternalDemand(id) then return false end
         if d and d.sourceMod ~= "player" and d.mode == "batch"
             and (d.status == "pending" or d.status == "running" or d.status == "blocked") then
             candidates[#candidates + 1] = { demand = d, status = d.status, updatedAt = d.updatedAt }
@@ -761,7 +766,7 @@ local function draw(context, plan, drawOpts)
                 row.productionStatus = plan.item == row.itemId and "ready" or "prerequisite"
             else
                 local fallback = rtOps.candidateStatus(row.itemId, availableMaterial,
-                    math.max(1, row.target - row.current), row.campId, context.currentCamp, drawRanchSupply, diagDeps)
+                    math.max(1, row.need), row.campId, context.currentCamp, drawRanchSupply, diagDeps)
                 if fallback == "producing" or fallback == "ready" or fallback == "materials" then
                     row.productionStatus = fallback
                 else
@@ -1116,8 +1121,14 @@ function p3Ops.applyDeliveryAllocations(record, deltaDelivered, now, receiptId)
     if not demandMod or not p3.demandStore or not deltaDelivered or deltaDelivered <= 0 then
         return false
     end
+    -- A lost demand file can look like an empty store. Keep the receipt until
+    -- its external owners are known; a valid ingredient may allocate nothing.
+    for _, id in ipairs(record.demandIds or {}) do
+        if p3Ops.missingExternalDemand(id) then return false end
+    end
     local verifiedPickup = record.managedPickup == true
         or (record.kind == "T" and record.transferRequestId ~= nil and journal.validMoveEvidence(record.move))
+        or journal.plannerTransferReceiptId(record) ~= nil
     local okAlloc, allocs, replay = pcall(demandMod.allocateDelivery, p3.demandStore, record.item, record.second,
         deltaDelivered, record.demandIds, now, receiptId, verifiedPickup)
     if not okAlloc or type(allocs) ~= "table" then return false end
@@ -1131,12 +1142,20 @@ function p3Ops.applyDeliveryAllocations(record, deltaDelivered, now, receiptId)
     end
     local changedGoals = {}
     for _, alloc in ipairs(allocs) do
-        if alloc.completed and alloc.sourceMod == "player" then
+        if alloc.sourceMod == "player" and goalMod then
             for _, g in ipairs(goalList) do
-                local gid = g.id or (goalMod and goalMod.makeId(g.campId, g.itemId))
-                if gid and ("plr:" .. gid) == alloc.demandId and g.batchCount ~= nil and g.completed ~= true then
-                    changedGoals[#changedGoals + 1] = { goal = g, previous = g.completed }
-                    g.completed = true
+                if g.batchCount and goalMod.playerDemandId(g) == alloc.demandId then
+                    local completed, qty = g.completed, g.deliveredQty
+                    if g.batchId then
+                        -- Cumulative quantities make receipt replay idempotent.
+                        goalMod.applyDelivery({ g }, alloc)
+                    elseif alloc.completed then
+                        g.completed = true -- Keep legacy goals in their original format.
+                    end
+                    if g.completed ~= completed or g.deliveredQty ~= qty then
+                        changedGoals[#changedGoals + 1] = { goal = g, completed = completed, deliveredQty = qty }
+                    end
+                    break
                 end
             end
         end
@@ -1144,8 +1163,11 @@ function p3Ops.applyDeliveryAllocations(record, deltaDelivered, now, receiptId)
     if #changedGoals > 0 and snapshotProfile then
         local okSave, errSave = pcall(persistGoalList, snapshotProfile)
         if not okSave then
-            for _, change in ipairs(changedGoals) do change.goal.completed = change.previous end
-            log("Failed to persist player goal completed via delivery allocation: " .. tostring(errSave))
+            for _, change in ipairs(changedGoals) do
+                change.goal.completed, change.goal.deliveredQty = change.completed, change.deliveredQty
+            end
+            syncLegacyGoalsFromList()
+            log("Failed to persist player delivery progress: " .. tostring(errSave))
             return false
         end
     end
@@ -1194,9 +1216,63 @@ function p3Ops.settleProductionAllocation(record)
     return id
 end
 
+function p3Ops.settlePlannerTransfer(key, record, now)
+    local receiptId = journal.plannerTransferReceiptId(record)
+    if not receiptId or rt.contextError or rt.journalError or rt.goalError
+        or rt.servicePersistenceError or rt.serviceLedgerError then return false end
+    -- Inventory was moved before this point; never issue another RPC here.
+    if not p3Ops.applyDeliveryAllocations(record, record.delivered, record.startedAt or now, receiptId) then
+        return false
+    end
+    deliveries[key] = nil
+    if not pcall(saveJournal) then
+        deliveries[key] = record
+        return false
+    end
+    demandMod.forgetReceipt(p3.demandStore, receiptId)
+    p3Ops.persistDemandsIfDirty()
+    if record.first ~= record.second then
+        p3Ops.emit(eventsMod and eventsMod.TOPICS.TRANSFER_COMPLETED, {
+            orderId = record.orderId, itemId = record.item, amount = record.delivered,
+            sourceCamp = record.first, destCamp = record.second,
+        }, { now = now, orderId = record.orderId })
+    end
+    return true
+end
+
+function p3Ops.linkCollectionBatches(intent, now)
+    if not demandMod or not demandMod.collectableBatchIds or not p3.demandStore then return end
+    local covered = {}
+    for _, order in pairs(deliveries) do
+        if order.kind == "P" and order.item == intent.item and (order.delivered or 0) < order.count then
+            for _, id in ipairs(order.demandIds or {}) do covered[id] = true end
+        end
+    end
+    intent.demandIds = p3Ops.sanitizeJournalDemandIds(demandMod.collectableBatchIds(
+        p3.demandStore, intent.item, intent.second, intent.count, now, covered))
+    if #intent.demandIds > 0 then intent.txnId = intent.orderId end
+end
+
+function p3Ops.retireCollection(intent, quantity, now)
+    if intent.txnId then
+        intent.delivered = quantity
+        local saved, err = pcall(saveJournal)
+        if not saved then return false, err end
+        if p3Ops.settlePlannerTransfer(false, intent, now) then return true end
+        return false, "已确认入箱，需求结算待恢复"
+    end
+    deliveries[false] = nil
+    local cleared, err = pcall(saveJournal)
+    if not cleared then deliveries[false] = intent end
+    return cleared, err
+end
+
 function rtOps.transferReviewBlock(record)
     local rewardTransfer = type(record.orderId) == "string" and record.orderId:match("^T_%d+_expedition_%d+$")
     record.reasonCode = record.reasonCode or (rewardTransfer and "expedition_reward_unconfirmed" or "transfer_unconfirmed")
+    if journal.plannerTransferReceiptId(record) then
+        return record.first == record.second and "入箱已确认，需求结算待恢复" or "调拨已确认，需求结算待恢复"
+    end
     if record.reasonCode == "collect_unconfirmed" then return "设备入箱待核验 · " .. record.item end
     return record.reasonCode == "expedition_reward_unconfirmed"
         and "远征奖励待核验 · 补货已暂停" or "调拨待核验 · 补货已暂停"
@@ -1226,8 +1302,11 @@ local function reconcileDeliveries(nextSnapshot)
         if type(record) == "table" then
             if record.kind == "T" then
                 local req = record.transferRequestId and p3.knownServiceTransfers[record.transferRequestId]
-                local recovered = not blocked and req and (record.delivered or 0) > 0
-                    and p3Ops.settleVerifiedServiceTransfer(req, record, now)
+                -- An unrelated manual row may be visited first; it blocks
+                -- new work, not replay of a verified planner receipt.
+                local recovered = (record.delivered or 0) > 0
+                    and ((req and not blocked and p3Ops.settleVerifiedServiceTransfer(req, record, now))
+                        or (not record.transferRequestId and p3Ops.settlePlannerTransfer(key, record, now)))
                 if not recovered then
                     record.manual = true
                     local transferBlock = rtOps.transferReviewBlock(record)
@@ -1537,8 +1616,10 @@ local function execute(context, nextSnapshot, action)
             if deliveries[false] or not journal.validMoveEvidence(evidence) then error("自动调拨没有可保存的搬运票据") end
             p3.nextOrderSeq = p3.nextOrderSeq + 1
             local orderId = journal.makeOrderId("T", p3.nextOrderSeq, now)
+            local linked = p3Ops.sanitizeJournalDemandIds(action.demandIds)
             local rec = {
                 orderId = orderId,
+                txnId = #linked > 0 and orderId or nil,
                 kind = "T",
                 item = action.item,
                 first = action.source,
@@ -1547,7 +1628,7 @@ local function execute(context, nextSnapshot, action)
                 delivered = 0,
                 baseline = 0,
                 startedAt = now,
-                demandIds = p3Ops.sanitizeJournalDemandIds(action.demandIds),
+                demandIds = linked,
                 move = evidence,
             }
             deliveries[false] = rec
@@ -1555,13 +1636,25 @@ local function execute(context, nextSnapshot, action)
             intent = rec
         end, execOpts)
         if not ok then return handleRequestError() end
-        if type(result) == "number" and result > 0 and intent and result <= intent.count then
+        if math.type(result) == "integer" and result > 0 and intent and result <= intent.count then
             rejected[key] = nil
             if goalMod then goalMod.clearFailure(goalRuntime, key) end
-            deliveries[false] = nil
-            if not pcall(saveJournal) then
-                deliveries[false] = intent
-                return rt.journalError
+            if intent.txnId then
+                intent.delivered = result
+                if not pcall(saveJournal) then return rt.journalError end
+                if not p3Ops.settlePlannerTransfer(false, intent, now) then
+                    automation, intent.manual = false, true
+                    nextSnapshot.manualReview[intent.item] = true
+                    blocked = rt.journalError or "调拨已确认，需求结算待恢复"
+                    log(blocked)
+                    return blocked
+                end
+            else
+                deliveries[false] = nil
+                if not pcall(saveJournal) then
+                    deliveries[false] = intent
+                    return rt.journalError
+                end
             end
             if type(result) == "number" and result > 0 then
                 local srcCamp = nextSnapshot.campById and nextSnapshot.campById[action.source]
@@ -1573,13 +1666,12 @@ local function execute(context, nextSnapshot, action)
                     dstCamp.stock[action.item] = (dstCamp.stock[action.item] or 0) + result
                 end
             end
-            p3Ops.emit(eventsMod and eventsMod.TOPICS.TRANSFER_COMPLETED, {
-                orderId = intent and intent.orderId,
-                itemId = action.item,
-                sourceCamp = action.source,
-                destCamp = action.destination,
-                amount = result,
-            }, { now = now, orderId = intent and intent.orderId })
+            if not intent.txnId then
+                p3Ops.emit(eventsMod and eventsMod.TOPICS.TRANSFER_COMPLETED, {
+                    orderId = intent.orderId, itemId = action.item, amount = result,
+                    sourceCamp = action.source, destCamp = action.destination,
+                }, { now = now, orderId = intent.orderId })
+            end
             log(("Automatic transfer confirmed: %s ×%d"):format(action.item, result))
             if remote then
                 log(("Remote transfer confirmed: playerCamp=%s source=%s destination=%s item=%s count=%d")
@@ -1718,7 +1810,8 @@ function p3Ops.settleVerifiedServiceTransfer(req, intent, now)
         if not ok or not rec or not p3Ops.persistReservationsIfDirty() then return hold() end
         receipt = rec
     end
-    if req.demandId and not p3Ops.applyDeliveryAllocations(intent, moved, now, "move:" .. receiptId) then
+    local movedAt = (intent.startedAt or 0) > 0 and intent.startedAt or now
+    if req.demandId and not p3Ops.applyDeliveryAllocations(intent, moved, movedAt, "move:" .. receiptId) then
         return hold()
     end
     if not p3Ops.finishTransferRequest(req, total == req.amount and "completed" or "partial", total, intent) then
@@ -2119,8 +2212,9 @@ local function hasInFlightDelivery()
     for _, rec in pairs(deliveries) do
         if type(rec) == "table" then
             if rec.kind ~= "T" and not rec.manual then return true end
-            if rec.kind == "T" and rec.transferRequestId and (rec.delivered or 0) > 0
-                and not rt.journalError and not rt.serviceLedgerError and not rt.servicePersistenceError then return true end
+            if rec.kind == "T" and (rec.transferRequestId or journal.plannerTransferReceiptId(rec))
+                and (rec.delivered or 0) > 0 and not rt.journalError and not rt.serviceLedgerError
+                and not rt.servicePersistenceError then return true end
         end
     end
     return false
@@ -2437,6 +2531,9 @@ local function collectReadyOutputs(context, nextSnapshot)
                         storageKey = table.concat({ evidence.source, evidence.destination }, ","),
                         manual = true, reasonCode = "collect_unconfirmed", demandIds = {}, move = evidence,
                     }
+                    if st.kind == "gatherer" or st.kind == "multi_product" then
+                        p3Ops.linkCollectionBatches(intent, now)
+                    end
                     deliveries[false] = intent
                     saveJournal()
                 end,
@@ -2484,9 +2581,11 @@ local function collectReadyOutputs(context, nextSnapshot)
                     if rec and rec.kind == "P" and rec.item == item and rec.second == st.camp then
                         journal.recordCollection(rec, received)
                     end
-                    deliveries[false] = nil
-                    if not pcall(saveJournal) then
-                        deliveries[false] = intent
+                    local settled = p3Ops.retireCollection(intent, received, now)
+                    if not settled then
+                        automation = false
+                        nextSnapshot.manualReview[intent.item] = true
+                        blocked = rt.journalError or rtOps.transferReviewBlock(intent)
                         return collectedAny, true
                     end
                     local camp = nextSnapshot.campById and nextSnapshot.campById[st.camp]
@@ -2798,13 +2897,13 @@ function rtOps.collectExpeditionReward(context, nextSnapshot)
                     storageKey = table.concat({ exp.id, sourceKey, destKey }, ","),
                     manual = true, reasonCode = "expedition_reward_unconfirmed", demandIds = {}, move = evidence,
                 }
+                p3Ops.linkCollectionBatches(intent, now)
                 deliveries[false] = intent
                 saveJournal()
             end, { remoteDispatch = remote, experimentalRemoteDispatch = remote })
             if intent then
-                if ok and type(received) == "number" and received > 0 and item == intent.item then
-                    deliveries[false] = nil
-                    local cleared, err = pcall(saveJournal)
+                if ok and math.type(received) == "integer" and received > 0 and received <= intent.count and item == intent.item then
+                    local cleared, err = p3Ops.retireCollection(intent, received, now)
                     if cleared then
                         local camp = nextSnapshot.campById[exp.camp]
                         camp.stock[item] = (camp.stock[item] or 0) + received
@@ -2815,7 +2914,6 @@ function rtOps.collectExpeditionReward(context, nextSnapshot)
                             :format(exp.id, exp.camp, item, received))
                         return true
                     end
-                    deliveries[false] = intent
                     received = err
                 end
                 automation = false
@@ -2972,7 +3070,7 @@ end
 function p3Ops.runHousekeeping(context, nextSnapshot)
     local now = nextSnapshot and nextSnapshot.at or os.time()
     p3Ops.expireReservations(now)
-    if not nextSnapshot or nextSnapshot.incomplete or rt.contextError or rt.serviceLedgerError
+    if not nextSnapshot or nextSnapshot.incomplete or rt.contextError or rt.goalError or rt.serviceLedgerError
         or rt.servicePersistenceError or rt.journalError then return end
     if runtimeMod and runtimeMod.classifyBases then
         local okCls, availMap = pcall(runtimeMod.classifyBases, nextSnapshot, context, p3.baseCache, deliveries, cfg)
@@ -2988,7 +3086,18 @@ function p3Ops.runHousekeeping(context, nextSnapshot)
         end
     end
     if demandMod and p3.demandStore then
-        local okExp, expiredDemands = pcall(demandMod.expireDeadlines, p3.demandStore, now)
+        -- Settle verified pre-deadline moves before expiring their owners.
+        -- A blocked receipt must not freeze unrelated demands.
+        local pending = {}
+        for _, rec in pairs(deliveries) do
+            local req = rec.transferRequestId and p3.knownServiceTransfers[rec.transferRequestId]
+            if rec.pendingAllocation or (rec.kind == "T" and (rec.delivered or 0) > 0
+                and (journal.plannerTransferReceiptId(rec) or (req and journal.validMoveEvidence(rec.move)))) then
+                for _, id in ipairs(rec.demandIds or {}) do pending[id] = true end
+                if req and req.demandId then pending[req.demandId] = true end
+            end
+        end
+        local okExp, expiredDemands = pcall(demandMod.expireDeadlines, p3.demandStore, now, pending)
         if not p3Ops.persistDemandsIfDirty() or not p3Ops.releaseTerminalReservations(now) then return end
         if okExp and type(expiredDemands) == "table" then
             for _, d in ipairs(expiredDemands) do
@@ -3501,6 +3610,19 @@ function p3Ops.initForProfile(profile, transferState)
         p3.demandStore = dStore or demandMod.newStore()
         p3Ops.syncPlayerDemands(nil)
     end
+    -- Missing files otherwise look like a fresh profile and can issue the
+    -- same external ID to a different request before the first reconciliation.
+    local missingOwner = "待结算的订单或调拨缺少外部需求记录 · 补货已暂停"
+    for _, rec in pairs(deliveries) do
+        for _, id in ipairs(rec.demandIds or {}) do
+            if p3Ops.missingExternalDemand(id) then rt.serviceLedgerError = rt.serviceLedgerError or missingOwner end
+        end
+    end
+    for _, req in pairs(p3.knownServiceTransfers) do
+        if req.status ~= "completed" and req.status ~= "failed" and p3Ops.missingExternalDemand(req.demandId) then
+            rt.serviceLedgerError = rt.serviceLedgerError or missingOwner
+        end
+    end
     if reservationMod then
         local rStore, rErr = reservationMod.read(p3.reservationsPath)
         if rErr then
@@ -3522,9 +3644,13 @@ function p3Ops.initForProfile(profile, transferState)
         local pending = {}
         for _, record in pairs(deliveries) do
             if record.pendingAllocation then pending[p3Ops.productionReceiptId(record)] = true end
+            local planned = journal.plannerTransferReceiptId(record)
+            if planned then pending[planned] = true end
         end
         for id in pairs(p3.demandStore.receipts) do
-            if id:sub(1, 5) == "prod:" and not pending[id] then demandMod.forgetReceipt(p3.demandStore, id) end
+            if (id:sub(1, 5) == "prod:" or id:sub(1, 5) == "plan:") and not pending[id] then
+                demandMod.forgetReceipt(p3.demandStore, id)
+            end
         end
         p3Ops.persistServiceMutation(p3Ops.persistDemandsIfDirty)
     end
@@ -3804,7 +3930,7 @@ local function handle(action, step)
             local continuesBatch = existing and existing.enabled ~= false and existing.batchCount ~= nil
                 and existing.completed ~= true
                 and not (goalRuntime and goalRuntime.met and goalRuntime.met[existing.id])
-                and curStock < existing.target
+                and (existing.batchId ~= nil or curStock < existing.target)
             baseStock = continuesBatch and (existing.baseStock or curStock) or curStock
             target = math.min(1000000, baseStock + batchQty)
             batchCount = target - baseStock
@@ -3816,13 +3942,15 @@ local function handle(action, step)
             resetArbitration = not continuesBatch or existing.target ~= target
             upsertOpts = {
                 enabled = true, hysteresisPct = cfg.goalHysteresisPct or 10,
-                baseStock = baseStock, batchCount = batchCount, completed = false,
+                baseStock = baseStock, batchCount = batchCount, completed = false, newBatch = not continuesBatch,
             }
         end
+        local netNeeded = target - curStock - curPending
         if goalMod then
             local prevList = cloneGoalList(goalList)
-            local okUp, errUp = goalMod.upsert(goalList, campId, item, target, upsertOpts)
-            if not okUp then return false, errUp end
+            local okUp, entry = goalMod.upsert(goalList, campId, item, target, upsertOpts)
+            if not okUp then return false, entry end
+            if entry.batchId then netNeeded = entry.batchCount - (entry.deliveredQty or 0) - curPending end
             local okSave, errSave = pcall(persistGoalList, profile)
             if not okSave then
                 goalList = prevList
@@ -3848,11 +3976,11 @@ local function handle(action, step)
         if runNow and not blocked then
             automation = true
             rt.planDirty = true
-            if target > curStock + curPending then
+            if netNeeded > 0 then
                 local isHardBlocked = false
                 if snapshot and not snapshot.incomplete then
                     local availMat = planner.materialStock(snapshot, goalList, { runtime = goalRuntime })
-                    local st = rtOps.candidateStatus(item, availMat, math.max(1, target - curStock - curPending), campId, context.currentCamp)
+                    local st = rtOps.candidateStatus(item, availMat, netNeeded, campId, context.currentCamp)
                     if st == "blocked" then isHardBlocked = true end
                 end
                 if not isHardBlocked and not rt.pendingImmediateRefresh then
@@ -4119,7 +4247,7 @@ local function handle(action, step)
             for _, record in pairs(deliveries) do
                 if record.manual or record.kind == "T" then
                     count = count + 1
-                    if not record.transferRequestId then single = record.orderId end
+                    if not record.transferRequestId and not journal.plannerTransferReceiptId(record) then single = record.orderId end
                 end
             end
             -- Retain the old keyboard shortcut only when its exact target is unambiguous.
@@ -4129,7 +4257,8 @@ local function handle(action, step)
         local otherReview
         for key, record in pairs(deliveries) do
             local pending = record.manual or record.kind == "T"
-            if pending and type(selectedId) == "string" and record.orderId == selectedId and not record.transferRequestId and not record.pendingAllocation then
+            if pending and type(selectedId) == "string" and record.orderId == selectedId
+                and not record.transferRequestId and not record.pendingAllocation and not journal.plannerTransferReceiptId(record) then
                 removed, reviewed = true, record
             else
                 nextDeliveries[key] = record
@@ -4138,7 +4267,8 @@ local function handle(action, step)
         end
         if removed then
             local nativeEnded = reviewed.reasonCode == "native_order_ended"
-            if nativeEnded and rtOps.nativeAckBlocked() then
+            local pauseLinked = nativeEnded or journal.isLinkedPlannerTransfer(reviewed)
+            if pauseLinked and rtOps.nativeAckBlocked() then
                 rt.lastTickMessage = "目标配置不可用，原订单仍保留"
                 return
             end
@@ -4147,7 +4277,7 @@ local function handle(action, step)
                 rt.lastTickMessage = nil
                 releaseAllModManagedPals(context, "acknowledge_pause")
             end
-            if nativeEnded then
+            if pauseLinked then
                 -- Clearing uncertainty is not permission to replace the batch.
                 local linked = {}
                 for _, id in ipairs(reviewed.demandIds or {}) do linked[id] = true end
@@ -4171,11 +4301,12 @@ local function handle(action, step)
                         return
                     end
                 end
-                if not p3Ops.pauseEndedOrderDemands(linked) then
+                if not p3Ops.pauseLinkedBatches(linked) then
                     rt.lastTickMessage = "未能保存关联需求暂停，原订单仍保留"
                     return
                 end
-                rt.lastTickMessage = "原版订单已结束，关联的单次制造目标保持暂停"
+                rt.lastTickMessage = nativeEnded and "原版订单已结束，关联的单次制造目标保持暂停"
+                    or "调拨已核验，关联的单次需求保持暂停"
             end
             local prevDeliveries = deliveries
             deliveries = nextDeliveries
@@ -4191,7 +4322,7 @@ local function handle(action, step)
                 selfHealState.stationMissingLogged = {}
                 rt.planDirty = true
                 log("Player acknowledged unresolved record: " .. selectedId)
-                if action == "acknowledgeAndResume" and not blocked and not nativeEnded then
+                if action == "acknowledgeAndResume" and not blocked and not pauseLinked then
                     automation = true
                     rejected = {}
                     rt.lastTickMessage = "等待下一次库存读取"
@@ -4695,4 +4826,4 @@ else
     log("Input/timer driver: legacy keybind/async fallback")
 end
 
-log("Loaded v" .. (serviceMod and serviceMod.MOD_VERSION or "1.0.2-rc.1"))
+log("Loaded v" .. (serviceMod and serviceMod.MOD_VERSION or "1.0.2-rc.2"))

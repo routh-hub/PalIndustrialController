@@ -406,13 +406,20 @@ function M.evaluate(snapshot, goalList, runtime, options)
         local baseStock = isBatch and (tonumber(goal.baseStock) or 0) or nil
         local batchCount = isBatch and math.max(1, math.floor(tonumber(goal.batchCount) or 1)) or nil
         local wasCompleted, justCompleted = isBatch and (goal.completed == true) or false, false
+        local confirmed = isBatch and goal.batchId and clampInt(goal.deliveredQty, 0, batchCount, 0)
 
-        if isBatch and wasCompleted then runtime.met[id] = true end
-        if snapshot and not snapshot.incomplete then
+        -- A new generation shares its camp/item key with older batches, not
+        -- their receipts. Ambient stock can also belong to another demand.
+        if confirmed then
+            goal.completed = confirmed >= batchCount
+            runtime.met[id], justCompleted = goal.completed, goal.completed and not wasCompleted
+        elseif isBatch and wasCompleted then
+            runtime.met[id] = true
+        elseif snapshot and not snapshot.incomplete then
             if isBatch then
-                if goal.completed == true or runtime.met[id] == true or current >= target then
+                if runtime.met[id] == true or current >= target then
                     runtime.met[id], goal.completed = true, true
-                    if not wasCompleted then justCompleted = true end
+                    justCompleted = true
                 else
                     runtime.met[id], goal.completed = false, false
                 end
@@ -445,13 +452,13 @@ function M.evaluate(snapshot, goalList, runtime, options)
             or (isBlockingException(exc, pending, automation) and "blocked")
             or "running"
 
-        local batchProduced = isBatch and (batchDone and batchCount or math.max(0, math.min(batchCount, current - baseStock))) or nil
+        local batchProduced = isBatch and (confirmed or batchDone and batchCount or math.max(0, math.min(batchCount, current - baseStock))) or nil
         local progress = isBatch and (batchDone and 1 or math.min(1, math.max(0, batchProduced / batchCount))) or math.min(1, current / target)
         local isMet = state == "met" or runtime.met[id] or batchDone
+        local need = isMet and 0 or (confirmed and batchCount - confirmed or math.max(0, target - current))
         local row = {
             id = id, campId = campId, campName = campName, itemId = goal.itemId, target = target,
-            current = current, pending = pending, need = isMet and 0 or math.max(0, target - current),
-            netNeed = isMet and 0 or math.max(0, target - current - pending),
+            current = current, pending = pending, need = need, netNeed = math.max(0, need - pending),
             mode = isBatch and "batch" or "maintain", progress = progress, enabled = enabled,
             priority = goal.priority or 0, hysteresisPct = hyst, state = state, exception = exc,
         }
@@ -463,7 +470,7 @@ function M.evaluate(snapshot, goalList, runtime, options)
 
         if enabled and not runtime.met[id] and not batchDone then
             activeGoals[#activeGoals + 1] = goal
-            demandGoals[#demandGoals + 1] = { campId = campId, itemId = goal.itemId, weight = math.max(1, (target - current) / (isBatch and batchCount or target)) }
+            demandGoals[#demandGoals + 1] = { campId = campId, itemId = goal.itemId, weight = math.max(1, need / (isBatch and batchCount or target)) }
             neededItems[goal.itemId] = true
         end
     end

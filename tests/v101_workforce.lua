@@ -30,7 +30,7 @@ test("O09 three bases retain independent stalls, alerts and recovery", function(
     local deps = {
         goalRuntime = goalRuntime, orderProgressTrack = {}, deliveries = deliveries,
         selfHealState = runtime.newSelfHealState(), isAutomationActive = true,
-        recordSelfHeal = function(event) healed[event.station] = event.item end,
+        recordSelfHeal = function(event) healed[event.station] = event end,
     }
     for i = 1, 3 do
         local camp, station, order = "camp" .. i, "station" .. i, "order" .. i
@@ -56,7 +56,10 @@ test("O09 three bases retain independent stalls, alerts and recovery", function(
     runtime.runSelfHealing(deps, {}, snap)
     for i = 1, 3 do
         equal(alertCamps["camp" .. i], true)
-        equal(healed["station" .. i], "Ingot")
+        local retry = healed["station" .. i]
+        equal(retry.item, "Ingot")
+        equal(retry.detail, "cleared_backoff_retry")
+        equal(retry.outcome, nil) -- No managed worker to release; this is a retry, not recovery.
     end
     equal(goalRuntime.stallDiagnostics.Ingot.station, "station1")
 
@@ -71,6 +74,44 @@ test("O09 three bases retain independent stalls, alerts and recovery", function(
     runtime.updateOrderStalls(deps, snap)
     equal(next(goalRuntime.stallDiagnosticsByOrder), nil)
     equal(next(goalRuntime.stallDiagnosticsByCamp), nil)
+end)
+
+test("O09 live role progress resets a stall, but read noise and occupancy changes do not", function()
+    local st = { id = "furnace", camp = "camp", activeRecipe = "smelt", queueItem = "Ingot", queueCount = 1,
+        outputItem = "Ingot", outputCount = 9, workProgress = 1, assignedPalIds = { fire = true }, assignedWorkers = 1 }
+    local snap = { stationIds = { furnace = st } }
+    local released, events = 0, {}
+    local deps = {
+        goalRuntime = goals.newRuntimeState(), selfHealState = runtime.newSelfHealState(), isAutomationActive = true,
+        deliveries = { o = { orderId = "o", kind = "P", item = "Ingot", recipe = "smelt", first = st.id, second = st.camp } },
+        modManagedPals = { fire = { stationId = st.id } },
+        unassignModManagedPal = function() released = released + 1; return true end,
+        recordSelfHeal = function(e) events[#events + 1] = e end,
+    }
+    local function tick(at, cooling)
+        snap.at = at
+        st.workRoles = cooling and { [1] = { progress = 1 }, [11] = { progress = cooling, atCapacity = at % 2 == 0 } }
+        runtime.updateOrderStalls(deps, snap)
+        runtime.runSelfHealing(deps, {}, snap)
+        return deps.goalRuntime.stallDiagnosticsByOrder.o
+    end
+    tick(100, 0.1)
+    tick(180, 0.2)
+    equal(tick(196, 0.3), nil)
+    equal(released, 0)
+    tick(260, nil)
+    equal(tick(285, 0.300001), nil)
+    local stalled = assert(tick(286, 0.3))
+    equal(stalled.code, "stall"); equal(stalled.since, 196)
+    tick(287, 0.300001)
+    equal(released, 1); equal(#events, 1); equal(events[1].outcome, "recovered")
+    equal(events[1].detail, "released_stalled_worker")
+    equal(deps.selfHealState.stallExcludedPals.furnace.fire, 466)
+    equal(tick(288, 0.4), nil)
+    st.queueCount, st.outputCount = 0, 10
+    tick(300, 0.4)
+    equal(tick(390, 0.5).code, "delivery_stall")
+    equal(#events, 1)
 end)
 
 test("W02 player takeover and changed work take precedence over cleanup", function()
@@ -161,10 +202,13 @@ test("W02 self-heal uses guarded release and retains unconfirmed tracking", func
     local st = { id = "station", assignedPalIds = { pal = true }, assignedWorkers = 1 }
     local entry = { palName = "Pal", stationId = st.id }
     local snap = { at = 200, stationIds = { [st.id] = st } }
-    local guardedCalls = 0
+    local guardedCalls, events, logs = 0, {}, {}
     local deps = {
         isAutomationActive = true,
         selfHealState = runtime.newSelfHealState(),
+        workforceOptState = { stationFailUntil = { station = 999 } },
+        recordSelfHeal = function(e) events[#events + 1] = e end,
+        log = function(message) logs[#logs + 1] = message end,
         goalRuntime = { stallDiagnosticsByOrder = { order1 = { code = "stall", station = st.id, item = "Ingot" } } },
         modManagedPals = { pal = entry },
         game = { unassignWorker = function() error("unsafe native fallback was called") end },
@@ -180,6 +224,20 @@ test("W02 self-heal uses guarded release and retains unconfirmed tracking", func
     equal(deps.modManagedPals.pal, entry)
     equal(st.assignedPalIds.pal, true)
     equal(st.assignedWorkers, 1)
+    equal(events[1].outcome, "failed")
+    equal(events[1].detail, "cleared_backoff_retry")
+    equal(deps.workforceOptState.stationFailUntil.station, nil)
+    assert(logs[1]:find("assignment not observable", 1, true))
+    assert(logs[2]:find("redispatch (attempt 1/2)", 1, true))
+    snap.at = 259
+    runtime.runSelfHealing(deps, {}, snap)
+    equal(guardedCalls, 1)
+    snap.at = 260
+    runtime.runSelfHealing(deps, {}, snap)
+    equal(guardedCalls, 2); equal(events[2].outcome, "failed")
+    snap.at = 320
+    runtime.runSelfHealing(deps, {}, snap)
+    equal(guardedCalls, 2); equal(events[3].outcome, "escalated")
 end)
 
 local function checkRemoteRestore(mode)

@@ -1439,7 +1439,11 @@ local function createSnapshotStepper(context, syncMode)
                         if not privateOwner or privateOwner == liveContext.playerId then
                             local module = chest:GetItemContainerModule()
                             local container = M.valid(module) and module:GetContainer()
-                            if M.valid(container) then
+                            -- Shared aliases must go through readGuildStorage's permission check.
+                            if not M.valid(container) then
+                                camp.storageError = "storage_container_unavailable"
+                                snapshot.incomplete = true
+                            elseif container.bIsGuildChestContainer ~= true then
                                 local key = containerKey(container)
                                 local storage = key and snapshot.storage[key]
                                 if not key then
@@ -1477,9 +1481,6 @@ local function createSnapshotStepper(context, syncMode)
                                     camps[storage.camp].storageError = "storage_camp_conflict"
                                     snapshot.incomplete = true
                                 end
-                            else
-                                camp.storageError = "storage_container_unavailable"
-                                snapshot.incomplete = true
                             end
                         end
                     end

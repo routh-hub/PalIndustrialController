@@ -1,4 +1,6 @@
-# 帕鲁工业总控 v1.0.1
+# 帕鲁工业总控 v1.0.2-rc.2
+
+这是待实机验证的隔离候选，不是已发布更新。先在独立游戏副本与独立档案中验收，不要用候选覆盖正式游戏或正式存档。
 
 ## 安装与升级
 
@@ -7,7 +9,7 @@
 1. **备份与准备**：关闭游戏，备份 `%LOCALAPPDATA%\Pal\Saved\SaveGames` 和旧版 `PalIndustrialController` 整个目录（含所有 `*.tsv`）。
 2. **安装 UE4SS**：在 Steam 创意工坊或 GitHub 安装并启用 UE4SS Experimental (Palworld)。
 3. **部署 19 个脚本**。将 `PalIndustrialController` 放入游戏目录 `Mods/NativeMods/UE4SS/Mods/`，保留 `enabled.txt` 和 `Scripts/` 中的全部 Lua 文件。
-4. **升级与回滚**：保留并整套备份原有 `goals-*.tsv`、`config-*.tsv`、`orders-*.tsv`（及旧版 `targets-*.tsv`）、`demands-*.tsv`、`reservations-*.tsv` 及其候选文件。新版能读取旧账本；带票据的订单结算会写 Journal v4，需求和预留也可能改写为新格式。要回到 v1.0.0，关游戏后一起恢复升级前的 Lua 和整套账本备份，不要让旧版混用新的账本。部署前已经在隔离档发生的游戏内移动不会被账本回滚撤销。
+4. **升级与回滚**：保留并整套备份原有 `goals-*.tsv`、`config-*.tsv`、`orders-*.tsv`（及旧版 `targets-*.tsv`）、`demands-*.tsv`、`reservations-*.tsv` 及其候选文件。新版能读取旧账本；带票据的订单结算会写 Journal v4，需求和预留也可能改写为新格式。回退到任何旧版时，关游戏后一起恢复升级前的 Lua 和整套账本备份，不要让旧版混用新的账本。如提示关联外部需求缺失，恢复同一时点的订单与外部需求账本，不要重建同名需求试图补记。部署前已经在隔离档发生的游戏内移动不会被账本回滚撤销。
 5. **进入游戏操作**：进入世界后按 **`F10`** 打开面板（裸 `F10` 带 `150 ms` 防抖，按 `Esc` 或点击关闭即清防抖）。开窗自动显示鼠标并隔离原版移动/视角/CommonUI 按键；关窗或 `hookDisabled` 触发时 fail-closed 自动交还输入。日志位于 `UE4SS.log`，可搜索 `PalIndustrialController`。
 
 ## 界面操作（Neutral Dark Slate 设计系统）

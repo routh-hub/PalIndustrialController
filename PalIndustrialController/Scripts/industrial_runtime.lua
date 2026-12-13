@@ -380,6 +380,24 @@ local function setOldestStall(index, diag)
     end
 end
 
+-- A multi-role station can advance while its aggregate bar stays unchanged.
+-- Track each role's best reading for this batch, ignoring dropouts and jitter.
+local function observeRoleProgress(track, roles, now)
+    if type(roles) ~= "table" then return end
+    track.roleProgress = track.roleProgress or {}
+    for suit, role in pairs(roles) do
+        local rate = type(role) == "table" and role.progress
+        if isFiniteNumber(rate) and rate >= 0 and rate <= 1 then
+            local before = track.roleProgress[suit]
+            if before == nil then
+                track.roleProgress[suit] = rate
+            elseif rate >= before + 0.0001 then
+                track.roleProgress[suit], track.since = rate, now
+            end
+        end
+    end
+end
+
 function M.updateOrderStalls(deps, nextSnapshot)
     deps = type(deps) == "table" and deps or {}
     local goalRuntime = deps.goalRuntime
@@ -433,8 +451,11 @@ function M.updateOrderStalls(deps, nextSnapshot)
                 local sig = ("%s:%d:%d:%d"):format(st.id, queued, buffered, queued > 0 and progBp or 0)
                 local prev = orderProgressTrack[trackKey]
                 if not prev or prev.sig ~= sig then
-                    orderProgressTrack[trackKey] = { sig = sig, since = now }
-                elseif (now - prev.since) >= 90 then
+                    prev = { sig = sig, since = now }
+                    orderProgressTrack[trackKey] = prev
+                end
+                if queued > 0 then observeRoleProgress(prev, st.workRoles, now) end
+                if (now - prev.since) >= 90 then
                     local diag = {
                         code = waitingForPickup and "delivery_stall" or "stall",
                         message = waitingForPickup and ("成品超 90 秒未入箱（设备内 %d）"):format(buffered)
@@ -630,6 +651,9 @@ function M.runSelfHealing(deps, context, nextSnapshot)
                         selfHealState.stallAttempts[stId] = attempts + 1
                         selfHealState.stallLastAt[stId] = now
                         if recordSelfHealFn then
+                            local outcome
+                            if releasedCount < #managedOnStation then outcome = "failed"
+                            elseif releasedCount > 0 then outcome = "recovered" end
                             recordSelfHealFn({
                                 at = now,
                                 kind = "stall_redispatch",
@@ -637,8 +661,8 @@ function M.runSelfHealing(deps, context, nextSnapshot)
                                 station = stId,
                                 item = item,
                                 pal = releasedPalName,
-                                outcome = "recovered",
-                                detail = releasedCount > 0 and "released_stalled_worker" or "cleared_backoff_retry",
+                                outcome = outcome,
+                                detail = outcome == "recovered" and "released_stalled_worker" or "cleared_backoff_retry",
                             })
                         end
                         if logFn then

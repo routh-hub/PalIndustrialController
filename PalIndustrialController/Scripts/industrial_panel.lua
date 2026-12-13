@@ -2125,20 +2125,21 @@ local function drawReviewModal(ui, modal, en)
         end
     end
 
-    -- An ended native order can be retired, but must never resume its batch.
-    local nativeEnded
+    -- Clearing an uncertain linked operation must never resume its batch.
+    local keepPaused
     if modal.selectedId then
         for _, entry in ipairs(items) do
-            if entry.orderId == modal.selectedId and entry.reasonCode == "native_order_ended" then
-                nativeEnded = entry
+            if entry.orderId == modal.selectedId and (entry.reasonCode == "native_order_ended"
+                or entry.reasonCode == "planner_transfer_unconfirmed") then
+                keepPaused = entry
                 break
             end
         end
     end
     local canAck = modal.canAcknowledge == true
     local pauseHint = (not canAck) and modal.pauseHint and tostring(modal.pauseHint) or nil
-    if canAck and nativeEnded and nativeEnded.pauseHint then
-        canAck, pauseHint = false, nativeEnded.pauseHint
+    if canAck and keepPaused and keepPaused.pauseHint then
+        canAck, pauseHint = false, keepPaused.pauseHint
     end
     if pauseHint and pauseHint ~= "" then
         ui.card(364, 674, 992, 36, palette.warnBg, palette.warning)
@@ -2147,11 +2148,11 @@ local function drawReviewModal(ui, modal, en)
 
     -- Bottom action bar
     if canAck then
-        if not nativeEnded then
+        if not keepPaused then
             ui.button(364, 720, 360, 44, palette.buttonGood, { action = "acknowledgeAndResume", orderId = modal.selectedId },
                 i18n.t(lang, "review_ack_resume_btn"), en and 14 or 15, palette.text, palette.good)
         end
-        ui.button(nativeEnded and 364 or 738, 720, 260, 44, palette.button, { action = "acknowledge", orderId = modal.selectedId },
+        ui.button(keepPaused and 364 or 738, 720, 260, 44, palette.button, { action = "acknowledge", orderId = modal.selectedId },
             i18n.t(lang, "review_ack_pause_btn"), en and 13 or 14, palette.text, palette.border)
     elseif modal.needsPause == true then
         ui.button(364, 720, 300, 44, palette.buttonWarn, { action = "automation" },

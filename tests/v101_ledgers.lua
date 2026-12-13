@@ -335,5 +335,91 @@ test("A failed file replacement preserves the last committed bytes", function()
     end)
 end)
 
+test("A known pending receipt defers only its own deadline transition", function()
+    local store = demand.newStore()
+    local camp = ("1"):rep(32)
+    local pending = assert(demand.submit(store,
+        { sourceMod = "deadline_test", itemId = "Ingot", deliveryCamp = camp, quantity = 10, deadlineAt = 110 }, 100))
+    local unrelated = assert(demand.submit(store,
+        { sourceMod = "deadline_test", itemId = "Ore", deliveryCamp = camp, quantity = 10, deadlineAt = 110 }, 100))
+    local expired = demand.expireDeadlines(store, 112, { [pending.demandId] = true })
+    equal(#expired, 1)
+    equal(expired[1].demandId, unrelated.demandId)
+    equal(store.byId[pending.demandId].status, "pending")
+    local allocs = demand.allocateDelivery(store, "Ingot", camp, 4, { pending.demandId }, 109, "plan:T_before_end")
+    equal(#allocs, 1)
+    equal(allocs[1].completedQty, 4)
+    local remaining = demand.expireDeadlines(store, 113)
+    equal(#remaining, 1)
+    equal(remaining[1].completedQty, 4)
+end)
+
+test("New player batches plan only their undelivered quantity; legacy stock targets stay unchanged", function()
+    local store = demand.newStore()
+    local camp = ("1"):rep(32)
+    local g = { campId = camp, itemId = "Ingot", target = 10, baseStock = 0,
+        batchId = "1-00000001", batchCount = 10, deliveredQty = 4 }
+    local current = { Ingot = 0 }
+    local snap = { campById = { [camp] = { id = camp, stock = current } } }
+    equal(demand.compilePlannerGoals(store, { g }, snap, 100)[1].target, 6)
+    current.Ingot = 100
+    equal(demand.compilePlannerGoals(store, { g }, snap, 100)[1].target, 106)
+    equal(g.target, 10)
+    g.batchId, g.deliveredQty = nil, nil
+    equal(demand.compilePlannerGoals(store, { g }, snap, 100)[1].target, 10)
+end)
+
+test("An expired clock never plans new work even while a known receipt defers expiration", function()
+    local store = demand.newStore()
+    local camp = ("2"):rep(32)
+    local req = assert(demand.submit(store,
+        { sourceMod = "deadline_test", itemId = "Ingot", deliveryCamp = camp, quantity = 10, deadlineAt = 110 }, 100))
+    equal(#demand.compilePlannerGoals(store, {}, {}, 109), 1)
+    equal(#demand.expireDeadlines(store, 110, { [req.demandId] = true }), 0)
+    equal(#demand.compilePlannerGoals(store, {}, {}, 110), 0)
+    equal(store.byId[req.demandId].status, "pending")
+end)
+
+test("Native collection freezes only matching, schedulable final batches", function()
+    local store = demand.newStore()
+    local a, b = ("1"):rep(32), ("2"):rep(32)
+    local function submit(item, camp, mode, priority, deadline)
+        return assert(demand.submit(store, {
+            sourceMod = "collector", itemId = item, deliveryCamp = camp, quantity = 5,
+            mode = mode, priority = priority, deadlineAt = deadline,
+        }, 100)).demandId
+    end
+    local covered = submit("Ore", a, "batch", 1)
+    local localBatch = submit("Ore", a, "batch", 0)
+    local wildcard = submit("Ore", "*", "batch", -1)
+    local paused = submit("Ore", a, "batch", 1)
+    assert(demand.pause(store, paused, 102))
+    submit("Ore", b, "batch", 1)
+    submit("Ore", a, "maintain", 1)
+    submit("Ingot", a, "batch", 1)
+    submit("Ore", a, "batch", 1, 110)
+    local links = demand.collectableBatchIds(store, "Ore", a, 5, 111, { [covered] = true })
+    equal(#links, 1); equal(links[1], localBatch)
+    local more = demand.collectableBatchIds(store, "Ore", a, 9, 111, { [covered] = true })
+    equal(#more, 2); equal(more[1], localBatch); equal(more[2], wildcard)
+end)
+
+test("Exact already-moved cargo can settle a paused versioned player batch without resuming it", function()
+    local store = demand.newStore()
+    local camp = ("3"):rep(32)
+    local locked = { campId = camp, itemId = "Ore", batchId = "8-00000001",
+        baseStock = 0, target = 10, batchCount = 10, enabled = false }
+    local legacy = { campId = "*", itemId = "Ore", baseStock = 0, target = 10, batchCount = 10, enabled = false }
+    local linked, old = goal.playerDemandId(locked), goal.playerDemandId(legacy)
+    demand.syncFromPlayerGoals(store, { locked, legacy }, {}, 100)
+    local receipts = demand.allocateDelivery(store, "Ore", camp, 4, {linked, old}, 101, "plan:T_paused", true)
+    equal(#receipts, 1)
+    equal(receipts[1].demandId, linked)
+    equal(store.byId[linked].completedQty, 4)
+    equal(store.byId[linked].status, "paused")
+    equal(store.byId[old].completedQty, 0)
+    equal(#demand.allocateDelivery(store, "Ore", camp, 1, nil, 101, "plan:T_unlinked", true), 0)
+end)
+
 if failed ~= 0 then error(("%d passed, %d failed"):format(passed, failed), 0) end
 print(("%d ledger regression cases passed (Lua 5.4)"):format(passed))
