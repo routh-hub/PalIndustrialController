@@ -7102,6 +7102,37 @@ test("In-place Review & Takeover Modal (drawReviewModal) in zh-CN & en-US: 4-car
         equal(h.counts.staticConstruct, 0)
         equal(h.counts.staticFind, 0)
 
+        -- Selection, not mere presence of an ended order, determines the safe actions.
+        local records = {
+            native = { kind = "P", orderId = "native", manual = true, item = "Ingot", first = "s1",
+                second = "c1", count = 10, baseline = 3, reasonCode = "native_order_ended" },
+            other = { kind = "P", orderId = "other", manual = true, item = "Nail", first = "s2",
+                second = "c1", count = 2, baseline = 0, reasonCode = "prev_session" },
+        }
+        local function inspectSelected(id, deps)
+            local modal = require("industrial_diagnostics").buildReviewModal(deps, ctx, snap, records, lang)
+            modal.selectedId = id
+            local result = inspectModal(dashboard.goalConsole(snap, {}, {
+                lang = lang, automation = false, campId = "c1", needsReview = true, reviewModal = modal,
+            }), "selected:" .. id .. ":" .. lang)
+            return result, modal.items[1].pauseHint
+        end
+        local native = inspectSelected("native", {})
+        equal(native.actions.acknowledge, 1)
+        equal(native.actions.acknowledgeAndResume, nil)
+        assert(hasText(native.texts, i18n.t(lang, "review_ack_pause_btn")))
+        assert(not hasText(native.texts, i18n.t(lang, "review_ack_resume_btn")))
+        assert(hasText(native.texts, en and "Queue ?" or "队列 ?"))
+        local ordinary = inspectSelected("other", { nativeAckBlocked = true })
+        equal(ordinary.actions.acknowledge, 1)
+        equal(ordinary.actions.acknowledgeAndResume, 1)
+        for _, deps in ipairs({ { nativeAckBlocked = true }, { rt = { goalError = "corrupt goals" } } }) do
+            local unsafe, hint = inspectSelected("native", deps)
+            equal(unsafe.actions.acknowledge, nil)
+            equal(unsafe.actions.acknowledgeAndResume, nil)
+            assert(hint and hint ~= "" and hasText(unsafe.texts, hint))
+        end
+
         -- 2. canAcknowledge = false + needsPause = true -> emits automation ("Pause first") & closeReviewModal,
         --    ZERO acknowledge & ZERO acknowledgeAndResume
         local pauseHintText = i18n.t(lang, "review_pause_hint")
@@ -8122,6 +8153,7 @@ local function newMainHarness(opts)
         time = os.time,
         gameSnapshot = game.snapshot,
         gameCreatePreviewStepper = game.createPreviewStepper,
+        gameCollectStationOutput = game.collectStationOutput,
     }
 
     local tempBase = temporaryPath()
@@ -8225,8 +8257,8 @@ local function newMainHarness(opts)
                     }
                 end
             end
-            if #slots == 0 then
-                slots[1] = {
+            if #slots == 0 or controls.freeChestSlot then
+                slots[#slots + 1] = {
                     IsValid = valid, StackCount = 0, ItemId = { StaticId = asName("None") },
                     IsMaxStack = function() return false end, GetSlotId = function() return "slot_empty" end,
                 }
@@ -8782,6 +8814,7 @@ local function newMainHarness(opts)
         if panel.resetCaches then pcall(panel.resetCaches) end
         game.snapshot = saved.gameSnapshot
         game.createPreviewStepper = saved.gameCreatePreviewStepper
+        game.collectStationOutput = saved.gameCollectStationOutput
         game.resetCaches()
         _G.Key = saved.Key
         _G.ModifierKey = saved.ModifierKey
@@ -9131,6 +9164,43 @@ test("Main priority button persists while paused, rolls back on write failure, a
     if not ok then error(err, 0) end
 end)
 
+-- Allow staged output to wait or move partially. The real pickup adapter still
+-- records a pre-RPC ticket, reads both inventories and verifies conservation.
+local function managedOutput(h, campIndex)
+    local camp, station = h.world.camps[campIndex], h.world.stations[1]
+    local stock = h.world.stockByCamp[camp.hex]
+    local output = {
+        IsValid = function() return true end, StackCount = 0, ItemId = { StaticId = FName(ingot) },
+        GetSlotId = mockStationSlotId("managed_output"), limit = 0,
+    }
+    station.GetProductSlot = function() return output end
+    h.controls.freeChestSlot = true
+    local collect = game.collectStationOutput
+    game.collectStationOutput = function(ctx, snap, st, opts)
+        if st.model == station and output.limit == 0 then return nil, "pickup deferred", "delivery" end
+        return collect(ctx, snap, st, opts)
+    end
+    h.controls.moveRequest = function(_, ticket, dest, moves)
+        local item = output.ItemId.StaticId:ToString()
+        local records = assert(journal.read(h.ordersPath))
+        local pending = assert(records[false])
+        assert(records[item].managedPickup and journal.validMoveEvidence(pending.move))
+        equal(pending.item, item)
+        equal(pending.move.ticket, game.guid(ticket))
+        equal(pending.move.source, game.guid(output:GetSlotId().ContainerId.ID))
+        equal(pending.move.destination, game.guid(camp.container:GetId().ID))
+        equal(pending.move.destination, game.guid(dest.ID))
+        equal(pending.move.beforeSource, output.StackCount)
+        equal(pending.move.beforeDestination, stock[item] or 0)
+        equal(moves[1].SlotId, "managed_output")
+        equal(moves[1].Num, pending.count)
+        local n = math.min(output.limit, moves[1].Num)
+        output.StackCount, output.limit = output.StackCount - n, output.limit - n
+        stock[item] = (stock[item] or 0) + n
+    end
+    return output
+end
+
 test("Main journals one shared prerequisite order before asking the native station and waits for chest delivery", function()
     local goalMod = require("industrial_goal")
     local h = newMainHarness({
@@ -9152,12 +9222,7 @@ test("Main journals one shared prerequisite order before asking the native stati
     local ok, err = xpcall(function()
         local station, camp = h.world.stations[1], h.world.camps[1].hex
         station.RecipeIds[#station.RecipeIds + 1] = FName("craft_tile")
-        local output = {
-            IsValid = function() return true end,
-            StackCount = 0,
-            ItemId = { StaticId = FName(ingot) },
-        }
-        station.GetProductSlot = function() return output end
+        local output = managedOutput(h, 1)
         local requests = {}
         h.controls.productionRequest = function(factory, batches)
             local records = assert(journal.read(h.ordersPath))
@@ -9165,6 +9230,7 @@ test("Main journals one shared prerequisite order before asking the native stati
             equal(next(records, item), nil)
             equal(intent.seen, false)
             equal(intent.second, camp)
+            equal(intent.managedPickup, true)
             equal(factory, station)
             requests[#requests + 1] = { item = item, count = intent.count, recipe = intent.recipe, batches = batches }
         end
@@ -9192,9 +9258,10 @@ test("Main journals one shared prerequisite order before asking the native stati
         equal(#requests, 1)
         equal(assert(journal.read(h.ordersPath))[ingot].seen, true)
 
-        output.StackCount = 0
-        h.world.stockByCamp[camp][ingot] = 9
+        output.limit = 9
         heartbeat()
+        equal(output.StackCount, 0)
+        equal(h.world.stockByCamp[camp][ingot], 9)
         equal(#requests, 2)
         equal(requests[2].item, "Nail")
         equal(requests[2].count, 2)
@@ -9202,8 +9269,11 @@ test("Main journals one shared prerequisite order before asking the native stati
 
         station._currentRecipe, station._remain = "None", 0
         local stock = h.world.stockByCamp[camp]
-        stock[ingot], stock.Nail = 5, 2
+        stock[ingot] = stock[ingot] - 4
+        output.ItemId.StaticId, output.StackCount, output.limit = FName("Nail"), 2, 2
         heartbeat()
+        equal(output.StackCount, 0)
+        equal(stock.Nail, 2)
         equal(#requests, 3)
         equal(requests[3].item, "Tile")
         equal(requests[3].recipe, "craft_tile")
@@ -9224,12 +9294,7 @@ test("Main alerts on unchanged staged output at 90 seconds and clears it after v
     local ok, err = xpcall(function()
         local notice = "成品超 90 秒未入箱"
         local station, destination = h.world.stations[1], h.world.camps[2].hex
-        local output = {
-            IsValid = function() return true end,
-            StackCount = 0,
-            ItemId = { StaticId = { ToString = function() return ingot end } },
-        }
-        station.GetProductSlot = function() return output end
+        local output = managedOutput(h, 2)
         local function refreshAfter(seconds)
             wallTime = wallTime + seconds
             h.advanceClock(8)
@@ -9263,17 +9328,20 @@ test("Main alerts on unchanged staged output at 90 seconds and clears it after v
         assert(tone.R > 0.85 and tone.G < 0.4 and tone.B < 0.4, "expected red pickup stall alert")
         equal(assert(journal.read(h.ordersPath))[ingot].manual, false)
 
-        output.StackCount = 1
-        h.world.stockByCamp[destination][ingot] = 1
+        output.limit = 1
         refreshAfter(8)
+        equal(output.StackCount, 1)
+        equal(h.world.stockByCamp[destination][ingot], 1)
+        equal(assert(journal.read(h.ordersPath))[ingot].delivered, 1)
         equal(h.hasActiveText(notice), false)
         assert(assert(journal.read(h.ordersPath))[ingot], "expected undelivered remainder")
         refreshAfter(90)
         equal(h.hasActiveText(notice), true)
 
-        output.StackCount = 0
-        h.world.stockByCamp[destination][ingot] = 2
+        output.limit = 1
         refreshAfter(8)
+        equal(output.StackCount, 0)
+        equal(h.world.stockByCamp[destination][ingot], 2)
         equal(h.hasActiveText(notice), false)
         equal(h.hasActiveText("无需人工干预"), true)
         equal(assert(journal.read(h.ordersPath))[ingot], nil)
@@ -10587,10 +10655,15 @@ test("GameThread hook mode: adaptive background refresh (8s/15s/25s/nil), LoadMa
 
         -- 5d. 25s interval (automation ON, goal completed & no in-flight delivery, panel CLOSED)
         local alphaHex = h.world.camps[1].hex
+        local output = managedOutput(h, 1)
+        equal(h.world.stations[1]._remain, 5)
         h.world.stations[1]._remain = 0
         h.world.stations[1]._currentRecipe = "None"
-        h.world.stockByCamp[alphaHex].Ingot = 10
+        output.StackCount, output.limit = 5, 5
         h.tickHud(8.5) -- reconciles delivery and completes batch goal (completed=true)
+        equal(output.StackCount, 0)
+        equal(h.world.stockByCamp[alphaHex].Ingot, 5)
+        equal(assert(journal.read(h.ordersPath))[ingot], nil)
         tapKey("F10", 0.20) -- close panel while automation stays ON
         equal(h.panel.isOpen(), false)
 
@@ -15348,13 +15421,16 @@ test("P2.1 Main harness: order completion, single-episode stall, decline telemet
         equal(#calls.stall, 1)
 
         -- Complete order: station becomes idle and Ingot arrives in camp stock
+        local output = managedOutput(h, 1)
         st._currentRecipe = "None"
         st._remain = 0
-        h.world.stockByCamp[alphaHex].Ingot = orderedQty
+        output.StackCount, output.limit = orderedQty, orderedQty
         wallTime = wallTime + 20
         h.advanceClock(10)
         h.fireLoop()
         h.runAllDelays()
+        equal(output.StackCount, 0)
+        equal(h.world.stockByCamp[alphaHex].Ingot, orderedQty)
         equal(#calls.complete, 1)
         equal(calls.complete[1].recId, "refine_ingot")
         equal(calls.complete[1].itemId, "Ingot")
@@ -17249,11 +17325,20 @@ test("v1.0.1 reviewing an ended native order pauses only its batch before unlock
                 orderId = "Ingot", kind = "P", item = "Ingot", first = game.guid({ A = 97, B = 0, C = 0, D = 0 }),
                 second = camp, count = 4, baseline = 0, storageKey = "", recipe = "refine_ingot",
                 manual = true, reasonCode = "native_order_ended", demandIds = {},
+            }, Wood = {
+                orderId = "Wood", kind = "P", item = "Wood", first = game.guid({ A = 98, B = 0, C = 0, D = 0 }),
+                second = camp, count = 1, baseline = 0, recipe = "craft_wood",
+                storageKey = game.guid(paths.world.camps[1].container:GetId().ID),
             } }))
         end,
     })
     local ok, err = xpcall(function()
         h.pressKey("F10"); h.runAllDelays()
+        -- Another tracked order triggers a full scan while the ended order's
+        -- original device is no longer visible. The end reason must survive.
+        local scans = h.stats.syncSnapshots
+        h.advanceClock(10); h.fireLoop(); h.runAllDelays()
+        assert(h.stats.syncSnapshots > scans, "fixture must make a full scan")
         h.clickButtonByText("点击核验接管"); h.runAllDelays()
         h.clickButtonByText("仅解锁（保持暂停）"); h.runAllDelays()
         local rows = assert(require("industrial_goal").read(h.goalsPath))
@@ -17261,10 +17346,94 @@ test("v1.0.1 reviewing an ended native order pauses only its batch before unlock
         for _, g in ipairs(rows) do byItem[g.itemId] = g end
         equal(byItem.Ingot.enabled, false)
         equal(byItem.Nail.enabled, true)
-        equal(assert(journal.read(h.ordersPath)).Ingot, nil)
+        local orders = assert(journal.read(h.ordersPath))
+        equal(orders.Ingot, nil)
+        assert(orders.Wood and not orders.Wood.manual, "unrelated order must remain tracked")
     end, debug.traceback)
     h.cleanup()
     if not ok then error(err, 0) end
+end)
+
+local function withEndedOrder(seed, check)
+    local h = newMainHarness({
+        camps = { { name = "Alpha", stock = { Ore = 50 } }, { name = "Beta", stock = { Ore = 10 } } },
+        preSeed = function(paths)
+            local a, b = paths.world.camps[1].hex, paths.world.camps[2].hex
+            local ids = seed(paths, a, b)
+            assert(journal.write(paths.ordersPath, { Ingot = {
+                orderId = "Ingot", kind = "P", item = "Ingot", first = game.guid({ A = 97, B = 0, C = 0, D = 0 }),
+                second = a, count = 4, baseline = 0, storageKey = "", recipe = "refine_ingot",
+                manual = true, reasonCode = "native_order_ended", demandIds = ids,
+            } }))
+        end,
+    })
+    local ok, err = xpcall(function()
+        h.pressKey("F10"); h.runAllDelays()
+        assert(assert(journal.read(h.ordersPath)).Ingot.manual)
+        check(h, h.world.camps[1].hex, h.world.camps[2].hex)
+    end, debug.traceback)
+    h.cleanup()
+    if not ok then error(err, 0) end
+end
+
+test("v1.0.2 native review pauses linked parent and remote batches, not a replacement batch or maintain goal", function()
+    withEndedOrder(function(paths, a, b)
+        assert(paths.goalMod.write(paths.goalsPath, {
+            { campId = a, itemId = "Nail", target = 8, batchCount = 8, batchId = "aa", deliveredQty = 2 },
+            { campId = b, itemId = "Ingot", target = 4, batchCount = 4 },
+            { campId = a, itemId = "Ingot", target = 4, batchCount = 4, batchId = "bb" },
+            { campId = "*", itemId = "Nail", target = 20 },
+        }))
+        return { "plr:" .. a .. ":Nail:aa", "plr:" .. b .. ":Ingot", "plr:" .. a .. ":Ingot:cc", "plr:*:Nail" }
+    end, function(h, a, b)
+        h.pressKey("R"); h.runAllDelays()
+        local rows = {}
+        for _, g in ipairs(assert(require("industrial_goal").read(h.goalsPath))) do rows[g.id] = g end
+        equal(rows[a .. ":Nail"].enabled, false)
+        equal(rows[a .. ":Nail"].deliveredQty, 2)
+        equal(rows[b .. ":Ingot"].enabled, false)
+        equal(rows[a .. ":Ingot"].enabled, true)
+        equal(rows["*:Nail"].enabled, true)
+        equal(assert(journal.read(h.ordersPath)).Ingot, nil)
+    end)
+end)
+
+test("v1.0.2 native review retries a failed pause without losing batch identity or delivery progress", function()
+    withEndedOrder(function(paths, a)
+        assert(paths.goalMod.write(paths.goalsPath, {
+            { campId = a, itemId = "Ingot", target = 7, batchCount = 7, batchId = "aa", deliveredQty = 3 },
+        }))
+        return { "plr:" .. a .. ":Ingot:aa" }
+    end, function(h)
+        local goal = require("industrial_goal")
+        local original, attempts = goal.write, 0
+        goal.write = function() attempts = attempts + 1; return nil, "simulated write failure" end
+        local ok, err = pcall(function() h.pressKey("R"); h.runAllDelays() end)
+        goal.write = original
+        assert(ok, err)
+        equal(attempts, 1)
+        assert(assert(journal.read(h.ordersPath)).Ingot.manual)
+        equal(assert(goal.read(h.goalsPath))[1].enabled, true)
+        h.pressKey("R"); h.runAllDelays()
+        local row = assert(goal.read(h.goalsPath))[1]
+        equal(row.enabled, false)
+        equal(row.batchId, "aa")
+        equal(row.deliveredQty, 3)
+        equal(assert(journal.read(h.ordersPath)).Ingot, nil)
+    end)
+end)
+
+test("v1.0.2 native review shortcut cannot clear a pending order when goals are unreadable", function()
+    withEndedOrder(function(paths, a)
+        assert(journal.replace(paths.goalsPath, { "PalIndustrialGoals\t2", "truncated" }))
+        return { "plr:" .. a .. ":Ingot:aa" }
+    end, function(h)
+        h.pressKey("R"); h.runAllDelays()
+        local row = assert(journal.read(h.ordersPath)).Ingot
+        assert(row and row.manual and row.reasonCode == "native_order_ended", "unreadable goals must keep the native order pending")
+        local _, err = require("industrial_goal").read(h.goalsPath)
+        assert(err, "broken goals must not be replaced with an empty list")
+    end)
 end)
 
 test("v1.0.1 reservation TTL expires on the profile clock without inventory scans", function()
@@ -17294,6 +17463,67 @@ test("v1.0.1 reservation TTL expires on the profile clock without inventory scan
     end, debug.traceback)
     h.cleanup()
     if not ok then error(err, 0) end
+end)
+
+test("v1.0.2 manual review durably pauses linked external batches, not maintain or unrelated demands", function()
+    local demand = require("industrial_demand")
+    for _, failWrite in ipairs({ true, false }) do
+        local path, linked, maintain, unrelated
+        local h = newMainHarness({
+            camps = { { name = "Alpha", stock = { Ore = 50 } }, { name = "Beta", stock = { Nail = 4 } } },
+            preSeed = function(paths)
+                local one, two = paths.world.camps[1].hex, paths.world.camps[2].hex
+                local store = demand.newStore()
+                local function submit(mode, camp)
+                    return assert(demand.submit(store, { sourceMod = "ReplayTest", itemId = "Nail",
+                        deliveryCamp = camp, quantity = 10, mode = mode })).demandId
+                end
+                linked, maintain, unrelated = submit("batch", two), submit("maintain", two), submit("batch", one)
+                equal(#demand.allocateDelivery(store, "Nail", two, 4, {linked}, os.time()), 1)
+                path = paths.tempBase .. "\\demands-" .. paths.profile .. ".tsv"
+                assert(demand.write(path, store))
+                assert(journal.write(paths.ordersPath, { Ingot = {
+                    orderId = "Ingot", kind = "P", item = "Ingot", count = 2, baseline = 0,
+                    first = game.guid({ A = 97, B = 0, C = 0, D = 0 }), second = one,
+                    recipe = "refine_ingot", storageKey = "", seen = true, manual = true,
+                    reasonCode = "native_order_ended", demandIds = { linked, maintain },
+                } }))
+            end,
+        })
+        local originalWrite = demand.write
+        local ok, err = xpcall(function()
+            h.pressKey("F10"); h.runAllDelays()
+            h.clickButtonByText("点击核验接管"); h.runAllDelays()
+            if failWrite then
+                demand.write = function(target, ...)
+                    if target:find("demands-" .. h.profile .. ".tsv", 1, true) then
+                        return nil, "synthetic service demand write failure"
+                    end
+                    return originalWrite(target, ...)
+                end
+            end
+            h.clickButtonByText("仅解锁（保持暂停）"); h.runAllDelays()
+            local store = assert(demand.read(path))
+            local rec = assert(store.byId[linked])
+            equal(rec.status, failWrite and "running" or "paused")
+            equal(rec.completedQty, 4)
+            equal(store.byId[maintain].status, "pending")
+            equal(store.byId[unrelated].status, "pending")
+            local row = assert(journal.read(h.ordersPath)).Ingot
+            if failWrite then
+                assert(row and row.reasonCode == "native_order_ended", "failed pause must retain the original order")
+            else
+                equal(row, nil)
+                local resumed = _G.PalIndustrialService.ResumeDemand({ demandId = linked, sourceMod = "ReplayTest" })
+                equal(resumed.ok, true)
+                equal(resumed.data.demand.completedQty, 4)
+                equal(resumed.data.demand.status, "pending")
+            end
+        end, debug.traceback)
+        demand.write = originalWrite
+        h.cleanup()
+        if not ok then error(err, 0) end
+    end
 end)
 
 assert(loadfile("PalIndustrialController/Scripts/main.lua"))

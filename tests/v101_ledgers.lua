@@ -166,6 +166,65 @@ test("Demand delivery receipt survives each save boundary and stale links cannot
     end)
 end)
 
+test("Paused batches reject ambient, untrusted, stale and out-of-scope delivery", function()
+    local store, req = demand.newStore(), request()
+    req.deliveryCamp, req.deadlineAt = a, 1010
+    local id = assert(demand.submit(store, req, 1000)).demandId
+    assert(demand.pause(store, id, 1001))
+    equal(#demand.allocateDelivery(store, "Ingot", a, 1, { id }, 1002, "default"), 0)
+    equal(#demand.allocateDelivery(store, "Ingot", a, 1, { id }, 1002, "truthy", 1), 0)
+    equal(#demand.allocateDelivery(store, "Ingot", a, 1, { id }, 1002, nil, true), 0)
+    equal(#demand.allocateDelivery(store, "Ingot", a, 1, nil, 1002, "ambient", true), 0)
+    equal(#demand.allocateDelivery(store, "Ingot", a, 1, {}, 1002, "empty", true), 0)
+    equal(#demand.allocateDelivery(store, "Ingot", a, 1, { id .. "0" }, 1002, "stale", true), 0)
+    equal(#demand.allocateDelivery(store, "Ore", a, 1, { id }, 1002, "item", true), 0)
+    equal(#demand.allocateDelivery(store, "Ingot", b, 1, { id }, 1002, "camp", true), 0)
+    equal(#demand.allocateDelivery(store, "Ingot", a, 1, { id }, 1010, "late", true), 0)
+    equal(demand.getStatus(store, id).completedQty, 0)
+
+    local cancelled = assert(demand.submit(store, request(), 1011)).demandId
+    assert(demand.cancel(store, cancelled, 1011))
+    local player, maintain = request(), request()
+    player.sourceMod, maintain.mode = "player", "maintain"
+    local playerId = assert(demand.submit(store, player, 1011)).demandId
+    local maintainId = assert(demand.submit(store, maintain, 1011)).demandId
+    assert(demand.pause(store, playerId, 1012))
+    assert(demand.pause(store, maintainId, 1012))
+    equal(#demand.allocateDelivery(store, "Ingot", a, 15, { cancelled, playerId, maintainId }, 1013, "other", true), 0)
+end)
+
+test("Verified linked receipts advance a paused external batch once without restarting it", function()
+    withFile(function(path)
+        local store = demand.newStore()
+        local id = assert(demand.submit(store, request(), 1000)).demandId
+        local other = assert(demand.submit(store, request(), 1000)).demandId
+        assert(demand.pause(store, id, 1001))
+        assert(demand.pause(store, other, 1001))
+        equal(#demand.allocateDelivery(store, "Ingot", a, 2, { id }, 1002, "old"), 0)
+        local partial, replay = demand.allocateDelivery(store, "Ingot", a, 2, { [id] = true }, 1003, "move:1", true)
+        equal(#partial, 1)
+        assert(not replay and not partial[1].completed)
+        equal(partial[1].granted, 2)
+        equal(demand.getStatus(store, id).status, "paused")
+        assert(demand.write(path, store))
+        local loaded, err = demand.read(path)
+        assert(loaded and not err, err)
+        local empty, oldReplay = demand.allocateDelivery(loaded, "Ingot", a, 2, { id }, 1004, "old", true)
+        assert(oldReplay and #empty == 0)
+        local retry, didReplay = demand.allocateDelivery(loaded, "Ingot", a, 2, { id }, 1004, "move:1")
+        assert(didReplay and retry[1].granted == 2)
+        equal(demand.getStatus(loaded, id).completedQty, 2)
+        equal(demand.getStatus(loaded, id).status, "paused")
+        equal(#demand.compilePlannerGoals(loaded, {}, snapshot(2, 0), 1004), 0)
+        local final = demand.allocateDelivery(loaded, "Ingot", a, 5, { id }, 1005, "prod:P_1:5", true)
+        equal(#final, 1)
+        equal(final[1].granted, 3)
+        assert(final[1].completed)
+        equal(demand.getStatus(loaded, id).status, "completed")
+        equal(demand.getStatus(loaded, other).completedQty, 0)
+    end)
+end)
+
 test("Reservation settlement cannot commit twice across restart and reconciles partial success", function()
     withFile(function(path)
         local store = reservation.newStore()

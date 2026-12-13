@@ -1529,8 +1529,8 @@ function M.buildTraceForCode(deps, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg
             or "点击「前往核验订单」打开核验清单，对照游戏内仓库与设备队列核对物资。"
         local steps = {
             step1,
-            en and "After confirming in-game, click 'Confirm Takeover' in the review modal (or press Ctrl+Shift+R) to resume."
-                or "核对无误后在核验窗口点击「确认接管」（或按 Ctrl+Shift+R）解除锁定并恢复运行。",
+            en and "'Unlock Only' keeps automation paused. Ctrl+Shift+R does the same for a single eligible record."
+                or "核对无误后可选择「仅解锁」，自动化保持暂停。只有一笔待核验且可解锁时，也可按 Ctrl+Shift+R。",
         }
         return finalizeTrace(cause, steps, step1)
     end
@@ -1912,6 +1912,29 @@ function M.countReviewItems(deliv)
     return count
 end
 
+-- A missing entry in a readable stock table means zero; a failed read does not.
+local function reviewCampUnavailable(snap, id)
+    return not snap or snap.incomplete or (snap.unavailableCamps and snap.unavailableCamps[id])
+        or (snap.baseAvailability and snap.baseAvailability[id] == "unloaded_or_inaccessible")
+        or (snap.campById and snap.campById[id] and snap.campById[id].unavailable)
+end
+
+local function reviewStock(snap, id, item)
+    if reviewCampUnavailable(snap, id) then return nil end
+    local camp = snap.campById and snap.campById[id]
+    if not camp or type(camp.stock) ~= "table" or camp.storageError or camp.storageTopologyError then return nil end
+    return camp.stock[item] == nil and 0 or tonumber(camp.stock[item])
+end
+
+local function reviewQueue(snap, st, rec)
+    if not st or st.camp ~= rec.second or reviewCampUnavailable(snap, rec.second)
+        or (snap.unavailableDevices and snap.unavailableDevices[rec.first])
+        or st.queueUnknown or st.outputKnown ~= true then return nil end
+    local queued = st.queueItem ~= rec.item and 0 or tonumber(st.queueCount)
+    local output = st.outputItem ~= rec.item and 0 or tonumber(st.outputCount)
+    return queued and output and queued + output
+end
+
 function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
     deps = type(deps) == "table" and deps or {}
     local context, snap, deliv, langArg
@@ -1939,14 +1962,13 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
         if type(pendingTransfer) == "table" and (pendingTransfer.manual or pendingTransfer.kind == "T") then
             local srcCamp = resolveSafeCampLabel(deps, snap, pendingTransfer.first, en)
             local dstCamp = resolveSafeCampLabel(deps, snap, pendingTransfer.second, en)
-            local srcObj = snap and snap.campById and snap.campById[pendingTransfer.first]
-            local dstObj = snap and snap.campById and snap.campById[pendingTransfer.second]
-            local srcStock = (srcObj and srcObj.stock and tonumber(srcObj.stock[pendingTransfer.item])) or 0
-            local dstStock = (dstObj and dstObj.stock and tonumber(dstObj.stock[pendingTransfer.item])) or 0
+            local srcStock = reviewStock(snap, pendingTransfer.first, pendingTransfer.item)
+            local dstStock = reviewStock(snap, pendingTransfer.second, pendingTransfer.item)
             local qty = tonumber(pendingTransfer.count) or 0
             local reasonCode = pendingTransfer.reasonCode or "transfer_unconfirmed"
             local reasonLabel, checkHint = M.reviewReasonCopy(deps, reasonCode, en)
-            local evidence = (en and "Source stock %d · Dest stock %d" or "来源库存 %d · 目标库存 %d"):format(srcStock, dstStock)
+            local evidence = (en and "Source stock %s · Dest stock %s" or "来源库存 %s · 目标库存 %s")
+                :format(srcStock or "?", dstStock or "?")
             local location = srcCamp .. " → " .. dstCamp
             if pendingTransfer.transferRequestId then
                 local status, observed = journal.observeMove(pendingTransfer, snap)
@@ -2004,21 +2026,26 @@ function M.buildReviewModal(deps, arg1, arg2, arg3, arg4)
             local stName = (st and st.masterId and game.stationLabel and game.stationLabel(context, st.masterId))
                 or (st and st.masterId)
                 or ((en and "Station " or "设备 ") .. (type(rec.first) == "string" and rec.first:sub(1, 6) or "?"))
-            local qCount = (st and st.queueItem == rec.item and tonumber(st.queueCount)) or 0
-            local bufCount = (st and st.outputItem == rec.item and tonumber(st.outputCount)) or 0
-            local liveQueue = qCount + bufCount
-            local campObj = snap and snap.campById and snap.campById[rec.second]
-            local curStock = (campObj and campObj.stock and tonumber(campObj.stock[rec.item])) or 0
-            local baseStock = tonumber(rec.baseline) or 0
-            local delta = curStock - baseStock
-            local deltaStr = delta >= 0 and ("+" .. tostring(delta)) or tostring(delta)
+            local liveQueue = reviewQueue(snap, st, rec)
+            local curStock = reviewStock(snap, rec.second, rec.item)
+            local baseStock = tonumber(rec.baseline)
+            local stockText = curStock or "?"
+            if curStock and baseStock then
+                stockText = (en and "%d (%+d vs baseline)" or "%d（较下单 %+d）"):format(curStock, curStock - baseStock)
+            end
             local qty = tonumber(rec.count) or 0
             local reasonCode = rec.reasonCode or "prev_session"
             local reasonLabel, checkHint = M.reviewReasonCopy(deps, reasonCode, en)
-            local evidence = (en and "%s · Queue %d · Stock %d (%s vs baseline)"
-                or "%s · 队列 %d · 据点库存 %d（较下单 %s）"):format(stName, liveQueue, curStock, deltaStr)
+            local evidence = (en and "%s · Queue %s · Stock %s" or "%s · 队列 %s · 据点库存 %s")
+                :format(stName, liveQueue or "?", stockText)
+            local pauseHint
+            if reasonCode == "native_order_ended" and (deps.nativeAckBlocked or rt.goalError) then
+                pauseHint = en and "Cannot safely pause the linked goal. Check the goals file before unlocking this order."
+                    or "无法安全暂停关联目标，已保留该订单。请检查目标文件后再解锁。"
+            end
             items[#items + 1] = {
                 kind = "order", orderId = rec.orderId,
+                pauseHint = pauseHint,
                 reasonCode = reasonCode,
                 reasonLabel = reasonLabel,
                 camp = campStr,

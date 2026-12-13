@@ -20,7 +20,7 @@ local isFiniteNumber, normalizeCampId = util.isFiniteNumber, util.normalizeCampI
 local M = {}
 
 M.API_VERSION = "1.0.0"
-M.MOD_VERSION = "1.0.1"
+M.MOD_VERSION = "1.0.2-rc.1"
 M.PROTOCOL = "json-modref-v1"
 M.RPC_SLOTS = 16
 M.MAX_RPC_PER_TICK = 8

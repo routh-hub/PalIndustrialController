@@ -186,6 +186,7 @@ local function validMeta(meta, ids)
             or (e.reasonCode ~= nil and not validToken(e.reasonCode))
             or (e.txnId ~= nil and not validToken(e.txnId))
             or (e.collected ~= nil and not jsonInt(e.collected, 0))
+            or (e.managedPickup ~= nil and e.managedPickup ~= true)
             or (e.pendingAllocation ~= nil and (not jsonInt(e.pendingAllocation, 1)
                 or not jsonInt(e.allocationAt, 1)))
             or (e.pendingAllocation == nil and e.allocationAt ~= nil)
@@ -272,6 +273,8 @@ function M.read(path)
             local r = ordersById[id]
             r.reasonCode, r.txnId, r.move, r.transferRequestId = e.reasonCode, e.txnId, e.move, e.transferRequestId
             r.collected = e.collected and math.min(e.collected, r.count) or nil
+            if e.managedPickup and r.kind ~= "P" then return nil, "账本生产收运标记无效" end
+            r.managedPickup = e.managedPickup
             if e.pendingAllocation ~= nil and (r.kind ~= "P" or e.pendingAllocation > r.delivered) then
                 return nil, "账本生产结算记录损坏，请先人工核验"
             end
@@ -338,10 +341,13 @@ function M.write(path, records, state)
             or r.pendingAllocation > math.min(e.count, tonumber(r.delivered) or 0)) then
             return nil, "无效的生产结算记录"
         end
+        if r.managedPickup ~= nil and (r.kind ~= "P" or r.managedPickup ~= true) then
+            return nil, "账本生产收运标记无效"
+        end
         if r.reasonCode or r.txnId or r.move or r.transferRequestId or r.collected ~= nil or r.bufferKey
-            or r.pendingAllocation ~= nil or r.allocationAt ~= nil then
+            or r.pendingAllocation ~= nil or r.allocationAt ~= nil or r.managedPickup then
             extra[orderId] = { reasonCode = r.reasonCode, txnId = r.txnId, move = r.move,
-                transferRequestId = r.transferRequestId, collected = r.collected,
+                transferRequestId = r.transferRequestId, collected = r.collected, managedPickup = r.managedPickup,
                 bufferKey = r.bufferKey, bufferedConfirmed = r.bufferedConfirmed,
                 pendingAllocation = r.pendingAllocation, allocationAt = r.allocationAt }
         end
@@ -565,8 +571,10 @@ function M.recordCollection(record, received)
     if not record or record.kind ~= "P" or math.type(received) ~= "integer" or received < 1 then return false end
     -- The earlier sample was observed before this live, verified pickup.
     -- Close that interval so the post-RPC scan cannot count the pickup again.
-    local confirmed = math.min(record.count, math.max(record.collected or 0, record.bufferedConfirmed or 0) + received)
-    record.collected, record.bufferedConfirmed, record.bufferSample = confirmed, confirmed, nil
+    local previous = record.collected or 0
+    if not record.managedPickup then previous = math.max(previous, record.bufferedConfirmed or 0) end
+    local confirmed = math.min(record.count, previous + received)
+    record.collected, record.bufferedConfirmed, record.bufferSample = confirmed, not record.managedPickup and confirmed or nil, nil
     return true
 end
 
@@ -581,7 +589,7 @@ function M.observe(record, snapshot, now)
         or (snapshot.unavailableDevices and snapshot.unavailableDevices[record.first])
         or (station and station.queueUnknown)
     if unavailable then
-        record.missingSince, record.bufferSample = nil, nil
+        record.missingSince, record.bufferSample, record.nativeEmptySince = nil, nil, nil
         return "unobservable", nil, 0
     end
     if camp.storageKey ~= record.storageKey then
@@ -605,7 +613,7 @@ function M.observe(record, snapshot, now)
         local key = station.outputContainerId .. ":" .. station.outputSlotIndex
         local previous = record.bufferSample
         if not record.bufferKey then record.bufferKey = key end
-        if key ~= record.bufferKey or (station.outputItem ~= nil and station.outputItem ~= record.item)
+        if record.managedPickup or key ~= record.bufferKey or (station.outputItem ~= nil and station.outputItem ~= record.item)
             or (station.activeRecipe and station.activeRecipe ~= record.recipe) then
             record.bufferSample = nil
         else
@@ -622,13 +630,17 @@ function M.observe(record, snapshot, now)
     end
     local prevDelivered = math.max(0, tonumber(record.delivered) or 0)
     -- The active pickup and observed buffer can describe the same movement.
-    local verified = math.min(record.count, math.max(0, record.collected or 0, record.bufferedConfirmed or 0))
+    -- A managed order can only settle through a verified pickup, not a
+    -- coincidental increase of identical items in another chest.
+    local legacyBuffer = not record.managedPickup and record.bufferedConfirmed or 0
+    local verified = math.min(record.count, math.max(0, record.collected or 0, legacyBuffer or 0))
     local verifiedDelta = math.max(0, verified - prevDelivered)
     if verifiedDelta > 0 then record.delivered = verified end
     if verified >= record.count then return "received", 0, verifiedDelta end
     local stationSwitchedRecipe = station ~= nil and type(station.activeRecipe) == "string"
         and station.activeRecipe ~= "" and station.activeRecipe ~= record.recipe and outstanding == 0
-    if not record.bufferKey and record.seen and campDelta >= record.count
+    local legacyStockOnly = not record.managedPickup and not record.bufferKey
+    if legacyStockOnly and record.seen and campDelta >= record.count
         and ((station and station.camp == record.second and (station.idle or stationSwitchedRecipe)) or station == nil) then
         local finalDelta = math.max(0, record.count - prevDelivered)
         record.delivered = record.count
@@ -641,13 +653,15 @@ function M.observe(record, snapshot, now)
     if nativeSlotEmpty then
         -- An idle native station has no quantity in transit. A manual pickup
         -- may have gone to a backpack, so do not credit it to the camp or retry.
-        if record.missingSince and now - record.missingSince >= 2 then
+        -- Absence and unreadable slots cannot count as an observation of this slot.
+        if record.nativeEmptySince and now - record.nativeEmptySince >= 2 then
             record.manual = true
             return "native_ended", nil, verifiedDelta
         end
-        if not record.missingSince or record.missingSince > now then record.missingSince = now end
+        if not record.nativeEmptySince or record.nativeEmptySince > now then record.nativeEmptySince = now end
         return "checking_native_end", nil, verifiedDelta
     end
+    record.nativeEmptySince = nil
     if outstanding == 0 then
         if not record.missingSince or record.missingSince > now then record.missingSince = now end
     else
@@ -657,11 +671,11 @@ function M.observe(record, snapshot, now)
         record.manual = true
         return "uncertain", nil, verifiedDelta
     end
-    local producedBound = not record.bufferKey and record.seen and math.max(0, record.count - outstanding) or 0
+    local producedBound = legacyStockOnly and record.seen and math.max(0, record.count - outstanding) or 0
     local inferredDelta = math.max(0, math.min(producedBound, campDelta) - math.max(prevDelivered, verified))
     if inferredDelta > 0 then record.delivered = math.max(prevDelivered, verified) + inferredDelta end
     local deltaDelivered = verifiedDelta + inferredDelta
-    local effectiveReceived = math.max(record.bufferKey and 0 or campDelta, tonumber(record.delivered) or 0)
+    local effectiveReceived = math.max(legacyStockOnly and campDelta or 0, tonumber(record.delivered) or 0)
     local missing = math.max(0, record.count - effectiveReceived - outstanding)
     return progressed and "seen" or "waiting", missing, deltaDelivered
 end

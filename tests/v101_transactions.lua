@@ -92,6 +92,90 @@ test("O10 empty native slot after manual removal is not phantom production or st
     eq(camp.stock.Ingot, 100)
 end)
 
+test("O10 a missing or unreadable station cannot pre-age native end confirmation", function()
+    local rec, snap, st = order()
+    journal.observe(rec, snap, 100)
+    snap.stationIds[st.id] = nil
+    eq(journal.observe(rec, snap, 103), "waiting")
+    snap.stationIds[st.id] = st
+    st.idle, st.queueCount, st.activeRecipe = true, 0, nil
+    eq(journal.observe(rec, snap, 110), "checking_native_end")
+    st.outputKnown = false
+    assert(journal.observe(rec, snap, 111) ~= "native_ended")
+    st.outputKnown = true
+    eq(journal.observe(rec, snap, 115), "checking_native_end")
+    eq(journal.observe(rec, snap, 116), "checking_native_end")
+    eq(journal.observe(rec, snap, 117), "native_ended")
+    eq(rec.delivered, 0)
+end)
+
+test("O10 reload preserves partial receipts but restarts native end confirmation", function()
+    withFile(function(p)
+        local rec, snap, st = order()
+        journal.observe(rec, snap, 100)
+        assert(journal.recordCollection(rec, 20))
+        st.idle, st.queueCount, st.activeRecipe = true, 0, nil
+        local status, _, delta = journal.observe(rec, snap, 105)
+        eq(status, "checking_native_end"); eq(delta, 20)
+        assert(journal.write(p, { Ingot = rec }))
+        local restored = assert(journal.read(p)).Ingot
+        eq(restored.bufferKey, rec.bufferKey); eq(restored.delivered, 20)
+        eq(journal.observe(restored, snap, 110), "checking_native_end")
+        eq(journal.observe(restored, snap, 111), "checking_native_end")
+        local final, pending, extra = journal.observe(restored, snap, 112)
+        eq(final, "native_ended"); eq(pending, nil); eq(extra, 0)
+        eq(restored.delivered, 20); eq(restored.manual, true)
+    end)
+end)
+
+test("O10 an empty sibling slot cannot confirm or age the original slot's end", function()
+    local rec, snap, st, camp = order()
+    journal.observe(rec, snap, 100)
+    st.idle, st.queueCount, st.activeRecipe = true, 0, nil
+    eq(journal.observe(rec, snap, 105), "checking_native_end")
+    st.outputSlotIndex, camp.stock.Ingot = 1, 150
+    eq(journal.observe(rec, snap, 108), "waiting")
+    st.outputSlotIndex = 0
+    eq(journal.observe(rec, snap, 110), "checking_native_end")
+    eq(journal.observe(rec, snap, 111), "checking_native_end")
+    eq(journal.observe(rec, snap, 112), "native_ended")
+    eq(rec.delivered, 0)
+end)
+
+test("O10 managed order ignores hand pickup plus an unrelated deposit of the same item", function()
+    withFile(function(path)
+        local rec, snap, st, camp = order()
+        rec.managedPickup, rec.count = true, 10
+        st.queueCount, st.outputItem, st.outputCount = 0, "Ingot", 10
+        journal.observe(rec, snap, 100)
+        assert(journal.write(path, { Ingot = rec }))
+        local restored = assert(journal.read(path)).Ingot
+        eq(restored.managedPickup, true)
+        journal.observe(restored, snap, 101)
+        st.idle, st.queueCount, st.activeRecipe, st.outputItem, st.outputCount = true, 0, nil, nil, 0
+        camp.stock.Ingot = 110
+        local status, _, delta = journal.observe(restored, snap, 106)
+        eq(status, "checking_native_end"); eq(delta, 0)
+        eq(journal.observe(restored, snap, 108), "native_ended")
+        eq(restored.delivered, 0)
+    end)
+end)
+
+test("O04 managed order with no readable slot credits only direct collection", function()
+    local rec, snap, st, camp = order()
+    rec.managedPickup, rec.count = true, 10
+    st.idle, st.outputKnown, st.queueCount, st.activeRecipe = true, false, 0, nil
+    camp.stock.Ingot = 110
+    local state, outstanding, delta = journal.observe(rec, snap, 105)
+    eq(state, "waiting"); eq(outstanding, 10); eq(delta, 0)
+    assert(journal.recordCollection(rec, 4))
+    eq(select(3, journal.observe(rec, snap, 106)), 4)
+    eq(select(3, journal.observe(rec, snap, 107)), 0)
+    assert(journal.recordCollection(rec, 6))
+    local final, _, lastDelta = journal.observe(rec, snap, 108)
+    eq(final, "received"); eq(lastDelta, 6)
+end)
+
 test("O05 unrelated empty chest can rebase while a changed holding chest cannot", function()
     local rec, snap, st, camp = order()
     journal.observe(rec, snap, 100)

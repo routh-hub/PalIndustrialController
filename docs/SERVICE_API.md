@@ -154,6 +154,7 @@
 #### 6. `PauseDemand(demandId)` / `PauseDemand({ demandId })`
 暂停非终态外部需求，状态转为 `paused`，触发 `demand.updated`。
 - **返回 `data`**：`{ demand }`。
+- 玩家核验一笔已结束但去向未证实的原版订单时，总控也会暂停与该订单显式关联的未完外部单次需求，包括该需求的前置料生产。不会改动维持库存或无关联需求。既有已发请求的确切收据仍可记账，部分交付不会自动恢复新调度。
 
 #### 7. `ResumeDemand(demandId)` / `ResumeDemand({ demandId })`
 将处于 `paused` 的外部需求恢复为 `pending` 并清空 `blockReason`，触发 `demand.updated`。

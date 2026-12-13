@@ -337,6 +337,65 @@ test("I06 a temporarily unreadable station has an attributable identity and reco
     equal(loaded.outputCount, 5)
 end)
 
+test("I06 only a native zero marks a station queue empty, independently of pickup", function()
+    local ctx, _, _, model = fixture()
+    local remaining, recipe, output = 1, "smelt", slot("Ingot", 9, 281, 4)
+    FName = name
+    local access = { IsValid = valid, BP_FindRow = function()
+        return { Product_Id = name("Ingot"), Product_Count = 1 }
+    end }
+    StaticFindObject = function() return { GetItemRecipeDataTableAccess = function() return access end } end
+    model("PalMapObjectConvertItemModel", 1, 102, {
+        GetCurrentRecipeId = function() return name(recipe) end,
+        GetRemainCreateNum = function() return remaining end,
+        GetProductSlot = function() return output end,
+    })
+    local id = game.guid(guid(102))
+    local st = game.snapshot(ctx).stationIds[id]
+    equal(st.queueCount, 1); equal(st.idle, false)
+    remaining = -1
+    st = game.snapshot(ctx).stationIds[id]
+    equal(st.queueUnknown, true); equal(st.queueCount, nil); equal(st.idle, false)
+    remaining = nil
+    local unreadable = game.snapshot(ctx)
+    equal(unreadable.stationIds[id], nil)
+    equal(unreadable.unavailableDevices[id].reason, "station_state_unreadable")
+    remaining, recipe, output.StackCount = 0, "None", 10
+    st = game.snapshot(ctx).stationIds[id]
+    equal(st.queueCount, 0); equal(st.outputCount, 10); equal(st.idle, false)
+    output.StackCount = 0
+    st = game.snapshot(ctx).stationIds[id]
+    equal(st.queueCount, 0); equal(st.outputKnown, true); equal(st.outputCount, 0); equal(st.idle, true)
+end)
+
+test("O10 original zero-queue slot stops a managed order without crediting unrelated stock", function()
+    local journal = require("industrial_journal")
+    local ctx, _, _, model, container, chest = fixture()
+    local ingot = slot("Ingot", 0, 551)
+    chest(1, 51, container(551, { ingot }))
+    local output = slot("Ingot", 10, 281, 4)
+    model("PalMapObjectConvertItemModel", 1, 102, {
+        GetCurrentRecipeId = function() return name("None") end,
+        GetRemainCreateNum = function() return 0 end,
+        GetProductSlot = function() return output end,
+    })
+    local stationId, campId = game.guid(guid(102)), game.guid(guid(1))
+    local record = {
+        orderId = "Ingot", item = "Ingot", kind = "P", count = 10, baseline = 0, delivered = 0,
+        first = stationId, second = campId, recipe = "smelt", seen = true, managedPickup = true,
+    }
+    local snap = game.snapshot(ctx)
+    record.storageKey = snap.campById[campId].storageKey
+    equal(journal.observe(record, snap, 100), "waiting")
+    equal(record.bufferKey, game.guid(guid(281)) .. ":4")
+    -- One stack went to a backpack, while an unrelated stack arrived in a chest.
+    output.StackCount, ingot.StackCount = 0, 10
+    local first, pending, delta = journal.observe(record, game.snapshot(ctx), 102)
+    equal(first, "checking_native_end"); equal(pending, nil); equal(delta, 0)
+    local last, _, credited = journal.observe(record, game.snapshot(ctx), 104)
+    equal(last, "native_ended"); equal(credited, 0); equal(record.delivered, 0)
+end)
+
 test("I07 manual invalidation refreshes unlock eligibility and world reset reloads the catalog", function()
     local ctx, _, _, model = fixture()
     ctx.playerId, ctx.world = game.guid(guid(500)), "WORLD1"

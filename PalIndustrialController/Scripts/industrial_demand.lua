@@ -835,7 +835,7 @@ function M.compilePlannerGoals(store, playerGoalList, snapshot, now)
     return compiled, demandByGoalId
 end
 
-function M.allocateDelivery(store, itemId, campId, deltaDelivered, linkedDemandIds, now, receiptId)
+function M.allocateDelivery(store, itemId, campId, deltaDelivered, linkedDemandIds, now, receiptId, allowPausedLinked)
     store = ensureStore(store)
     if not store then return nil, false, "invalid_store" end
     local remaining = util.parseStrictInt(deltaDelivered, 1, math.maxinteger)
@@ -863,9 +863,13 @@ function M.allocateDelivery(store, itemId, campId, deltaDelivered, linkedDemandI
         end
     end
 
+    -- A pause stops planning, not settlement of verified work already in flight.
+    local settlePaused = allowPausedLinked == true and receiptId
     local eligible = {}
     for _, d in pairs(store.byId) do
-        if type(d) == "table" and d.mode == "batch" and ACTIVE_STATUS[d.status]
+        if type(d) == "table" and d.mode == "batch"
+            and (ACTIVE_STATUS[d.status] or (settlePaused and d.status == "paused"
+                and d.sourceMod ~= "player" and linkedSet[d.demandId]))
             and d.itemId == itemId
             and (d.deliveryCamp == normCamp or d.deliveryCamp == "*" or (normCamp == "*" and not receiptId))
             and (d.deadlineAt == nil or now < d.deadlineAt)

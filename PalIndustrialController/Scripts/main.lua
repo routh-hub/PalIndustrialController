@@ -210,6 +210,42 @@ function p3Ops.persistDemandsIfDirty()
     return false, reason
 end
 
+function p3Ops.pauseEndedOrderDemands(linked)
+    local store = p3.demandStore
+    local candidates = {}
+    for id in pairs(linked) do
+        local d = store and store.byId and store.byId[id]
+        if not d and id:match("^dem_%d+_") then return false end
+        if d and d.sourceMod ~= "player" and d.mode == "batch"
+            and (d.status == "pending" or d.status == "running" or d.status == "blocked") then
+            candidates[#candidates + 1] = { demand = d, status = d.status, updatedAt = d.updatedAt }
+        end
+    end
+    if #candidates == 0 then return true end
+    if not demandMod or not p3.demandsPath then return false end
+
+    local paused, now, wasDirty = {}, os.time(), store.dirty
+    local function rollback()
+        for _, row in ipairs(candidates) do
+            row.demand.status, row.demand.updatedAt = row.status, row.updatedAt
+        end
+        store.dirty = wasDirty
+        return false
+    end
+    for _, row in ipairs(candidates) do
+        local ok, changed = pcall(demandMod.pause, store, row.demand.demandId, now)
+        if not ok or not changed then return rollback() end
+        paused[#paused + 1] = changed
+    end
+    if not p3Ops.persistServiceMutation(p3Ops.persistDemandsIfDirty) then return rollback() end
+    p2.etaCache = {}
+    for _, d in ipairs(paused) do
+        p3Ops.emit(eventsMod and eventsMod.TOPICS.DEMAND_UPDATED, d,
+            { now = now, sourceMod = d.sourceMod, demandId = d.demandId })
+    end
+    return true
+end
+
 function p3Ops.persistReservationsIfDirty()
     if not p3.reservationStore or not p3.reservationStore.dirty then return true end
     if not reservationMod or not p3.reservationsPath then return false, "reservation path unavailable" end
@@ -389,6 +425,7 @@ local function cloneGoalList(list)
             id = g.id, campId = g.campId, itemId = g.itemId,
             target = g.target, enabled = g.enabled, hysteresisPct = g.hysteresisPct, priority = g.priority,
             baseStock = g.baseStock, batchCount = g.batchCount, completed = g.completed,
+            batchId = g.batchId, deliveredQty = g.deliveredQty,
         }
     end
     return copy
@@ -564,6 +601,11 @@ function rtOps.buildRuntimeDeps()
     }
 end
 
+function rtOps.nativeAckBlocked()
+    return not (not rt.goalError and rt.goalsPath and goalMod
+        and type(goalMod.playerDemandId) == "function" and type(goalMod.write) == "function")
+end
+
 function rtOps.buildDiagDeps(context)
     return {
         snapshot = snapshot,
@@ -576,6 +618,7 @@ function rtOps.buildDiagDeps(context)
         goalList = goalList,
         goalRuntime = goalRuntime,
         goalListVersion = rt.goalListVersion,
+        nativeAckBlocked = rtOps.nativeAckBlocked(),
         deliveries = deliveries,
         selfHealLog = selfHealLog,
         workforceSnapshot = workforceSnapshot,
@@ -1073,8 +1116,10 @@ function p3Ops.applyDeliveryAllocations(record, deltaDelivered, now, receiptId)
     if not demandMod or not p3.demandStore or not deltaDelivered or deltaDelivered <= 0 then
         return false
     end
+    local verifiedPickup = record.managedPickup == true
+        or (record.kind == "T" and record.transferRequestId ~= nil and journal.validMoveEvidence(record.move))
     local okAlloc, allocs, replay = pcall(demandMod.allocateDelivery, p3.demandStore, record.item, record.second,
-        deltaDelivered, record.demandIds, now, receiptId)
+        deltaDelivered, record.demandIds, now, receiptId, verifiedPickup)
     if not okAlloc or type(allocs) ~= "table" then return false end
     if receiptId and not p3Ops.persistDemandsIfDirty() then return false end
     if #allocs == 0 then return true end
@@ -1204,9 +1249,10 @@ local function reconcileDeliveries(nextSnapshot)
                     and (transfer.first == record.second or transfer.second == record.second)
                 if record.pendingAllocation or sharesUnconfirmedStock or rt.contextError or rt.journalError or rt.goalError
                     or rt.servicePersistenceError or rt.serviceLedgerError then
+                    record.nativeEmptySince = nil
                     if record.second then nextSnapshot.submissionHeldCamps[record.second] = true end
                 elseif nextSnapshot.incomplete and not (recoveredReceipt and record.delivered >= record.count) then
-                    record.bufferSample = nil
+                    record.bufferSample, record.nativeEmptySince = nil, nil
                     if not record.manual and record.missingSince ~= nil then
                         record.missingSince = nil
                         changed = true
@@ -1219,7 +1265,7 @@ local function reconcileDeliveries(nextSnapshot)
                     if recoveredReceipt and record.delivered >= record.count then
                         state, missing, deltaDelivered = "received", 0, 0
                     else
-                        state, missing, deltaDelivered = journal.observe(record, nextSnapshot, now)
+                        state, missing, deltaDelivered = journal.observe(record, nextSnapshot, nextSnapshot.at or now)
                     end
                     local stationMissing = nextSnapshot.stationIds ~= nil and not nextSnapshot.stationIds[record.first]
                     if state == "topology" then
@@ -1231,7 +1277,8 @@ local function reconcileDeliveries(nextSnapshot)
                     elseif state == "manual" and not record.reasonCode then
                         record.reasonCode = stationMissing and "station_missing" or "prev_session"
                     end
-                    if record.manual and state ~= "topology" and stationMissing then
+                    -- A later streaming gap must not remove the no-retry protection.
+                    if record.manual and state ~= "topology" and stationMissing and record.reasonCode ~= "native_order_ended" then
                         record.reasonCode = "station_missing"
                         local missKey = tostring(record.first) .. ":" .. tostring(record.item)
                         if not selfHealState.stationMissingLogged[missKey] then
@@ -1417,6 +1464,7 @@ local function execute(context, nextSnapshot, action)
                 missingSince = now,
                 startedAt = now,
                 storageKey = camp.storageKey,
+                managedPickup = true,
                 demandIds = p3Ops.sanitizeJournalDemandIds(action.demandIds),
             }
             deliveries[orderId] = rec
@@ -2372,6 +2420,14 @@ local function collectReadyOutputs(context, nextSnapshot)
                 onBeforeRpc = function(item, count, evidence)
                     if deliveries[false] or not journal.validMoveEvidence(evidence) then
                         error("设备成品搬运票据无法保存")
+                    end
+                    local tracked = journal.findByStation(deliveries, st.id)
+                    if tracked and tracked.managedPickup and tracked.item == item and tracked.second == st.camp then
+                        local outputKey = evidence.source .. ":" .. math.floor(evidence.slot)
+                        if tracked.bufferKey and tracked.bufferKey ~= outputKey then
+                            error("原版出料槽已变更，未发出搬运请求")
+                        end
+                        tracked.bufferKey = outputKey
                     end
                     p3.nextOrderSeq = p3.nextOrderSeq + 1
                     intent = {
@@ -4081,22 +4137,27 @@ local function handle(action, step)
             end
         end
         if removed then
+            local nativeEnded = reviewed.reasonCode == "native_order_ended"
+            if nativeEnded and rtOps.nativeAckBlocked() then
+                rt.lastTickMessage = "目标配置不可用，原订单仍保留"
+                return
+            end
             if automation then
                 automation = false
                 rt.lastTickMessage = nil
                 releaseAllModManagedPals(context, "acknowledge_pause")
             end
-            local nativeEnded = reviewed and reviewed.reasonCode == "native_order_ended"
             if nativeEnded then
                 -- Clearing uncertainty is not permission to replace the batch.
                 local linked = {}
                 for _, id in ipairs(reviewed.demandIds or {}) do linked[id] = true end
+                local legacy = next(linked) == nil
                 local oldGoals, paused = cloneGoalList(goalList), false
                 for _, g in ipairs(goalList) do
-                    local playerId = goalMod and goalMod.playerDemandId and goalMod.playerDemandId(g)
-                    local related = (playerId and linked[playerId]) or (not next(linked) and g.campId == reviewed.second)
-                    if related and g.itemId == reviewed.item and g.batchCount ~= nil and g.enabled ~= false
-                        and g.completed ~= true then
+                    -- The station can be making an intermediate item at another base.
+                    local related = linked[goalMod.playerDemandId(g)]
+                        or (legacy and g.campId == reviewed.second and g.itemId == reviewed.item)
+                    if related and g.batchCount ~= nil and g.enabled ~= false and g.completed ~= true then
                         g.enabled, paused = false, true
                     end
                 end
@@ -4104,10 +4165,15 @@ local function handle(action, step)
                     local okPause, pauseError = pcall(persistGoalList, profile)
                     if not okPause then
                         goalList = oldGoals
+                        syncLegacyGoalsFromList()
                         rt.lastTickMessage = "未能保存目标暂停，原订单仍保留"
                         log("Failed to pause goal before retiring an ended native order: " .. tostring(pauseError))
                         return
                     end
+                end
+                if not p3Ops.pauseEndedOrderDemands(linked) then
+                    rt.lastTickMessage = "未能保存关联需求暂停，原订单仍保留"
+                    return
                 end
                 rt.lastTickMessage = "原版订单已结束，关联的单次制造目标保持暂停"
             end
@@ -4629,4 +4695,4 @@ else
     log("Input/timer driver: legacy keybind/async fallback")
 end
 
-log("Loaded v" .. (serviceMod and serviceMod.MOD_VERSION or "1.0.1"))
+log("Loaded v" .. (serviceMod and serviceMod.MOD_VERSION or "1.0.2-rc.1"))

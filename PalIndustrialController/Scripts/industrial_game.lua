@@ -765,7 +765,10 @@ local function finalizeStation(model, parent, station, camp, snapshot, facilitie
     elseif current and remaining < 0 then
         snapshot.unknownPending[current.output] = true
         station.queueItem, station.queueUnknown = current.output, true
-    elseif remaining ~= 0 then
+    elseif remaining == 0 then
+        -- Native completion is explicit; nil is reserved for an unobservable queue.
+        station.queueCount = 0
+    else
         snapshot.incomplete = true
     end
     station.outputItem, station.outputCount = item, amount
