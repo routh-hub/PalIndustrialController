@@ -8841,6 +8841,7 @@ local function newMainHarness(opts)
         ph = ph,
         pc = pc,
         hud = hud,
+        addStation = addWorldStation,
         world = world,
         profile = profile,
         goalsPath = goalsPath,
@@ -17477,6 +17478,72 @@ local function withLivePlayerBatch(check)
     h.cleanup()
     if not ok then error(err, 0) end
 end
+
+test("v1.0.2 F10 first empty output sample blocks remote production and transfer until native end", function()
+    local goal = require("industrial_goal")
+    -- With ore Beta can submit immediately; without it the planner can request ore from Alpha.
+    for _, remoteOre in ipairs({ 50, 0 }) do
+        local wall, observe = 1700200800, journal.observe
+        local h = newMainHarness({
+            camps = { { name = "Alpha", stock = { Ore = 50, Ingot = 0 } },
+                { name = "Beta", stock = { Ore = remoteOre } } },
+            fixedTime = function() return wall end, preSeed = seedRemoteConfig,
+        })
+        local ok, err = xpcall(function()
+            local alpha, beta = h.world.camps[1], h.world.camps[2]
+            local furnace = h.world.stations[1]
+            local remote = h.addStation(beta, 302, { "refine_ingot" })
+            local output = managedOutput(h, 1)
+            local slot = output:GetSlotId()
+            output.ContainerId, output.SlotIndex = slot.ContainerId, slot.SlotIndex
+            local requests, moves, checks = {}, 0, 0
+            h.controls.productionRequest = function(factory, count)
+                requests[#requests + 1] = { factory = factory, count = count }
+            end
+            h.controls.moveRequest = function() moves = moves + 1 end
+            journal.observe = function(record, snapshot, now)
+                local state, missing, delta = observe(record, snapshot, now)
+                if state == "checking_native_end" then checks = checks + 1 end
+                return state, missing, delta
+            end
+            local function tick()
+                wall = wall + 10
+                h.advanceClock(10); h.fireLoop(); h.runAllDelays()
+            end
+            h.pressKey("F10"); h.runAllDelays()
+            h.clickButtonByText("金属锭"); h.setTargetInput("10")
+            h.clickButtonByText("设定并执行"); h.runAllDelays(); tick()
+            local first = assert(goal.read(h.goalsPath))[1]
+            local order = assert(journal.read(h.ordersPath)).Ingot
+            assert(first.batchId and order.seen and order.managedPickup and order.bufferKey)
+            equal(order.demandIds[1], goal.playerDemandId(first))
+            equal(order.second, alpha.hex)
+            equal(#requests, 1); equal(requests[1].factory, furnace); equal(requests[1].count, 10)
+            furnace._currentRecipe, furnace._remain, output.StackCount = "None", 0, 10
+            tick()
+            h.clickButtonByText("暂停运行"); h.runAllDelays()
+            output.StackCount = 0 -- taken by hand, no deposit at Alpha
+            h.clickButtonByText("继续运行"); h.runAllDelays(); tick()
+            assert(checks > 0, "resume must sample the same empty output before the timer expires")
+            equal(#requests, 1); equal(moves, 0); equal(remote._remain, 0)
+            local held = assert(journal.read(h.ordersPath))
+            equal(held.Ingot.orderId, order.orderId); equal(held.Ingot.manual, false)
+            for key in pairs(held) do equal(key, "Ingot") end
+            tick()
+            local records = assert(journal.read(h.ordersPath))
+            local ended = records.Ingot
+            equal(ended.orderId, order.orderId); equal(ended.reasonCode, "native_order_ended")
+            equal(ended.manual, true); equal(ended.demandIds[1], goal.playerDemandId(first))
+            for key in pairs(records) do equal(key, "Ingot") end
+            equal(#requests, 1); equal(moves, 0); equal(remote._remain, 0)
+            equal(h.world.stockByCamp[alpha.hex].Ingot, 0)
+            equal(assert(goal.read(h.goalsPath))[1].deliveredQty, 0)
+        end, debug.traceback)
+        journal.observe = observe
+        h.cleanup()
+        if not ok then error(err, 0) end
+    end
+end)
 
 test("v1.0.2 F10 edits keep the active batch, but acknowledging a deleted batch cannot pause its replacement", function()
     withLivePlayerBatch(function(h, station, output, stock, read, tick, set)

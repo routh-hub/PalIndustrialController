@@ -1291,6 +1291,7 @@ local function reconcileDeliveries(nextSnapshot)
     local changed = false
     local awaitingSubmission = false
     nextSnapshot.submissionHeldCamps = {}
+    nextSnapshot.awaitingNativeEnd = false
     local now = os.time()
     local keys, settledReceipts, completed = {}, {}, {}
     for key in pairs(deliveries) do
@@ -1351,6 +1352,8 @@ local function reconcileDeliveries(nextSnapshot)
                         record.reasonCode = "chest_changed"
                     elseif state == "native_ended" then
                         record.reasonCode = "native_order_ended"
+                        log(("Native order ended without a confirmed pickup: item=%s order=%s demands=%s"):format(
+                            record.item, record.orderId, table.concat(record.demandIds or {}, ",")))
                     elseif state == "uncertain" then
                         record.reasonCode = stationMissing and "station_missing" or "order_timeout"
                     elseif state == "manual" and not record.reasonCode then
@@ -1404,8 +1407,12 @@ local function reconcileDeliveries(nextSnapshot)
                         completed[#completed + 1] = record
                         deliveries[key] = nil
                         changed = true
-                        log("Delivery inferred from station and camp stock: " .. record.item)
+                        local proof = record.managedPickup and "Verified station pickup" or "Legacy station delivery reconciled"
+                        log(("%s: item=%s qty=%d order=%s demands=%s"):format(
+                            proof, record.item, record.delivered or record.count, record.orderId,
+                            table.concat(record.demandIds or {}, ",")))
                     else
+                        if state == "checking_native_end" then nextSnapshot.awaitingNativeEnd = true end
                         if state == "topology" or state == "uncertain" or state == "native_ended" then
                             p3Ops.emit(eventsMod and eventsMod.TOPICS.ORDER_MANUAL_REVIEW, {
                                 orderId = record.orderId,
@@ -1600,7 +1607,9 @@ local function execute(context, nextSnapshot, action)
                 nextSnapshot.queued[action.item] = (nextSnapshot.queued[action.item] or 0) + count
                 action.station.activeRecipe = action.recipe.id
                 action.station.queueItem, action.station.queueCount = action.item, count
-                log(("Automatic order accepted: %s ×%d"):format(action.recipe.id, orderedBatches))
+                log(("Automatic order accepted: %s ×%d order=%s demands=%s"):format(
+                    action.recipe.id, orderedBatches, intent and intent.orderId or "-",
+                    table.concat(intent and intent.demandIds or {}, ",")))
                 return ("已下单 %s ×%d"):format(itemLabel(context, action.item), count)
             end
             nextSnapshot.inTransit[action.item] = (nextSnapshot.inTransit[action.item] or 0) + count
@@ -1824,7 +1833,8 @@ function p3Ops.settleVerifiedServiceTransfer(req, intent, now)
 end
 
 function p3Ops.drainPendingServiceTransfers(context, nextSnapshot)
-    if blocked or deliveries[false] or not nextSnapshot or nextSnapshot.incomplete or #p3.pendingServiceTransfers == 0 then
+    if blocked or deliveries[false] or not nextSnapshot or nextSnapshot.incomplete or nextSnapshot.awaitingNativeEnd
+        or #p3.pendingServiceTransfers == 0 then
         return
     end
     local remoteEnabled = isRemoteDispatchEnabled()
@@ -3251,7 +3261,11 @@ local function refreshImpl(context, scheduled, inspect, manual, forceExpedition,
         local planStart = os.clock()
         local onlyCamp
         if not isRemoteDispatchEnabled() then onlyCamp = context.currentCamp end
-        if awaitingSubmission and onlyCamp and nextSnapshot.submissionHeldCamps[onlyCamp] then
+        if nextSnapshot.awaitingNativeEnd then
+            -- The empty slot is not in production, but scheduling a replacement
+            -- before the second read can duplicate it at another base.
+            rt.lastTickMessage = "正在核对原版订单是否结束 · 暂缓新请求"
+        elseif awaitingSubmission and onlyCamp and nextSnapshot.submissionHeldCamps[onlyCamp] then
             rt.lastTickMessage = "据点原版订单待确认 · 暂缓新请求"
         elseif not onlyCamp and not isRemoteDispatchEnabled() then
             rt.lastTickMessage = "等待进入生产据点"
@@ -3957,6 +3971,9 @@ local function handle(action, step)
                 syncLegacyGoalsFromList()
                 return false, tostring(errSave)
             end
+            log(("Player goal saved: item=%s camp=%s value=%d mode=%s batch=%s runNow=%s"):format(
+                item, campId, batchQty, isMaintain and "maintain" or "batch",
+                entry.batchId or "-", tostring(runNow == true)))
             if goalRuntime and goalRuntime.met then goalRuntime.met[gid] = nil end
             if resetArbitration and goalRuntime.readySkips then goalRuntime.readySkips[gid] = nil end
             if goalRuntime and goalRuntime.goalDiagnostics then goalRuntime.goalDiagnostics[gid] = nil end
@@ -4826,4 +4843,4 @@ else
     log("Input/timer driver: legacy keybind/async fallback")
 end
 
-log("Loaded v" .. (serviceMod and serviceMod.MOD_VERSION or "1.0.2-rc.2"))
+log("Loaded v" .. (serviceMod and serviceMod.MOD_VERSION or "1.0.2-rc.3"))
