@@ -208,18 +208,88 @@ local function cmpPowerCandidate(a, b)
     return (a.gen.id or "") < (b.gen.id or "")
 end
 
+local function isBuildSiteActive(site)
+    if type(site) ~= "table" or site.workGuid == nil or site.completed == true then return false end
+    local prog = tonumber(site.progress) or 0
+    if prog >= 1 then return false end
+    if site.workState ~= nil and site.workState ~= 1 then return false end
+    return true
+end
+
+local function findBuildSite(snapshot, stationId, workId)
+    local sites = snapshot and snapshot.buildSites
+    if type(sites) ~= "table" then return nil end
+    for i = 1, #sites do
+        local s = sites[i]
+        if type(s) == "table" then
+            local sid = s.id or s.workId
+            if (workId ~= nil and (s.workId == workId or sid == workId))
+                or (stationId ~= nil and sid == stationId) then
+                return s
+            end
+        end
+    end
+    return nil
+end
+
+local function cmpBuildCandidate(a, b)
+    if a.priority ~= b.priority then return a.priority > b.priority end
+    if a.effectiveAssigned ~= b.effectiveAssigned then return a.effectiveAssigned < b.effectiveAssigned end
+    if a.progress ~= b.progress then return a.progress > b.progress end
+    local ca, cb = a.site.camp or "", b.site.camp or ""
+    if ca ~= cb then return ca < cb end
+    return (a.siteId or "") < (b.siteId or "")
+end
+
 local function isTransportCapable(pal)
     return pal ~= nil
         and ((pal.suitabilities and pal.suitabilities[12] or 0) > 0)
         and not (pal.disabled and pal.disabled[12])
 end
 
+local function buildSiteAssignedSet(site)
+    if type(site) ~= "table" then return nil end
+    local set = nil
+    if type(site.assignedPalIds) == "table" then
+        for pid, v in pairs(site.assignedPalIds) do
+            if v then
+                set = set or {}
+                set[pid] = true
+            end
+        end
+    end
+    if type(site.assignedWorkers) == "table" then
+        for i = 1, #site.assignedWorkers do
+            local pid = site.assignedWorkers[i]
+            if type(pid) == "string" and pid ~= "" then
+                set = set or {}
+                set[pid] = true
+            end
+        end
+    end
+    return set
+end
+
+local function isPalInAssigned(entity, instKey)
+    if type(entity) ~= "table" or not instKey then return false end
+    if type(entity.assignedPalIds) == "table" and entity.assignedPalIds[instKey] == true then
+        return true
+    end
+    if type(entity.assignedWorkers) == "table" then
+        for i = 1, #entity.assignedWorkers do
+            if entity.assignedWorkers[i] == instKey then return true end
+        end
+    end
+    return false
+end
+
 local function countEffectiveAssigned(entity, managedSet)
-    local n = entity.assignedWorkers or 0
+    local n = (type(entity.assignedWorkers) == "number" and entity.assignedWorkers)
+        or (type(entity.assignedCount) == "number" and entity.assignedCount)
+        or 0
     if managedSet then
-        local assigned = entity.assignedPalIds
         for pid in pairs(managedSet) do
-            if not (assigned and assigned[pid]) then
+            if not isPalInAssigned(entity, pid) then
                 n = n + 1
             end
         end
@@ -347,6 +417,20 @@ local function evaluateManagedRelease(entry, instKey, snapshot, wfReadable, palB
             elseif not campWaiting and (st.energyRatio == nil or st.energyRatio >= 0.90) then
                 releaseReason = "power_restored"
             end
+        elseif entry.kind == "build" then
+            st = findBuildSite(snapshot, entry.stationId, entry.workId)
+            if not st then
+                releaseReason, skipRpc = "build_completed", true
+            elseif entry.workId and st.workId and st.workId ~= entry.workId then
+                releaseReason, skipRpc = "work_changed", true
+            elseif st.completed == true or (tonumber(st.progress) or 0) >= 1 or st.workGuid == nil then
+                releaseReason = "build_completed"
+                skipRpc = st.workGuid == nil or not (pal and pal.isFixed)
+            elseif st.cannotApproach == true then
+                releaseReason = "cannot_approach"
+            elseif st.workState ~= nil and st.workState ~= 1 then
+                releaseReason = "work_not_workable"
+            end
         else
             st = findStationById(snapshot, entry.stationId)
             if not st then
@@ -367,7 +451,7 @@ local function evaluateManagedRelease(entry, instKey, snapshot, wfReadable, palB
         end
     end
     if not releaseReason and wfReadable then
-        local assignedOnStation = st ~= nil and st.assignedPalIds ~= nil and st.assignedPalIds[instKey] == true
+        local assignedOnStation = isPalInAssigned(st, instKey)
         if not pal then
             releaseReason, skipRpc = "pal_missing", true
         elseif pal.dead == true then
@@ -462,6 +546,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
     local activeManagedGatherers = {}
     local activeManagedRanches = {}
     local activeManagedGenerators = {}
+    local activeManagedBuilds = {}
     local releasedPals = {}
     local failedStationsThisTick = {}
     local confirmedStationsThisTick = {}
@@ -490,7 +575,7 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                 activeManagedPals[instKey] = true
                 if entry.stationId and wfReadable and not options.previewOnly then
                     local pal = palByInst[instKey]
-                    local assignedOnStation = st ~= nil and st.assignedPalIds ~= nil and st.assignedPalIds[instKey] == true
+                    local assignedOnStation = isPalInAssigned(st, instKey)
                     if assignedOnStation or (pal and pal.isFixed) then
                         confirmedStationsThisTick[entry.stationId] = true
                     end
@@ -505,6 +590,10 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
                     elseif entry.kind == "power" then
                         activeManagedGenerators[entry.stationId] = activeManagedGenerators[entry.stationId] or {}
                         activeManagedGenerators[entry.stationId][instKey] = true
+                    elseif entry.kind == "build" then
+                        local bKey = entry.workId or entry.stationId
+                        activeManagedBuilds[bKey] = activeManagedBuilds[bKey] or {}
+                        activeManagedBuilds[bKey][instKey] = true
                     else
                         activeManagedStations[entry.stationId] = true
                     end
@@ -558,6 +647,14 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
     end
     for _, g in ipairs(snapshot.gatherers or {}) do
         if g.camp and (g.outputCount or 0) > 0 then campHasBuffered[g.camp] = true end
+    end
+    for _, site in ipairs(snapshot.buildSites or {}) do
+        if isBuildSiteActive(site) then
+            local bAssigned = buildSiteAssignedSet(site)
+            if bAssigned then
+                for pid in pairs(bAssigned) do busyOnActiveStation[pid] = true end
+            end
+        end
     end
 
     table.sort(candidates, function(a, b)
@@ -790,6 +887,75 @@ function M.dispatchPlan(snapshot, workforce, modManaged, state, options)
         end,
     })
 
+    -- Step 2-build (High-priority Handcraft suit=5 dispatch for unfinished construction sites)
+    if type(snapshot.buildSites) == "table" and #snapshot.buildSites > 0 and #result.assigns < maxPerTick then
+        local buildCandidates = {}
+        for i, site in ipairs(snapshot.buildSites) do
+            if isBuildSiteActive(site) and not site.cannotApproach then
+                local fixedType = site.assignableFixedType
+                local maxWorkers = math.max(1, tonumber(site.maxWorkers) or 1)
+                local workId = site.workId or site.id
+                local siteId = site.id or site.workId or (tostring(site.camp or "") .. ":build:" .. tostring(i))
+                local managedSet = (workId and activeManagedBuilds[workId]) or activeManagedBuilds[siteId]
+                local effectiveAssigned = countEffectiveAssigned(site, managedSet)
+                if (fixedType == nil or fixedType == 0 or fixedType == 2)
+                    and effectiveAssigned < maxWorkers and (site.fixedWorkers or 0) < maxWorkers
+                    and not isStationBlocked(siteId, state, now, options, externalOccupied) then
+                    local label = (type(site.label) == "string" and site.label ~= "")
+                        and site.label or tostring(site.masterId or siteId)
+                    local prio = (type(site.priority) == "number" and site.priority)
+                        or (stationPriorities and type(stationPriorities[siteId]) == "number" and stationPriorities[siteId])
+                        or 0
+                    buildCandidates[#buildCandidates + 1] = {
+                        site = site, siteId = siteId, workId = workId, label = label,
+                        maxWorkers = maxWorkers, effectiveAssigned = effectiveAssigned,
+                        progress = tonumber(site.progress) or 0, priority = prio,
+                    }
+                end
+            end
+        end
+        table.sort(buildCandidates, cmpBuildCandidate)
+
+        local unstaffedBuilds = {}
+        for _, item in ipairs(buildCandidates) do
+            if #result.assigns >= maxPerTick then break end
+            local site = item.site
+            local slots = math.max(0, item.maxWorkers - item.effectiveAssigned)
+            local assignedNow = 0
+            local target = {
+                id = item.siteId, workId = item.workId, workGuid = site.workGuid,
+                camp = site.camp, campGuid = site.campGuid, masterId = site.masterId,
+                workSuitability = 5,
+            }
+            local bAssigned = buildSiteAssignedSet(site)
+            for _ = 1, slots do
+                if #result.assigns >= maxPerTick then break end
+                local best = pickBestPal(site.camp, 5, bAssigned, item.siteId)
+                if not best then break end
+                consumeChosenPal(site.camp, best)
+                assignedNow = assignedNow + 1
+                result.assigns[#result.assigns + 1] = buildAssignRecord(
+                    "build", best, snapshot, target, 5, now,
+                    ("自动建造派工：%s → 「%s」(%s, Lv.%d，评分 %.0f)"):format(
+                        best.pal.name or best.instKey, suitNames[5] or "手工作业",
+                        item.label, best.rank, best.score),
+                    { label = item.label })
+            end
+            if assignedNow == 0 and item.effectiveAssigned == 0 then
+                unstaffedBuilds[#unstaffedBuilds + 1] = target
+            end
+        end
+
+        reallocateManagedPal(unstaffedBuilds, {
+            suit = 5, effDwell = dwell, allowCraft = false, requireAssignedAt = true,
+            strictUnboundFixed = false, checkRanch = false, reason = "reallocated_to_build",
+            prioFn = function(e)
+                return (materialPriorities and e.productItem and type(materialPriorities[e.productItem]) == "number")
+                    and materialPriorities[e.productItem] or 0
+            end,
+        })
+    end
+
     -- Step 2b (Auto-dispatch Pals to Resource Gathering Pits & Farms when raw materials are short)
     local busyOnNeededGatherer = {}
     if #result.assigns < maxPerTick and missingMaterials and next(missingMaterials) ~= nil then
@@ -934,6 +1100,8 @@ function M.selectExpeditionMission(expedition, missingMaterials, gatherableSet, 
     options = options or {}
     missingMaterials = type(missingMaterials) == "table" and missingMaterials or {}
     gatherableSet = type(gatherableSet) == "table" and gatherableSet or {}
+    local activeMissionCounts = type(options.activeMissionCounts) == "table" and options.activeMissionCounts or nil
+    local coveredItems = type(options.coveredItems) == "table" and options.coveredItems or nil
 
     local best, firstEnabled = nil, nil
     for _, m in ipairs(expedition.missions or {}) do
@@ -944,8 +1112,21 @@ function M.selectExpeditionMission(expedition, missingMaterials, gatherableSet, 
                 local shortage = missingMaterials[item]
                 if type(shortage) == "number" and shortage > 0
                     and (not options.externalOnly or not gatherableSet[item]) then
-                    score = score + shortage * (gatherableSet[item] and 1 or 2)
+                    local weight = shortage * (gatherableSet[item] and 1 or 2)
+                    if coveredItems then
+                        local covered = tonumber(coveredItems[item]) or 0
+                        if covered > 0 then
+                            weight = weight / (1 + covered)
+                        end
+                    end
+                    score = score + weight
                     matched[#matched + 1] = item
+                end
+            end
+            if score > 0 and activeMissionCounts then
+                local activeCount = tonumber(activeMissionCounts[m.id]) or 0
+                if activeCount > 0 then
+                    score = score / (1 + 0.5 * activeCount)
                 end
             end
             if score > 0 then

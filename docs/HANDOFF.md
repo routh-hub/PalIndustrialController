@@ -1,5 +1,21 @@
 # PalIndustrialController 开发交接（v0.7.0-rc.1 → Codex 接手）
 
+## 2026-12-15 · v1.0.4 联机请求
+
+v1.0.3 的专服包只做库存报告。v1.0.4 的 `server/Scripts/main.lua` 启用 `industrial_server.lua` 定时同步，`industrial_shared_storage.lua` 维护本 MOD 登记的链接。服务端不加载本地 HUD。检查实际启动行的模式及在线公会摘要，不能用加载行代替链接或原版扣料证据。
+
+访客通过 `main.lua` 与 `industrial_panel.lua` 进入 `industrial_online.lua`，从 `industrial_game.lua` 发送原版请求。每个玩家和公会一份 `online-*.tsv`，单笔在途。调拨的库存变化无法区分多人同量操作，始终人工核验。权限组件返回失效对象时，在共享和请求两处均拒绝。不要把未同步库存推算为真实可用量。
+
+上一公开版工坊条目 3852286095、Nexus 6184。打包自当前工作树，主仓库的 `.local/publish/v1.0.4/` 分为 manual、server 和 workshop。专服入口和客户端同名，切勿合并覆盖。见[复测记录](TEST_REPORT.md)和[联机操作](../PalIndustrialController/README.md)。
+
+## 2026-12-15 · v1.0.3 适配 1.1
+
+Steam 上一公开版已核实是 v1.0.2-rc.4。工作区为主仓库下的 `.local/v102-stability`。本轮不覆盖原主工作树或正式存档。运行代码最后保存于 17:53:41，测试最后保存于 17:53:53。交付内容见主仓库下 `.local/publish/v1.0.3`。
+
+- 之前调试日志中的远征所订单被原版以材料不足拒绝 118 次。1.1 的箱子链接和本据点实际扣料范围不同。使用 `industrial_shared_storage.lua` 处理链接，`industrial_build.lua` 和 `main.lua` 在房主 F10 下单时先补齐本地缺口，再查本地库存、原版回执和新实体。取消摆放不会把材料搬回。补产按全局缺口记批次，已有库存调入不能重复抵扣新产量。
+- 统一使用面板右下角异常区域。访客只加载预览和原版手动摆放，专服包从 `server/Scripts/main.lua` 进入 `industrial_server.lua`，不启动房主调度。详情见[实测记录](TEST_REPORT.md)和[专服说明](../server/README.md)。
+- 已知边界包括目标主文件和兼容文件的连续写入。若后者失败，重启前后目标可能不同。后续可在 `persistGoalList` 的第二次写入注入失败并核查重启，避免对已提交目标重复重试。
+
 ## 2026-12-13：v1.0.2 稳定性修复（开发中）
 
 ### 15:12–15:18 隔离发现的问题（rc.2 不发布）

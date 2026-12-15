@@ -1,5 +1,28 @@
 # 变更日志
 
+## [v1.0.4] 联机单次生产、跨据点调入与 Windows 专服共享仓储
+
+- 访客到本公会据点按 F10。选择本地物品和数量可向服务器提交一次生产。选另一座已同步的公会据点可将一叠物资调入当前据点。两种请求都使用游戏原有接口。
+- 发单前保存玩家和公会对应的请求账本。生产只接受工位、版本、玩家、配方和批量相符的回执。移动物资后两端数量可能恰好与其他玩家的操作相同，需核对后从右下角解除锁定。断线重连不重发。
+- Windows 专服按在线公会维护普通箱共享链接，核实所有成员的权限。权限信息失效时停止使用该箱子。专服仍需玩家发起生产和调入，无人在线时不自动补货。详见[客户端说明](PalIndustrialController/README.md)、[专服说明](server/README.md)和[验证范围](docs/TEST_REPORT.md)。
+
+**English**　Multiplayer beta adds explicit production and transfer requests from F10, separate pending records and shared storage for online guilds on Windows servers. Check both inventories before unlocking a transfer. Requests are never automatically resent. Unattended server orders remain unsupported.
+
+## [v1.0.3] 适配《幻兽帕鲁》1.1
+
+- F10 可搜索原版和部分 MOD 建筑。进入目标据点后，可选「一键自动建造」或「手动摆放」。需要调入材料时，手动按钮会显示「备料后摆放」。建造、缺料、设施切换与待核验信息集中在右下角「异常提醒」。核验解锁不会重发建造请求。
+- 1.1 原版仓储链接不能保证跨据点扣料。开启资源互通后，房主点击上述任一建造按钮时，总控可先将缺料调入当前据点。取消摆放或摆放受阻后，已调入的材料留在目标箱中。原版 `B` 菜单不触发总控自动调拨，不支持远程代放。
+- 「目标与设施」按行提供切换产物或作物的操作。请求发出后显示「等待确认」，以原版状态更新为准。生产排程避开已有原版生产预留的设备。多座远征所分别核对状态和可用任务。
+- [客户端](PalIndustrialController/README.md)含 21 个 Lua 脚本，访客可浏览已同步信息和使用原版手动摆放。[Windows 专服包](server/README.md)含 6 个脚本，仅预览库存。两个包同名，不能混装。
+- 387 项测试和 13 项迁移检查通过。单机隔离实测见[测试报告](docs/TEST_REPORT.md)。联机尚未实测。
+
+**English**　v1.0.3 adds F10 building, facility switching and per-station expedition checks. The separate Windows server preview logs inventory only. Live multiplayer testing is pending.
+
+## [v1.0.2-rc.4] Steam 创意工坊上一公开版
+
+- 加强入箱和调拨核对。原版订单结束但成品去向未确认时，暂停补单并保留核验记录。
+- [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3852286095) · [隔离验收清单](docs/V1.0.2_ISOLATED_ACCEPTANCE.md)。Nexus 版本待核验。
+
 ## [v1.0.1]（2026-12-13）
 
 - 生产入箱与调拨核对、重进恢复；修复手领后旧订单状态和适性显示。见[发布说明](docs/RELEASE_V1.0.1.md)。

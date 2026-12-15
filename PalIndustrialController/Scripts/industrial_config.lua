@@ -11,6 +11,7 @@ for i = 1, #M.campRoles do VALID_ROLES[M.campRoles[i]] = true end
 local BOOL_KEYS = {
     { key = "palAutoDispatch", default = true },
     { key = "remoteDispatch", default = true },
+    { key = "sharedBaseStorage", default = true },
     { key = "experimentalRemoteDispatch", default = false },
     { key = "experimentalPalAutoAssign", default = false },
     { key = "experimentalAutoExpedition", default = false },

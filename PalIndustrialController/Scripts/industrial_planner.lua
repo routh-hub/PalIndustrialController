@@ -225,8 +225,9 @@ local function stationDeliveryStall(snapshot, station, item)
         return block("delivery_stall", "设备产出无法入箱：" .. tostring(station.collectBlockedReason),
             item or station.outputItem, station.camp, station.id, 12)
     end
-    local isTracked = snapshot and station.outputItem
-        and util.awaitingStationFor(snapshot, station.outputItem, station.camp) == station.id
+    local stEntry = snapshot and util.awaitingEntryForStation(snapshot, station.id)
+    local isTracked = (stEntry ~= nil and (type(stEntry) ~= "table" or stEntry.item == nil or stEntry.item == station.outputItem))
+        or (snapshot and station.outputItem and util.awaitingStationFor(snapshot, station.outputItem, station.camp) == station.id)
     if station.canTransportOut == false and not isTracked then
         return block("delivery_stall", "设备残留未开启搬运的成品，待自动入箱或手动取走",
             item or station.outputItem, station.camp, station.id, 12)
@@ -245,8 +246,8 @@ local function findOutputStallForItem(snapshot, campId, item)
     return nil
 end
 
-local function orderStatus(snapshot, item, campId)
-    local stationId = util.awaitingStationFor(snapshot, item, campId)
+local function orderStatus(snapshot, item, campId, knownStationId)
+    local stationId = knownStationId or util.awaitingStationFor(snapshot, item, campId)
     local station = stationId and snapshot.stationIds and snapshot.stationIds[stationId]
     if station then
         if station.energyRequired and station.energyWaiting then
@@ -278,9 +279,14 @@ local function classifyStationChoice(state, choice, item, opts)
     local disabled = state.disabledStations and state.disabledStations[station.id]
     if opts and opts.skipDisabled and disabled then return "disabled", nil, accessible end
     local wantDiag = opts and opts.wantDiag
-    if opts and opts.checkAwaiting and type(snapshot.awaitingByCamp) == "table"
-        and util.isAwaitingAtCamp(snapshot, station.camp, item) then
-        return "awaiting", wantDiag and orderStatus(snapshot, item, station.camp) or nil, accessible
+    if opts and opts.checkAwaiting then
+        if util.isStationAwaiting(snapshot, station.id) then
+            return "awaiting", wantDiag and orderStatus(snapshot, item, station.camp, station.id) or nil, accessible
+        end
+        if (type(snapshot.stockHeldByCamp) == "table" or type(snapshot.awaitingByCamp) == "table")
+            and journal.holdsStock(snapshot, item, station.camp) then
+            return "awaiting", wantDiag and orderStatus(snapshot, item, station.camp) or nil, accessible
+        end
     end
     if submissionHeld(snapshot, station.camp) then
         return "awaiting", wantDiag and block("queue", "该据点的原版订单待确认", item, station.camp, station.id) or nil, accessible
@@ -443,7 +449,9 @@ local function baseSupply(state, item)
     fresh.undistributed = math.max(0, pending - located - unfilled)
     if not hasCamps then
         local spendableStock = math.max(0, stocked - lockedByCamp)
-        local anyAwaiting = util.isAwaitingAtCamp(snapshot, nil, item) or awaitingStationId ~= nil
+        local anyAwaiting = type(snapshot.stockHeldByCamp) == "table"
+            and journal.holdsStock(snapshot, item, nil)
+            or (util.isAwaitingAtCamp(snapshot, nil, item) or awaitingStationId ~= nil)
         actualCamp, futureCamp = anyAwaiting and 0 or spendableStock, spendableStock
     end
     local totalGlobalFloor = floor + extGlobal
@@ -713,16 +721,18 @@ end
 
 local function planItem(state, item, needed, preferredCamp, depth, visiting, requiredRoute, parentMaterials, goalMeta)
     local requiredRecipe = requiredRoute and requiredRoute[item]
-    local hasAwaitingByCamp = type(state.snapshot.awaitingByCamp) == "table"
+    local hasScopedAwaiting = type(state.snapshot.awaitingByCamp) == "table"
+        or type(state.snapshot.stockHeldByCamp) == "table"
+        or type(state.snapshot.awaitingStations) == "table"
     if state.snapshot.unknownPending and state.snapshot.unknownPending[item] then return nil, block("queue", "原版队列数量未知", item) end
-    if not hasAwaitingByCamp and state.snapshot.awaiting and state.snapshot.awaiting[item] then return nil, orderStatus(state.snapshot, item) end
+    if not hasScopedAwaiting and state.snapshot.awaiting and state.snapshot.awaiting[item] then return nil, orderStatus(state.snapshot, item) end
     if needed <= 0 then return nil, block("queue", "等待在产物品", item) end
     if visiting[item] then return nil, block("recipe", "配方存在循环", item) end
     if depth > maxDepth or state.budget <= 0 then return nil, block("recipe", "配方依赖超过规划上限", item) end
     local choices = state.byOutput[item]
     if not choices then return nil, unavailable(state.snapshot, item, preferredCamp, depth > 1, state.disabledStations, state.sourceOptions) end
 
-    local best, groups, reason, readyWaitingReason, waitingChoices = nil, {}, nil, nil, {}
+    local best, runnableCands, groups, reason, readyWaitingReason, waitingChoices = nil, {}, {}, nil, nil, {}
     local classifyOpts = {
         requiredRecipe = requiredRecipe, checkAwaiting = true, checkIdle = true,
         checkPath = true, checkRejected = true, wantDiag = true,
@@ -776,6 +786,7 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
                         suitPower = getCampSuitPower(state.campSuitabilityPower, station.camp, station.workSuitability),
                         perfScore = perfScore, isFlaky = perfScore < -20,
                     }
+                    runnableCands[#runnableCands + 1] = cand
                     if isBetterCandidate(cand, best) then best = cand end
                 elseif runnable > 0 then
                     local waitDiag = block("access", "等待进入目标据点", item, station.camp, station.id, station.workSuitability)
@@ -790,7 +801,48 @@ local function planItem(state, item, needed, preferredCamp, depth, visiting, req
             end
         end
     end
-    if best then best.runnable = nil; return best end
+    if best then
+        best.runnable = nil
+        local parallelStations, parallelList, seenSt = 1, { best }, { [best.station.id] = true }
+        if not best.isFlaky and #runnableCands > 1 then
+            local requireSameCamp = preferredCamp ~= nil and best.station.camp == preferredCamp
+            for i = 1, #runnableCands do
+                local cand = runnableCands[i]
+                local stId = cand.station and cand.station.id
+                if stId and not seenSt[stId]
+                    and not cand.isFlaky
+                    and cand.locScore == best.locScore
+                    and cand.recipe.id == best.recipe.id
+                    and (cand.batchCapacity or 0) >= 1
+                    and (not requireSameCamp or cand.station.camp == best.station.camp) then
+                    seenSt[stId] = true
+                    parallelStations = parallelStations + 1
+                    parallelList[#parallelList + 1] = cand
+                end
+            end
+            if #parallelList > 1 then
+                local siblings = {}
+                for i = 2, #parallelList do siblings[i - 1] = parallelList[i] end
+                table.sort(siblings, isBetterCandidate)
+                parallelList = { best }
+                for i = 1, #siblings do parallelList[i + 1] = siblings[i] end
+            end
+        end
+        best.parallelStations = parallelStations
+        if parallelStations > 1 then
+            local list = {}
+            for i = 1, #parallelList do
+                local c = parallelList[i]
+                list[i] = {
+                    station = c.station,
+                    recipe = c.recipe,
+                    batchCapacity = c.batchCapacity,
+                }
+            end
+            best.parallelStationList = list
+        end
+        return best
+    end
     if #groups == 0 then
         if depth == 1 and #waitingChoices > 0 and reason == waitingChoices[1].diag and waitingChoices[1].accessible then
             local wc = waitingChoices[1]
@@ -976,6 +1028,11 @@ local function index(snapshot)
     return byOutput
 end
 
+-- Only the snapshot owner opts in. Choices reference this scan's stations, not cached decisions.
+function M.prepareRecipeIndex(snapshot)
+    snapshot.recipesByOutput = snapshot.recipesByOutput or index(snapshot)
+end
+
 local function newPlannerState(snapshot, reserves, byOutput, rejected, onlyCamp, options)
     return {
         snapshot = snapshot, campReserve = reserves.campReserve, globalReserve = reserves.globalReserve,
@@ -989,10 +1046,84 @@ local function newPlannerState(snapshot, reserves, byOutput, rejected, onlyCamp,
     }
 end
 
+local function applyParallelSplit(action, options)
+    if not action or action.kind ~= "produce" then return action end
+    local mode = options and options.parallelSplit
+    if mode ~= true and mode ~= "same_camp" then return action end
+    local totalBatches = action.batches or 0
+    if totalBatches <= 1 then return action end
+    local plist = action.parallelStationList
+    local eligible = {}
+    if type(plist) == "table" and #plist > 1 then
+        eligible[1] = plist[1]
+        for i = 2, #plist do
+            local sib = plist[i]
+            if mode ~= "same_camp" or (action.station and sib.station and sib.station.camp == action.station.camp) then
+                eligible[#eligible + 1] = sib
+            end
+        end
+    end
+    local parallel = #eligible > 0 and #eligible or (mode == true and (action.parallelStations or 1) or 1)
+    if parallel <= 1 then return action end
+    local cap = action.batchCapacity or totalBatches
+    local splitBatches = math.min(cap, math.max(1, math.ceil(totalBatches / parallel)))
+    if splitBatches >= totalBatches then return action end
+    action.batches = splitBatches
+    local rem = totalBatches - splitBatches
+    if #eligible > 1 then
+        local campRemainingCap = {}
+        if action.station and action.station.camp then
+            campRemainingCap[action.station.camp] = math.max(0, cap - splitBatches)
+        end
+        local siblings = {}
+        local slotsLeft = #eligible - 1
+        for i = 2, #eligible do
+            if rem <= 0 then break end
+            local sib = eligible[i]
+            local sibCamp = sib.station and sib.station.camp
+            local availCap = sib.batchCapacity or rem
+            if sibCamp and campRemainingCap[sibCamp] ~= nil then
+                availCap = math.min(availCap, campRemainingCap[sibCamp])
+            end
+            if availCap >= 1 then
+                local share = math.min(availCap, math.max(1, math.ceil(rem / slotsLeft)))
+                siblings[#siblings + 1] = {
+                    station = sib.station,
+                    recipe = sib.recipe,
+                    batches = share,
+                    batchCapacity = availCap,
+                }
+                rem = rem - share
+                if sibCamp then
+                    local prevCap = campRemainingCap[sibCamp]
+                    if prevCap ~= nil then
+                        campRemainingCap[sibCamp] = math.max(0, prevCap - share)
+                    else
+                        campRemainingCap[sibCamp] = math.max(0, (sib.batchCapacity or share) - share)
+                    end
+                end
+            end
+            slotsLeft = slotsLeft - 1
+        end
+        if rem > 0 and action.batches < cap then
+            local extra = math.min(rem, cap - action.batches)
+            action.batches = action.batches + extra
+            rem = rem - extra
+        end
+        if #siblings > 0 then
+            action.splitSiblings = siblings
+        end
+    end
+    if action.sharedDemand and action.batches < totalBatches then
+        action.sharedSplitRemaining = totalBatches - action.batches
+    end
+    return action
+end
+
 function M.next(snapshot, goals, rejected, onlyCamp, options)
     if snapshot.incomplete then return nil, block("access", "库存未同步") end
     options = options or {}
-    snapshot.recipesByOutput = snapshot.recipesByOutput or index(snapshot)
+    M.prepareRecipeIndex(snapshot)
     local hysteresisPct = type(options.hysteresisPct) == "number" and options.hysteresisPct > 0 and options.hysteresisPct or 0
     local reserves = collectGoalReserves(snapshot, goals, options)
     local state = newPlannerState(snapshot, reserves, snapshot.recipesByOutput, rejected, onlyCamp, options)
@@ -1011,7 +1142,7 @@ function M.next(snapshot, goals, rejected, onlyCamp, options)
     local reason
     for _, goal in ipairs(shortage) do
         local action, blocked = planItem(state, goal.id, goal.needed, nil, 1, {})
-        if action then action.goal = goal.id; return action end
+        if action then action.goal = goal.id; return applyParallelSplit(action, options) end
         reason = reason or withGoalMeta(blocked, goal.id)
     end
     if reason then return nil, reason end
@@ -1028,7 +1159,7 @@ end
 function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
     if snapshot.incomplete then return nil, block("access", "库存未同步") end
     options = options or {}
-    snapshot.recipesByOutput = snapshot.recipesByOutput or index(snapshot)
+    M.prepareRecipeIndex(snapshot)
     local defaultHyst = type(options.hysteresisPct) == "number" and options.hysteresisPct > 0 and options.hysteresisPct or 0
     local runtime = options.runtime
     local readySkips = runtime and runtime.readySkips
@@ -1205,7 +1336,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
                     goal = entry.item, goalId = entry.id, targetCamp = entry.campId,
                 }
             elseif not sharedGoals or chosenAction.batches >= chosenAction.batchCapacity then
-                return chosenAction
+                return applyParallelSplit(chosenAction, options)
             end
         else
             local diag = blocked or transferBlocked
@@ -1226,7 +1357,7 @@ function M.nextForGoals(snapshot, goalList, rejected, onlyCamp, options)
         end
     end
 
-    if chosenAction then return chosenAction end
+    if chosenAction then return applyParallelSplit(chosenAction, options) end
     if reason then return nil, reason end
     if unloadedReason then return nil, unloadedReason end
     local awaitingItem, awaitingCampId = firstAwaitingItem(snapshot)
@@ -1266,7 +1397,7 @@ end
 -- Returns a short recipe dependency preview for an item (e.g., "MetalIngot×2").
 function M.dependencyChain(snapshot, item, itemLabelFn)
     if not snapshot or not item then return "" end
-    snapshot.recipesByOutput = snapshot.recipesByOutput or index(snapshot)
+    M.prepareRecipeIndex(snapshot)
     local choices = snapshot.recipesByOutput[item]
     if not choices or not choices[1] then return "" end
     local recipe, parts = choices[1].recipe, {}

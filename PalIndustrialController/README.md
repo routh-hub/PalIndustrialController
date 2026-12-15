@@ -1,42 +1,55 @@
-# 帕鲁工业总控 v1.0.2-rc.4
+# 帕鲁工业总控 v1.0.4 · 客户端
 
-这是待实机验证的隔离候选，不是已发布更新。先在独立游戏副本与独立档案中验收，不要用候选覆盖正式游戏或正式存档。
+Windows Steam 1.1.0.106683 + UE4SS Experimental。单人和房主可使用自动调度。联机访客可发起单次请求，详见下方联机说明。
 
-## 安装与升级
+1. 关闭游戏，备份 `%LOCALAPPDATA%\Pal\Saved\SaveGames` 和整个 MOD 目录，保留全部 TSV 账本。
+2. 将 `PalIndustrialController` 放入 `Mods/NativeMods/UE4SS/Mods/`。保留 `enabled.txt`，整套安装 `Scripts` 下 22 个客户端 Lua 脚本。专服包同名，严禁混装。
+3. 在 `UE4SS.log` 核对 `Loaded v1.0.4`，进世界按 F10。
 
-目标环境为 Windows Steam 版《幻兽帕鲁》与 UE4SS Experimental (Palworld)。正式版文档见 [GitHub 仓库](https://github.com/routh-hub/PalIndustrialController)；测试包请按对应候选的隔离验收清单验证。
+## 联机访客 · 测试版
 
-1. **备份与准备**：关闭游戏，备份 `%LOCALAPPDATA%\Pal\Saved\SaveGames` 和旧版 `PalIndustrialController` 整个目录（含所有 `*.tsv`）。
-2. **安装 UE4SS**：在 Steam 创意工坊或 GitHub 安装并启用 UE4SS Experimental (Palworld)。
-3. **部署 19 个脚本**。将 `PalIndustrialController` 放入游戏目录 `Mods/NativeMods/UE4SS/Mods/`，保留 `enabled.txt` 和 `Scripts/` 中的全部 Lua 文件。
-4. **升级与回滚**：保留并整套备份原有 `goals-*.tsv`、`config-*.tsv`、`orders-*.tsv`（及旧版 `targets-*.tsv`）、`demands-*.tsv`、`reservations-*.tsv` 及其候选文件。新版能读取旧账本；带票据的订单结算会写 Journal v4，需求和预留也可能改写为新格式。回退到任何旧版时，关游戏后一起恢复升级前的 Lua 和整套账本备份，不要让旧版混用新的账本。如提示关联外部需求缺失，恢复同一时点的订单与外部需求账本，不要重建同名需求试图补记。部署前已经在隔离档发生的游戏内移动不会被账本回滚撤销。
-5. **进入游戏操作**：进入世界后按 **`F10`** 打开面板（裸 `F10` 带 `150 ms` 防抖，按 `Esc` 或点击关闭即清防抖）。开窗自动显示鼠标并隔离原版移动/视角/CommonUI 按键；关窗或 `hookDisabled` 触发时 fail-closed 自动交还输入。日志位于 `UE4SS.log`，可搜索 `PalIndustrialController`。
+进入本公会的目标据点，按 F10 搜索物品，填入数量。先核对选中的据点，再点击按钮。
 
-## 界面操作（Neutral Dark Slate 设计系统）
+- **单次生产**　选当前据点或全部据点，点「提交到服务器」。只在当前据点找已解锁配方的空闲工位。按完整批次取整，并受原版可生产上限约束。右下角确认的是工位接单，成品仍要等生产完成。
+- **跨据点调入**　选另一座已同步的同公会据点作为来源，点「调入当前据点」。每次最多搬一叠，来源不足时可能少于填写数量。原版服务器有最终决定权。未同步的箱子不能远程读取或调拨。
+- **核验**　同一玩家和公会一次只提交一笔。调拨后即使两端数量吻合，仍需核对是否为你这笔。检查来源箱和目标箱，或检查生产工位，再在右下角点「我已核对 · 解除锁定」和「确认解锁，不重发」。断线、重启或等待超时都不会自动重发。请保留 `online-*.tsv` 账本。
+- **建造**　可进入原版手动摆放。自动备料、持续补货、自动建造和远征调度仍限单人或房主。
 
-v1.0.0 重构为 **中性深石板（Neutral Dark Slate）** 低疲劳配色，颜色仅用于表达语义状态，支持全程鼠标操作与响应式 DPI 缩放（低分辨率下自动平滑缩放至 `[0.65, 1.0]`）：
+## 单人和房主的 F10 生产与建造
 
-- **打开与关闭**：按 **`F10`** 开关面板，或点击右上角「✕ 关闭」/ 按 **`Esc`** 逐层关闭弹窗 → 退出输入聚焦 → 关闭面板。顶栏右侧 **`中 / EN`** 按钮可即时切换双语。
-- **渐进式披露「工业引擎检视器」**：纯单人模式顶栏保持极简（**0 额外按钮**）；当存在外部 MOD（如 PalWorld / PalEconomy / PalWar / PalEmpire）提交的需求或战略预留时，顶栏自动出现紫色胶囊按钮 **「外部需求 X · 预留 Y」**，点击打开池化 **「工业引擎与据点状态检视器」** 弹窗，直观查看外部需求进度、7 桶库存预留及全公会据点 4 态（当前据点 / 远程已加载 / 暂时受阻 / 未加载）。
-- **搜索与模糊匹配**：搜索框由 GameThread 每 `200 ms` 自动轮询检测文本变化（不劫持 `Space` 键、不覆写输入法文本），内置 6 级 UTF-8 容错模糊搜索。
-- **设定增量批次 / 维持库存目标**：默认「单次制造」填写增量数量（默认 `10`），可点击切换为「维持库存」，支持高 / 普通 / 低三档优先级、共用前置合批与实时 ETA 提示。
-- **卡片 1（据点生产与远征）**显示据点坐标、运行状态、已派帕鲁和对应设施，并自动刷新远征状态与倒计时。开启「远征自动」并点击「继续运行」后，奖励会尝试送入远征所所在据点的仓库。「远征自动」默认关闭，也可以在原版远征所手动领取。
-- **卡片 2（分级告警与 2 个就地弹窗）**：
-  - 严格分离**红色硬故障/人工核对（`error`）**与**琥珀色提示（`warn`）**（含外部占用避让 `external_conflict`）。
-  - 点击可核验条目或红色横幅打开 **「待核验订单与调拨 · 一键接管」** 弹窗；点击阻塞条目打开 **「异常详情」** 弹窗并支持「立即重规划并重试」。
+按 **F10** 打开或关闭面板。顶栏「中 / EN」切换语言。搜索框旁的按钮可在「全部」「物品」「建筑」之间切换。
 
-## 保留快捷键（仅面板打开时生效）
+**生产**　选择物品和据点，填写成品件数，点「设定并执行」。「单次制造」按本次新增数量生产，「维持库存」按目标库存补缺。总控会避开已有原版生产预留或仍在工作的设备。暂停总控后，游戏已接收的队列仍可能继续生产。
 
-| 快捷键 | 操作 |
+**建造前先到目标据点。** 1.1 原版链接其他据点的储物箱后，仍可能只从本地扣料。资源互通（`sharedBaseStorage`）默认开启。房主点击下列任一建造按钮时，总控会先核对库存，必要时把缺少的材料从其他据点有权限的箱子调入当前据点。**即使取消手动摆放或摆放受阻，已调入的材料也会留在目标箱中。**
+
+1. 把 F10 搜索范围切到「建筑」，选中已解锁的建筑，核对据点和材料。目录可读取原版和部分 MOD 建筑，仍需满足各自的解锁与放置条件。
+2. 房主可点「一键自动建造」让总控尝试选址并提交。想自己选址时，点「手动摆放」进入原版界面确认位置。若按钮显示「备料后摆放」，点击后会先尝试调入材料。原版 `B` 菜单不会触发总控自动调拨，总控也不远程代放。
+3. 看右下角「异常提醒」。若显示「缺料 · 一键补产」，可为能生产的缺料添加生产目标，材料到齐后再决定是否建造。若已确认第一座工地，「再建一座」的缺料提示只针对下一座。
+
+## 如何处理等待和异常
+
+- **建造待确认**　先看目标位置是否已有工地或建筑，再核对背包、来源箱和目标箱。点「核验待确认建造」，确认无误后再点「已核验 · 解除锁定」。解除锁定不会重新下单。结果不明时保留记录，避免重复建造。
+- **订单或调拨待核验**　暂停运行，从右下角进入核验，按据点和物品逐条核对设备队列、出料槽及两端库存。只解除已查清的记录。若提示关联外部需求缺失，应恢复同一时点的订单与需求账本，避免新建同名需求重复记账。
+- **设施和农田**　房主在「目标与设施」里找到对应行，核对据点与设施编号，点「切换产物」或「切换作物」。显示「等待确认」时不要连点。以原版设施显示的当前产物为准。
+- **多座远征所**　总控按每座远征所的状态和可用任务分别判断能否派遣，仍需通过原版队伍校验。「远征自动」默认关闭。开启并继续运行后，总控会尝试将已完成的奖励送入该远征所所在据点的仓库。
+
+## 快捷键
+
+| 按键 | 操作 |
 | --- | --- |
-| `F10` | 打开或关闭目标控制台（`150 ms` 防抖，不触发 `Ctrl` 翻滚） |
-| `Esc` | 依次关闭就地弹窗（核验 / 异常 / 引擎检视器）→ 退出文本框聚焦 → 关闭面板 |
-| `F4` | 文本框聚焦时提交搜索或设定执行；无焦点时启动/暂停自动运行 |
-| `Ctrl+F` / `Ctrl+G` | 聚焦搜索框 / 批次数量输入框 |
-| `Ctrl+Shift+R` | 处于待核验状态时快速确认接管待核验订单 |
+| `F10` | 开关总控面板 |
+| `Esc` | 逐层关闭弹窗，退出输入焦点，再关闭面板 |
+| `Ctrl+F` / `Ctrl+G` | 聚焦搜索框或数量框 |
+| `F4` | 提交当前输入框。没有输入焦点时启动或暂停自动运行 |
+| `Ctrl+Shift+R` | 仅在有一条可明确识别的普通待核验记录时确认接管。建造核验请使用右下角按钮 |
 
-## 机制与外部服务说明
+## 回滚或停用
 
-- **100% 单线程 GameThread & 跨 MOD 协同**：所有逻辑运行于 `TickWorldHUDs` 主线程；对外同时暴露 `_G.PalIndustrialService`（17 方法 + `abstractSimHook`）与 16 槽位纯原始类型 `ModRef` JSON-RPC（`json-modref-v1`）及 64 槽位事件环形缓冲。总控卸载或切图时通过 `RegisterLoadMapPreHook` 原子轮转 `PIC_SESSION_TOKEN` 并清理内存态与旧世界定时器。
-- **跨据点并发与守恒**：Journal v3 支持不同据点并发制造同一物品并支持大批量部分交付推进外部需求进度；同据点同物仍保持串行以保证基线差额守恒。
-- **只禁用或卸载**：先暂停补货、关闭游戏，再移出 `PalIndustrialController`。原版已受理队列不会随之消失。回滚按上方流程还原同一时点的文件。
+如果补产时提示写盘失败，先暂停运行并检查磁盘空间与目录权限。主目标文件可能已写入，但兼容文件未能保存。重启后先在 F10 核对目标和工位，再决定是否重试，避免重复下单。
+
+先暂停自动运行，关游戏。新版可读取旧订单，带交付记录的订单可能写入 Journal v4。回退时请将同一时点的脚本、全部账本和对应存档一起恢复。只恢复账本无法撤销游戏内已经发生的搬运或建造。仅停用时可将整个 MOD 目录移出 UE4SS 的 `Mods` 文件夹，游戏已接收的队列仍会保留。
+
+## English
+
+Back up saves and the full mod folder. Install all 22 client scripts at the path above. Never merge the server package. Press F10 and select **中 / EN**. Multiplayer beta. At a guild base, pick an item and quantity. Choose your current base or all bases for **Submit to server**. Choose another synced guild base for **Transfer to current base**. Orders use whole batches and transfers use at most one stack. The server decides what is accepted. Verify both chests before unlocking a transfer in Alerts. Pending requests survive restarts and are never resent automatically. Keep the online ledgers. Guests can also use native manual placement. Host placement may transfer materials before confirmation. They stay at the destination if placement fails or is canceled. After a disk write failure, check the goal list and station queues on restart before retrying.

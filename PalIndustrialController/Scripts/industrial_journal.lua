@@ -159,6 +159,12 @@ end
 local function validMeta(meta, ids)
     if type(meta) ~= "table" or not jsonInt(meta.seq, 1)
         or type(meta.requests) ~= "table" or type(meta.orders) ~= "table" then return false end
+    -- At most one direct build can be in flight. The native reply has no request ID.
+    local b = meta.pendingBuild
+    if b ~= nil and (type(b) ~= "table" or not guid(b.campId)
+        or type(b.buildId) ~= "string" or b.buildId == "" or #b.buildId > 256 or util.hasControlOrTab(b.buildId)
+        or not jsonInt(b.startedAt, 1) or not util.isFiniteNumber(b.x)
+        or not util.isFiniteNumber(b.y) or not util.isFiniteNumber(b.z)) then return false end
     local keys, count = {}, 0
     for id, r in pairs(meta.requests) do
         count = count + 1
@@ -277,7 +283,7 @@ function M.read(path)
             r.bufferKey = e.bufferKey
             r.bufferedConfirmed = e.bufferedConfirmed and math.min(e.bufferedConfirmed, r.count) or nil
         end
-        return M.wrapRecords(records), nil, { seq = meta.seq, requests = meta.requests }
+        return M.wrapRecords(records), nil, { seq = meta.seq, requests = meta.requests, pendingBuild = meta.pendingBuild }
     end
     return M.wrapRecords(records)
 end
@@ -362,7 +368,8 @@ function M.write(path, records, state)
     local lines = { writeMeta and "PalIndustrialJournal\t4" or "PalIndustrialJournal\t3" }
     for i = 1, #rows do lines[i + 1] = rows[i].line end
     if writeMeta then
-        local meta = { seq = state and state.seq or 1, requests = state and state.requests or {}, orders = extra }
+        local meta = { seq = state and state.seq or 1, requests = state and state.requests or {}, orders = extra,
+            pendingBuild = state and state.pendingBuild }
         if not validMeta(meta, usedIds) then return nil, "账本附加字段无效" end
         local encoded, reason = json.encode(meta, META_LIMIT)
         if not encoded then return nil, reason end
@@ -455,16 +462,30 @@ local function extractAwaitingStationId(val)
     return nil
 end
 
+local function recordHoldsCampStock(rec)
+    if type(rec) ~= "table" then return false end
+    if rec.kind == "T" then return true end
+    if rec.kind == "P" then
+        return rec.managedPickup ~= true or rec.manual == true or rec.seen ~= true
+    end
+    return false
+end
+
+M.recordHoldsCampStock = recordHoldsCampStock
+
 function M.canStartOrder(records, snapshot, campId, itemId, stationId)
     local hasStation = type(stationId) == "string" and stationId ~= ""
     local hasCampItem = type(campId) == "string" and campId ~= "" and type(itemId) == "string" and itemId ~= ""
-    if type(records) == "table" and (hasStation or hasCampItem) then
+    local hasRecords = type(records) == "table"
+    if hasRecords and (hasStation or hasCampItem) then
         local campItemBusy, transferInFlight = false, false
         for _, rec in pairs(records) do
             if type(rec) == "table" then
                 if rec.kind == "P" then
                     if hasStation and (rec.station or rec.first) == stationId then return false, "station_busy" end
-                    if hasCampItem and rec.item == itemId and rec.second == campId then campItemBusy = true end
+                    if hasCampItem and rec.item == itemId and rec.second == campId and recordHoldsCampStock(rec) then
+                        campItemBusy = true
+                    end
                 elseif rec.kind == "T" and hasCampItem and rec.item == itemId and recordMatchesCamp(rec, campId) then
                     transferInFlight = true
                 end
@@ -474,35 +495,11 @@ function M.canStartOrder(records, snapshot, campId, itemId, stationId)
         if transferInFlight then return false, "transfer_in_flight" end
     end
     if type(snapshot) == "table" then
-        local byCamp = snapshot.awaitingByCamp
-        if type(byCamp) == "table" then
-            if hasStation then
-                for _, campMap in pairs(byCamp) do
-                    if type(campMap) == "table" then
-                        for _, val in pairs(campMap) do
-                            if extractAwaitingStationId(val) == stationId then return false, "station_busy" end
-                        end
-                    end
-                end
-            end
-            if hasCampItem and type(byCamp[campId]) == "table" and byCamp[campId][itemId] ~= nil then
-                return false, "camp_item_serialized"
-            end
+        if hasStation and util.isStationAwaiting(snapshot, stationId) then
+            return false, "station_busy"
         end
-        if type(snapshot.awaiting) == "table" then
-            if hasStation then
-                for _, stId in pairs(snapshot.awaiting) do
-                    if stId == stationId then return false, "station_busy" end
-                end
-            end
-            if hasCampItem then
-                local awaitingSt = snapshot.awaiting[itemId]
-                if awaitingSt ~= nil then
-                    local awaitingCamp = (snapshot.awaitingCampByItem and snapshot.awaitingCampByItem[itemId])
-                        or (type(awaitingSt) == "string" and snapshot.stationIds and snapshot.stationIds[awaitingSt] and snapshot.stationIds[awaitingSt].camp)
-                    if awaitingCamp == campId then return false, "camp_item_serialized" end
-                end
-            end
+        if not hasRecords and hasCampItem and M.holdsStock(snapshot, itemId, campId) then
+            return false, "camp_item_serialized"
         end
     end
     return true
@@ -513,6 +510,18 @@ end
 -- and finding the matching quantity in the same camp with no station backlog.
 function M.holdsStock(snapshot, item, campId)
     if type(snapshot) ~= "table" or item == nil then return false end
+    if type(snapshot.stockHeldByCamp) == "table" then
+        if campId ~= nil then
+            local cm = snapshot.stockHeldByCamp[campId]
+            return type(cm) == "table" and cm[item] ~= nil and cm[item] ~= false
+        end
+        for _, cm in pairs(snapshot.stockHeldByCamp) do
+            if type(cm) == "table" and cm[item] ~= nil and cm[item] ~= false then
+                return true
+            end
+        end
+        return false
+    end
     local byCamp = snapshot.awaitingByCamp
     if type(byCamp) == "table" then
         if util.isAwaitingAtCamp(snapshot, campId, item) then return true end
@@ -706,9 +715,17 @@ function M.observeStationOwnership(ownershipState, snapshot, deliveries, now, co
             end
         end
     end
+    if type(snapshot.awaitingStations) == "table" then
+        for stId, entry in pairs(snapshot.awaitingStations) do
+            if type(stId) == "string" and stId ~= "" and entry then
+                awaitingStations[stId] = true
+            end
+        end
+    end
     if type(snapshot.awaiting) == "table" then
-        for _, stId in pairs(snapshot.awaiting) do
-            if type(stId) == "string" and stId ~= "" then awaitingStations[stId] = true end
+        for _, val in pairs(snapshot.awaiting) do
+            local stId = extractAwaitingStationId(val)
+            if stId then awaitingStations[stId] = true end
         end
     end
     if type(snapshot.awaitingByCamp) == "table" then

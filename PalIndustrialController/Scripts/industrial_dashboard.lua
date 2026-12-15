@@ -265,7 +265,7 @@ function M.campLabel(snapshot, id, lang)
     if not id then return lang == "en-US" and "Unknown Base" or "未知据点" end
     local camp = snapshot and snapshot.campById and snapshot.campById[id] or nil
     local prefix = tostring(id):sub(1, 6)
-    if not camp then return "据点 " .. prefix end
+    if not camp then return (lang == "en-US" and "Base " or "据点 ") .. prefix end
     if type(camp.mapX) == "number" and type(camp.mapY) == "number"
         and camp.mapX == camp.mapX and camp.mapY == camp.mapY
         and math.abs(camp.mapX) < 1e9 and math.abs(camp.mapY) < 1e9 then
@@ -276,7 +276,7 @@ function M.campLabel(snapshot, id, lang)
         return camp.name .. " " .. coords
     end
     if not camp.name or camp.name == "" or camp.name == id or camp.name:find("テンプレート名", 1, true) then
-        return "据点 " .. prefix
+        return (lang == "en-US" and "Base " or "据点 ") .. prefix
     end
     return camp.name .. " · " .. prefix
 end
@@ -405,6 +405,63 @@ function M.recentSelfHealSummary(logList, filter, maxItems, lang)
     return table.concat(collected, en and "; " or "；")
 end
 
+-- Preview and click must agree, including when two native modes yield the same item.
+function M.facilityOptions(g)
+    if type(g) ~= "table" then return nil end
+    local options, key, currentId
+    if g.kind == "multi_product" then
+        options, key, currentId = g.availableModes, "productId", g.currentProductId
+    elseif g.kind == "farm" and g.isSelectableCrop ~= false then
+        options, key, currentId = g.availableCrops, "cropId", g.cropDataId
+    end
+    if type(options) ~= "table" or #options < 2 then return nil end
+    local choices, seen, exact, byItem = {}, {}
+    for _, opt in ipairs(options) do
+        local id = type(opt) == "table" and opt[key]
+        if type(id) == "string" and id ~= "" and id ~= "None" and id ~= "NAME_None" and not seen[id] then
+            seen[id] = true
+            choices[#choices + 1] = opt
+            if id == currentId then exact = #choices end
+            if g.productItem and (opt.itemId or opt.productItem or id) == g.productItem then
+                byItem = byItem or #choices
+            end
+        end
+    end
+    if #choices < 2 then return nil end
+    local index = exact or byItem or 0
+    return choices[index % #choices + 1], choices[index]
+end
+
+local function optionLabel(opt)
+    return opt and (opt.label or opt.itemId or opt.productItem or opt.cropId or opt.productId)
+end
+
+local function appendFacilities(rows, snapshot, lang)
+    if not snapshot or snapshot.incomplete or type(snapshot.gatherers) ~= "table" then return end
+    for _, g in ipairs(snapshot.gatherers) do
+        local target, current = M.facilityOptions(g)
+        if target and type(g.id) == "string" and g.id ~= ""
+            and (not snapshot.baseAvailability or snapshot.baseAvailability[g.camp] ~= "unloaded_or_inaccessible") then
+            local targetLabel = optionLabel(target)
+            if g.pendingSwitch then
+                targetLabel = g.pendingSwitch
+                for _, opt in ipairs(g.kind == "farm" and g.availableCrops or g.availableModes) do
+                    if type(opt) == "table" and (opt.itemId or opt.productItem or opt.cropId or opt.productId) == g.pendingSwitch then
+                        targetLabel = optionLabel(opt)
+                        break
+                    end
+                end
+            end
+            rows[#rows + 1] = {
+                facilityId = g.id, facilityKind = g.kind, masterId = g.masterId,
+                label = g.label or g.masterId, campLabel = M.campLabel(snapshot, g.camp, lang),
+                currentLabel = optionLabel(current) or g.productItem or g.currentProductId or g.cropDataId or "—",
+                targetLabel = targetLabel, pendingSwitch = g.pendingSwitch,
+            }
+        end
+    end
+end
+
 function M.goalConsole(snapshot, goalRows, state)
     state = state or {}
     local lang = state.lang or "zh-CN"
@@ -503,11 +560,22 @@ function M.goalConsole(snapshot, goalRows, state)
         end
     end
 
+    -- Facilities share pagination but are never counted or controlled as goals.
+    appendFacilities(rows, snapshot, lang)
     local perPage = 7
     local pages = state.pages or math.max(1, math.ceil(#rows / perPage))
     local page = math.max(1, math.min(state.page or 1, pages))
     local first = state.first or (#rows > 0 and ((page - 1) * perPage + 1) or 1)
     local last = state.last or math.min(page * perPage, #rows)
+    if type(state.facilityLabel) == "function" then
+        for idx = math.max(total + 1, first), math.min(last, #rows) do
+            local row = rows[idx]
+            if row.masterId then
+                local ok, label = pcall(state.facilityLabel, row.masterId)
+                if ok and type(label) == "string" and label ~= "" then row.label = label end
+            end
+        end
+    end
 
     local currentAction = state.currentAction
     if not currentAction or currentAction == "" then
@@ -555,6 +623,7 @@ function M.goalConsole(snapshot, goalRows, state)
 
     return {
         heading = i18n.t(lang, "goal_console_title"),
+        serverGuest = state.serverGuest == true,
         goalMode = (state and state.goalMode == "maintain") and "maintain" or "batch",
         automation = state.automation == true,
         blocked = state.blocked,
@@ -563,6 +632,21 @@ function M.goalConsole(snapshot, goalRows, state)
         campId = campId,
         itemLabel = state.itemLabel,
         itemId = state.itemId,
+        selectedKind = state.selectedKind,
+        selectedBuildId = state.selectedBuildId,
+        selectedBuildIsMod = state.selectedBuildIsMod == true,
+        selectedBuildUnlocked = state.selectedBuildUnlocked,
+        selectedBuildCanAfford = state.selectedBuildCanAfford == true,
+        selectedBuildCanQueueMissing = state.selectedBuildCanQueueMissing == true,
+        selectedBuildMaterials = state.selectedBuildMaterials,
+        sharedStatus = state.sharedStatus,
+        stageBeforePlacement = state.stageBeforePlacement,
+        searchScope = state.searchScope or "all",
+        buildFeedback = state.buildFeedback,
+        buildFeedbackTone = state.buildFeedbackTone,
+        pendingBuild = state.pendingBuild,
+        pendingBuildCamp = state.pendingBuildCamp,
+        reviewingBuild = state.reviewingBuild == true,
         selectedStock = state.selectedStock,
         selectedGuildShared = state.selectedGuildShared,
         selectedStatus = state.selectedStatus,
@@ -594,6 +678,7 @@ function M.goalConsole(snapshot, goalRows, state)
         palAutoDispatch = state.palAutoDispatch ~= false,
         summary = {
             total = total,
+            facilities = #rows - total,
             active = active,
             met = met,
             blocked = blockedCount,

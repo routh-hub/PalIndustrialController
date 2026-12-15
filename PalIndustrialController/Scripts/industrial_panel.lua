@@ -1547,9 +1547,11 @@ local function drawProgressBar(ui, x, y, w, h, ratio, fill)
     if filled > 0 then ui.box(x, y, filled, h, fill or palette.barGreen) end
 end
 
-local function drawGoalConsole(ui, data, en)
+local function drawGoalConsole(ui, data, en, currentCamp)
     local lang = en and "en-US" or "zh-CN"
+    local guest = data.serverGuest == true
     local function productionLabel(status)
+        if guest then return nil end
         if status == "ready" or status == "materials" or status == "prerequisite"
             or status == "producing" or status == "blocked" then
             return i18n.t(lang, "goal_production_" .. status)
@@ -1560,27 +1562,23 @@ local function drawGoalConsole(ui, data, en)
     -- Zone 1: Calm Command Bar (x=28..1692, y=82..204, w=1664, h=122)
     ui.card(28, 82, 1664, 122, palette.surface, palette.border)
 
-    -- Row 1 (y=96..136): Search + Mode toggle + Explicit Qty label & input (x=694) + Camp pill + Set & Run + Pause/Resume
+    -- Row 1 (y=96..136): Unified Search + Scope Pill + Contextual Action Area (Item vs Building) + Pause/Resume
     local isMaintainMode = (data.goalMode == "maintain")
+    local isBuildSelected = (data.selectedKind == "build") and (type(data.selectedBuildId) == "string") and (data.selectedBuildId ~= "")
+    local hasItem = data.itemId ~= nil and data.itemId ~= ""
+    local searchScope = (data.searchScope == "item" or data.searchScope == "build") and data.searchScope or "all"
     local initialSearch = data.searchDraft ~= nil and data.searchDraft or data.searchQuery or ""
-    ui.searchBox(48, 96, 336, 40, initialSearch,
+    ui.searchBox(48, 96, 260, 40, initialSearch,
         i18n.t(lang, "search_prompt"), data.forceSearchText == true)
-    ui.button(394, 96, 74, 40, palette.buttonPrimary, { action = "goalSearchItem" },
+    local scopeActive = (searchScope ~= "all")
+    ui.button(316, 96, 66, 40,
+        scopeActive and palette.accentBg or palette.button,
+        { action = "goalCycleSearchScope" },
+        i18n.t(lang, "goal_scope_" .. searchScope),
+        12, scopeActive and palette.accent or palette.text,
+        scopeActive and palette.accent or palette.border)
+    ui.button(390, 96, 78, 40, palette.buttonPrimary, { action = "goalSearchItem" },
         i18n.t(lang, "btn_search"), 13, palette.text, palette.accent)
-
-    ui.button(480, 96, 114, 40,
-        isMaintainMode and palette.accentBg or palette.button,
-        { action = "goalToggleMode" },
-        i18n.t(lang, isMaintainMode and "goal_mode_maintain" or "goal_mode_batch"),
-        13, isMaintainMode and palette.accent or palette.text,
-        isMaintainMode and palette.accent or palette.border)
-
-    ui.text(604, 105, 84, 22,
-        i18n.t(lang, isMaintainMode and "goal_maintain_qty_label" or "goal_qty_label"),
-        13, palette.muted)
-    local initialTarget = data.targetDraft ~= nil and data.targetDraft or ""
-    ui.targetBox(694, 96, 104, 40, initialTarget,
-        i18n.t(lang, isMaintainMode and "goal_maintain_qty" or "goal_qty"), data.forceTargetText == true)
 
     local campName = tostring(data.campLabel or i18n.t(lang, "goal_camp_any"))
     local campText
@@ -1589,21 +1587,125 @@ local function drawGoalConsole(ui, data, en)
     else
         campText = (en and "Camp: %s >" or "据点：%s >"):format(campName)
     end
-    ui.button(812, 96, 224, 40, palette.button, { action = "goalCycleCamp" },
-        campText, 13, palette.text, palette.border)
 
-    ui.button(1052, 96, 296, 40, palette.buttonGood, { action = "goalAddAndStart" },
-        i18n.t(lang, "goal_add_run"), 15, palette.text, palette.good)
+    local buildConfirmed = isBuildSelected and data.selectedStatus == "build_confirmed"
+    local buildWaiting = isBuildSelected and data.selectedStatus == "build_waiting"
+    if guest then
+        ui.button(480, 96, 224, 40, palette.button, { action = "goalCycleCamp" },
+            campText, 13, palette.text, palette.border)
+        ui.button(716, 96, 116, 40, palette.button, { action = "manualRefresh" },
+            en and "Refresh" or "刷新", 13, palette.text, palette.border)
+        if isBuildSelected then
+            ui.text(852, 104, 636, 24, en
+                and "Synced stock only · Server confirms manual placement"
+                or "联机 · 仅已同步库存 · 手动摆放由服务器确认", 14, palette.accent)
+            if data.selectedBuildUnlocked == true then
+                ui.button(1500, 96, 172, 40, palette.buttonPrimary,
+                    { action = "manualBuild", buildId = data.selectedBuildId },
+                    i18n.t(lang, "build_manual_place_btn"), 14, palette.text, palette.accent)
+            end
+        else
+            local atBase = type(currentCamp) == "string" and currentCamp ~= ""
+            local transfer = atBase and data.campId and data.campId ~= "*" and data.campId ~= currentCamp
+            ui.text(848, 105, 98, 22, transfer and (en and "Transfer" or "调入数量")
+                or i18n.t(lang, "goal_qty_label"), 13, palette.muted)
+            ui.targetBox(954, 96, 104, 40, data.targetDraft or "",
+                transfer and (en and "Quantity" or "数量") or i18n.t(lang, "goal_qty"), data.forceTargetText == true)
+            if not data.guestPending and atBase and hasItem and (transfer or data.guestCanOrder == true) then
+                local label = transfer and (en and "Transfer to current base" or "调入当前据点")
+                    or (en and "Submit to server" or "提交到服务器")
+                ui.button(1074, 96, 276, 40, palette.buttonPrimary,
+                    { action = transfer and "guestTransfer" or "guestOrder", itemId = data.itemId,
+                        campId = data.campId, currentCamp = currentCamp },
+                    label, 14, palette.text, palette.accent)
+            else
+                local hint = data.guestPending and (en and "Awaiting review" or "上一笔请求待核对")
+                    or not atBase and (en and "Enter a base" or "请先进入据点")
+                    or transfer and (en and "Select an item" or "请选择调入物品")
+                    or (en and "Select a recipe" or "请选择可生产的物品")
+                ui.card(1074, 96, 276, 40, palette.card, palette.border)
+                ui.text(1086, 105, 252, 22, hint, 14, palette.muted)
+            end
+            ui.text(1366, 104, 306, 24, en and "Online · Synced stock only" or "联机 · 仅已同步库存",
+                14, palette.accent)
+        end
+    elseif isBuildSelected then
+        local bLocked = (data.selectedBuildUnlocked == false)
+        local bAfford = (data.selectedBuildCanAfford == true)
+        local bCanQueue = (not bLocked) and (not bAfford) and (data.selectedBuildCanQueueMissing == true)
+        local matSummary = (type(data.selectedBuildMaterials) == "string" and data.selectedBuildMaterials ~= "")
+            and data.selectedBuildMaterials
+            or (bLocked and i18n.t(lang, "build_locked_tag") or i18n.t(lang, "build_mat_free"))
+        if buildWaiting then
+            ui.card(480, 96, 318, 40, palette.card, palette.borderFocus)
+            ui.text(490, 105, 298, 22, en and "Verifying site and materials" or "正在核对工地与用料", 13, palette.accent)
+        elseif bCanQueue then
+            ui.button(480, 96, 318, 40, palette.warnBg,
+                { action = "queueBuildMissingMaterials", buildId = data.selectedBuildId },
+                buildConfirmed and (en and "Queue materials for another →" or "再建一座 · 补齐材料 →")
+                    or i18n.t(lang, "build_queue_missing_btn"), 13, palette.warning, palette.warning)
+        else
+            local matBg = bLocked and palette.dangerBg or (bAfford and palette.goodBg or palette.warnBg)
+            local matBorder = bLocked and palette.dangerBorder or (bAfford and palette.good or palette.warning)
+            local matCol = bLocked and palette.danger or (bAfford and palette.good or palette.warning)
+            ui.card(480, 96, 318, 40, matBg, matBorder)
+            ui.text(490, 105, 298, 22, buildConfirmed and not bAfford
+                and (en and "More materials needed for another" or "再建一座需要补充材料") or matSummary, 12, matCol)
+        end
+        ui.button(812, 96, 224, 40, palette.button, { action = "goalCycleCamp" },
+            campText, 13, palette.text, palette.border)
+        if type(data.pendingBuild) == "table" then
+            ui.card(1052, 96, 296, 40, palette.warnBg, palette.warning)
+            ui.text(1062, 105, 276, 22,
+                en and "Build pending verification…" or "建造待确认 · 请先核验下方提示", 12, palette.warning)
+        else
+            local canDirect = (not bLocked) and bAfford
+            ui.button(1052, 96, 182, 40,
+                canDirect and palette.buttonGood or palette.button,
+                { action = "orderBuild", buildId = data.selectedBuildId },
+                i18n.t(lang, "build_auto_order_btn"), en and 13 or 14,
+                canDirect and palette.text or palette.muted,
+                canDirect and palette.good or palette.border)
+            ui.button(1244, 96, 104, 40,
+                bLocked and palette.button or palette.buttonPrimary,
+                { action = "manualBuild", buildId = data.selectedBuildId },
+                data.stageBeforePlacement and (en and "Prep & place" or "备料后摆放")
+                    or i18n.t(lang, "build_manual_place_btn"), 13,
+                bLocked and palette.muted or palette.text,
+                bLocked and palette.border or palette.accent)
+        end
+    else
+        ui.button(480, 96, 114, 40,
+            isMaintainMode and palette.accentBg or palette.button,
+            { action = "goalToggleMode" },
+            i18n.t(lang, isMaintainMode and "goal_mode_maintain" or "goal_mode_batch"),
+            13, isMaintainMode and palette.accent or palette.text,
+            isMaintainMode and palette.accent or palette.border)
 
-    local autoRunning = data.automation == true
-    local autoLabel = autoRunning and i18n.t(lang, "goal_pause_short") or i18n.t(lang, "goal_resume_short")
-    local autoFill = autoRunning and palette.button or palette.buttonWarn
-    local autoBorder = autoRunning and palette.border or palette.warning
-    ui.button(1364, 96, 308, 40, autoFill, { action = "automation" },
-        autoLabel, 14, palette.text, autoBorder)
+        ui.text(604, 105, 84, 22,
+            i18n.t(lang, isMaintainMode and "goal_maintain_qty_label" or "goal_qty_label"),
+            13, palette.muted)
+        local initialTarget = data.targetDraft ~= nil and data.targetDraft or ""
+        ui.targetBox(694, 96, 104, 40, initialTarget,
+            i18n.t(lang, isMaintainMode and "goal_maintain_qty" or "goal_qty"), data.forceTargetText == true)
+
+        ui.button(812, 96, 224, 40, palette.button, { action = "goalCycleCamp" },
+            campText, 13, palette.text, palette.border)
+
+        ui.button(1052, 96, 296, 40, palette.buttonGood, { action = "goalAddAndStart" },
+            i18n.t(lang, "goal_add_run"), 15, palette.text, palette.good)
+    end
+
+    if not guest then
+        local autoRunning = data.automation == true
+        local autoLabel = autoRunning and i18n.t(lang, "goal_pause_short") or i18n.t(lang, "goal_resume_short")
+        local autoFill = autoRunning and palette.button or palette.buttonWarn
+        local autoBorder = autoRunning and palette.border or palette.warning
+        ui.button(1364, 96, 308, 40, autoFill, { action = "automation" },
+            autoLabel, 14, palette.text, autoBorder)
+    end
 
     -- Row 2 (y=148..188): Deduplicated search results (merge selected summary into chip when visible)
-    local hasItem = data.itemId ~= nil and data.itemId ~= ""
     local candidates = data.candidates or {}
     local visibleCandCount = math.min(4, #candidates)
     local candPages = math.max(1, tonumber(data.candPages) or 1)
@@ -1623,7 +1725,7 @@ local function drawGoalConsole(ui, data, en)
         if stock ~= nil then
             local pending = tonumber(data.selectedPending) or 0
             text = text .. (en and " · %d" or " · 存%d"):format(stock)
-            if pending > 0 then text = text .. (en and "/+%d" or "/产%d"):format(pending) end
+            if not guest and pending > 0 then text = text .. (en and "/+%d" or "/产%d"):format(pending) end
         end
         local shared = tonumber(data.selectedGuildShared) or 0
         if shared > 0 then
@@ -1633,18 +1735,44 @@ local function drawGoalConsole(ui, data, en)
         return statusText and text .. " · " .. statusText or text
     end
 
+    local function formatBuildCandidate(prefix, label, isMod, unlocked, canAfford, selected)
+        local tag = i18n.t(lang, isMod and "build_tag_mod" or "build_tag_vanilla")
+        local stTag
+        if guest then
+            stTag = unlocked == true and (en and "Unlocked" or "已解锁") or i18n.t(lang, "build_locked_tag")
+        elseif selected and buildWaiting then
+            stTag = en and "Verifying" or "核验中"
+        elseif selected and buildConfirmed then
+            stTag = en and "Accepted" or "已确认"
+        elseif unlocked == false then
+            stTag = i18n.t(lang, "build_locked_tag")
+        elseif canAfford == true then
+            stTag = en and "Ready" or "可建"
+        else
+            stTag = en and "Need mat" or "缺料"
+        end
+        return ("%s%s %s · %s"):format(prefix, tag, tostring(label or ""), stTag)
+    end
+
     if not pickedInVisible then
         local selectedBorder = not hasItem and palette.border
             or (data.selectedStatus == "blocked" and palette.danger
             or (data.selectedStatus == "ready" and palette.good or palette.borderFocus))
         ui.card(48, 148, 320, 40, palette.card, selectedBorder)
         local selectedText
-        if hasItem then
+        if isBuildSelected then
+            selectedText = formatBuildCandidate(
+                i18n.t(lang, "goal_selected_prefix"),
+                data.itemLabel or data.selectedBuildId,
+                data.selectedBuildIsMod == true,
+                data.selectedBuildUnlocked,
+                data.selectedBuildCanAfford == true, true)
+        elseif hasItem then
             local stock = data.selectedStock ~= nil and (tonumber(data.selectedStock) or 0) or nil
             selectedText = pickedLabel(i18n.t(lang, "goal_selected_prefix"), data.itemLabel or data.itemId,
                 stock, data.selectedStatus)
         else
-            selectedText = (data.itemLabel and data.itemLabel ~= "" and data.itemLabel) or (en and "Pick an item →" or "请搜索或点选右侧物品 →")
+            selectedText = (data.itemLabel and data.itemLabel ~= "" and data.itemLabel) or (en and "Pick an item or building →" or "请搜索或点选物品/建筑 →")
         end
         local selectedColor = not hasItem and palette.muted
             or (data.selectedStatus == "blocked" and palette.danger
@@ -1668,8 +1796,16 @@ local function drawGoalConsole(ui, data, en)
         local cand = candidates[i]
         local cx = chipStartX + (i - 1) * chipStride
         local isPicked = hasItem and cand.id == data.itemId
+        local isBuildCand = (cand.kind == "build")
         local chipLabel
-        if isPicked then
+        if isBuildCand then
+            chipLabel = formatBuildCandidate(
+                isPicked and "✓ " or "",
+                cand.label or cand.buildId or cand.id,
+                cand.isMod == true,
+                cand.unlocked,
+                cand.canAfford == true, isPicked)
+        elseif isPicked then
             local label = tostring(cand.label or data.itemLabel or cand.id or "")
             local selStock = data.selectedStock ~= nil and tonumber(data.selectedStock) or (cand.stock ~= nil and tonumber(cand.stock) or nil)
             chipLabel = pickedLabel("✓ ", label, selStock, data.selectedStatus or cand.status)
@@ -1685,31 +1821,43 @@ local function drawGoalConsole(ui, data, en)
         local chipBorder = isPicked and palette.accent
             or (cand.status == "blocked" and palette.danger
             or (cand.status == "ready" and palette.good or palette.border))
-        local chipTextColor = isPicked and palette.text or palette.text
+        local chipTextColor = (isBuildCand and cand.unlocked == false) and palette.muted or palette.text
         ui.button(cx, 148, chipW, 40, chipFill,
             { action = "goalPickItem", id = cand.id }, chipLabel, 13, chipTextColor, chipBorder)
     end
 
-    -- Dedicated gutter message slot (y=210..230, generous clearance above Zone 2 at y=236)
+    -- Keep the existing inline validation for production goal input.
     local selectionMessage = data.targetError
-    if not selectionMessage or selectionMessage == "" then
-        if data.selectedStatus == "blocked" then selectionMessage = data.selectedReason end
+    if (not selectionMessage or selectionMessage == "") and not isBuildSelected
+        and data.selectedStatus == "blocked" then
+        selectionMessage = data.selectedReason
     end
-    ui.textSlot(48, 210, 1624, 20, selectionMessage or "", 12, palette.danger)
+    ui.textSlot(48, 210, 1624, 20, guest and "" or selectionMessage or "", 12, palette.danger)
 
     -- Zone 2 Left Column (x=28..1068, y=236..916, w=1040, h=680): Production Goals
     ui.card(28, 236, 1040, 680, palette.surface, palette.border)
-    ui.text(50, 252, 200, 26, i18n.t(lang, "goal_active_list"), 17, palette.text)
-
     local summary = data.summary or {}
+    local facilityCount = summary.facilities or 0
+    ui.text(50, 252, 200, 26, guest and (en and "Base activity" or "据点动态")
+        or i18n.t(lang, facilityCount > 0 and "build_facilities_title" or "goal_active_list"),
+        17, palette.text)
     local totalCount = summary.total or #(data.rows or {})
     local activeCount = summary.active or 0
     local metCount = summary.met or 0
     local blockedCount = summary.blocked or 0
-    local summaryText = (en and "Total %d · Running %d · Met %d" or "共 %d 项 · 执行中 %d · 已达标 %d"):format(
-        totalCount, activeCount, metCount)
+    local summaryFormat = facilityCount > 0
+        and (en and "Tasks %d · Running %d · Met %d" or "任务 %d · 执行中 %d · 已达标 %d")
+        or (en and "Total %d · Running %d · Met %d" or "共 %d 项 · 执行中 %d · 已达标 %d")
+    local summaryText = summaryFormat:format(totalCount, activeCount, metCount)
     if blockedCount > 0 then
         summaryText = summaryText .. (en and (" · Blocked %d"):format(blockedCount) or (" · 阻塞 %d"):format(blockedCount))
+    end
+    if facilityCount > 0 then
+        summaryText = totalCount == 0 and i18n.t(lang, "goal_empty")
+            or summaryText .. (en and " · Facilities %d" or " · 设施 %d"):format(facilityCount)
+    end
+    if guest then
+        summaryText = (en and "%d synced entries" or "已同步 %d 项"):format(#(data.rows or {}))
     end
     ui.text(260, 256, 610, 20, summaryText, 13, blockedCount > 0 and palette.danger or palette.muted)
 
@@ -1726,7 +1874,8 @@ local function drawGoalConsole(ui, data, en)
     ui.box(48, 290, 1000, 1, palette.hairline)
 
     if #rows == 0 then
-        ui.wrap(120, 540, 840, 72, i18n.t(lang, "goal_empty"), 15, palette.muted)
+        ui.wrap(120, 540, 840, 72, guest and (en and "No synced base activity" or "暂无已同步的据点动态")
+            or i18n.t(lang, "goal_empty"), 15, palette.muted)
     else
         local first = data.first or ((page - 1) * 7 + 1)
         local last = math.min(data.last or math.min(page * 7, #rows), first + 6, #rows)
@@ -1734,6 +1883,77 @@ local function drawGoalConsole(ui, data, en)
             local row = rows[idx]
             local rowOffset = idx - first
             local ry = 304 + rowOffset * 86
+            if row.facilityId then
+                local farm = row.facilityKind == "farm"
+                local badge = i18n.t(lang, farm and "build_farm_badge" or "build_facility_badge")
+                ui.box(48, ry, 1000, 76, (rowOffset % 2 == 0) and palette.card or palette.cardAlt)
+                ui.box(48, ry + 75, 1000, 1, palette.hairline)
+                ui.box(64, ry + 11, 76, 22, palette.accentBg)
+                ui.text(72, ry + 13, 60, 18, badge, 11, palette.accent)
+                ui.text(152, ry + 9, 308, 24, row.label or badge, 15, palette.text)
+                ui.text(472, ry + 12, 258, 20, row.campLabel, 12, palette.muted)
+                ui.text(742, ry + 12, 98, 20, "#" .. row.facilityId:sub(1, 8), 12, palette.muted)
+                ui.text(64, ry + 41, 368, 22, i18n.t(lang, "build_facility_current_fmt"):format(row.currentLabel),
+                    13, palette.text)
+                if not guest then
+                    local targetKey = row.pendingSwitch and "build_facility_requested_fmt" or "build_facility_next_fmt"
+                    ui.text(444, ry + 41, 396, 22, i18n.t(lang, targetKey):format(row.targetLabel),
+                        13, row.pendingSwitch and palette.warning or palette.accent)
+                    if row.pendingSwitch then
+                        ui.text(852, ry + 27, 184, 22, i18n.t(lang, "build_facility_pending"), 12, palette.warning)
+                    else
+                        ui.button(852, ry + 20, 184, 36, palette.button,
+                            { action = farm and "cycleFarmCrop" or "cycleFacilityMode", id = row.facilityId },
+                            i18n.t(lang, farm and "build_cycle_farm_btn" or "build_cycle_facility_btn"),
+                            13, palette.accent, palette.borderFocus)
+                    end
+                end
+            elseif row.isBuildSite == true then
+                local progress = math.max(0, math.min(1, tonumber(row.progress) or 0))
+                local pct = math.floor(progress * 100 + 0.5)
+                local assigned = math.max(0, math.floor(tonumber(row.assignedCount) or 0))
+                local maxW = math.max(0, math.floor(tonumber(row.maxWorkers) or 0))
+                local working = assigned > 0
+                local siteState = i18n.t(lang, working and "build_site_working" or "build_site_waiting")
+                local rowBg = (rowOffset % 2 == 0) and palette.card or palette.cardAlt
+                ui.box(48, ry, 1000, 76, rowBg)
+                ui.box(48, ry + 75, 1000, 1, palette.hairline)
+                ui.box(48, ry, 3, 76, palette.accent)
+
+                ui.box(64, ry + 11, 48, 22, palette.accentBg)
+                ui.text(68, ry + 13, 40, 18, i18n.t(lang, "build_site_badge"), 11, palette.accent)
+
+                local siteName = tostring(row.itemLabel or row.label or row.siteId or "")
+                ui.text(120, ry + 9, 188, 24, siteName, 15, palette.text)
+
+                local siteCamp = tostring(row.campLabel or row.camp or "")
+                ui.text(316, ry + 12, 110, 20, siteCamp, 12, palette.muted)
+
+                ui.box(434, ry + 10, 114, 24, working and palette.goodBg or palette.accentBg)
+                ui.text(442, ry + 13, 98, 18, siteState, 12, working and palette.good or palette.accent)
+
+                local progText
+                if maxW > 0 then
+                    progText = (en and "%d%% · %d/%d Pals" or "%d%% · %d/%d 帕鲁"):format(pct, assigned, maxW)
+                elseif assigned > 0 then
+                    progText = (en and "%d%% · %d Pals" or "%d%% · %d 帕鲁"):format(pct, assigned)
+                else
+                    progText = ("%d%%"):format(pct)
+                end
+                ui.text(558, ry + 10, 204, 22, progText, 13, palette.accent)
+
+                local metaText = guest and "" or (type(row.etaHint) == "string" and row.etaHint ~= "")
+                    and row.etaHint
+                    or (en and "Auto-assigning Handiwork Pals" or "自动指派手工作业帕鲁施工中")
+                ui.textSlot(64, ry + 37, 698, 16, metaText, 11, palette.muted)
+                drawProgressBar(ui, 64, ry + 58, 698, 6, progress, palette.barCyan)
+
+                if not guest then
+                    ui.button(956, ry + 20, 80, 36, palette.buttonClose,
+                        { action = "cancelBuildSite", id = row.siteId or row.id },
+                        i18n.t(lang, "build_cancel_site_btn"), 12, palette.muted, palette.border)
+                end
+            else
             local st = row.state
             local isBlocked = (st == "blocked") or (row.blocked == true)
             local isPaused = (st == "paused") or (row.enabled == false)
@@ -1750,7 +1970,7 @@ local function drawGoalConsole(ui, data, en)
             if not isBlocked and not isPaused and not isMet and not isSyncing then
                 stateLabel = productionLabel(row.productionStatus) or stateLabel
             elseif isBlocked then
-                stateLabel = productionLabel("blocked")
+                stateLabel = productionLabel("blocked") or stateLabel
             end
             local isReady = (not isBlocked and not isPaused and not isMet and not isSyncing and row.productionStatus == "ready")
             local isExternalRow = (type(row.sourceLabel) == "string" and row.sourceLabel ~= "")
@@ -1832,25 +2052,61 @@ local function drawGoalConsole(ui, data, en)
             drawProgressBar(ui, 64, ry + 58, 698, 6, ratio, barColor)
 
             -- Right-side controls cleanly aligned on ONE balanced vertical axis (y = ry+20..ry+56, h=36)
-            local highPriority = row.priority == 1
-            local priorityKey = highPriority and "goal_priority_high"
-                or (row.priority == -1 and "goal_priority_low" or "goal_priority_normal")
-            ui.button(776, ry + 20, 108, 36,
-                highPriority and palette.accentBg or palette.button,
-                { action = "goalCyclePriority", id = row.id },
-                i18n.t(lang, priorityKey), en and 11 or 12,
-                highPriority and palette.accent or palette.text,
-                highPriority and palette.accent or palette.border)
+            if not guest then
+                local highPriority = row.priority == 1
+                local priorityKey = highPriority and "goal_priority_high"
+                    or (row.priority == -1 and "goal_priority_low" or "goal_priority_normal")
+                ui.button(776, ry + 20, 108, 36,
+                    highPriority and palette.accentBg or palette.button,
+                    { action = "goalCyclePriority", id = row.id },
+                    i18n.t(lang, priorityKey), en and 11 or 12,
+                    highPriority and palette.accent or palette.text,
+                    highPriority and palette.accent or palette.border)
 
-            local toggleLabel = isPaused and (en and "Resume" or "启用") or (en and "Pause" or "暂停")
-            local toggleFill = isPaused and palette.buttonPrimary or palette.button
-            ui.button(894, ry + 20, 72, 36, toggleFill, { action = "goalToggle", id = row.id },
-                toggleLabel, 12, palette.text, isPaused and palette.accent or palette.border)
-            ui.button(976, ry + 20, 60, 36, palette.buttonClose, { action = "goalRemove", id = row.id },
-                en and "Del" or "删除", 12, palette.muted, palette.border)
+                local toggleLabel = isPaused and (en and "Resume" or "启用") or (en and "Pause" or "暂停")
+                local toggleFill = isPaused and palette.buttonPrimary or palette.button
+                ui.button(894, ry + 20, 72, 36, toggleFill, { action = "goalToggle", id = row.id },
+                    toggleLabel, 12, palette.text, isPaused and palette.accent or palette.border)
+                ui.button(976, ry + 20, 60, 36, palette.buttonClose, { action = "goalRemove", id = row.id },
+                    en and "Del" or "删除", 12, palette.muted, palette.border)
+            end
+            end
         end
     end
 
+end
+
+local function drawGuestSelection(ui, data, en)
+    local lang = en and "en-US" or "zh-CN"
+    ui.card(1092, 236, 600, 368, palette.surface, palette.border)
+    ui.text(1112, 252, 560, 26, data.campLabel or i18n.t(lang, "goal_camp_any"), 17, palette.text)
+    ui.box(1112, 288, 560, 1, palette.hairline)
+    if not data.itemId and not data.selectedBuildId then
+        ui.text(1112, 312, 560, 28, i18n.t(lang, "search_prompt"), 15, palette.muted)
+        return
+    end
+    ui.wrap(1112, 312, 560, 62, data.itemLabel or data.selectedBuildId or data.itemId, 19, palette.text)
+    if data.selectedKind == "build" then
+        local unlocked = data.selectedBuildUnlocked == true
+        ui.text(1112, 392, 560, 26, unlocked and (en and "Unlocked" or "已解锁")
+            or i18n.t(lang, "build_locked_tag"), 15, unlocked and palette.good or palette.warning)
+        ui.wrap(1112, 436, 560, 144, data.selectedBuildMaterials, 14, palette.muted)
+    else
+        ui.text(1112, 392, 560, 34, (en and "Synced stock  " or "已同步库存  ")
+            .. tostring(data.selectedStock or "—"), 18, palette.accent)
+        if data.selectedGuildShared ~= nil then
+            ui.text(1112, 442, 560, 28, (en and "Guild chest  " or "公会箱  ")
+                .. tostring(data.selectedGuildShared), 15, palette.muted)
+        end
+        ui.wrap(1112, 492, 560, 96, en
+            and "Choose Global or this base for a one-time production order here. Choose another base to bring its stock here."
+            or "选择全局或当前据点，在本据点提交一次生产订单。选择其他据点，从那里调入物品。", 14, palette.muted)
+    end
+end
+
+local function drawFactoryStatus(ui, data, en)
+    local lang = en and "en-US" or "zh-CN"
+    local autoRunning = data.automation == true
     -- Zone 2 Right Column (x=1092..1692, y=236..916, w=600, h=680): 2 Clean Cards
     -- Card 1 — Factory Status + Dispatched Pals + Expedition (x=1092, y=236, w=600, h=368 -> y=236..604)
     local isStatusBlocked = data.blocked ~= nil and data.blocked ~= false
@@ -1876,7 +2132,8 @@ local function drawGoalConsole(ui, data, en)
 
     ui.card(1092, 236, 600, 368, isStatusBlocked and palette.dangerBg or palette.surface,
         isStatusBlocked and palette.danger or palette.border)
-    ui.text(1112, 252, 300, 26, i18n.t(lang, "goal_status_card"), 17, palette.text)
+    ui.text(1112, 252, 150, 26, i18n.t(lang, "goal_status_card"), 17, palette.text)
+    ui.textSlot(1266, 256, 236, 20, data.sharedStatus or "", 12, palette.accent)
     ui.card(1510, 250, 162, 28, statusPillBg, statusColor)
     ui.text(1520, 254, 142, 20, statusText, 12, statusColor)
     ui.box(1112, 288, 560, 1, palette.hairline)
@@ -1955,7 +2212,7 @@ local function drawGoalConsole(ui, data, en)
         end
     end
 
-    -- Card 1 Footer: dedicated full-width status line + symmetric toggle row below
+    -- Card 1 Footer: dedicated full-width status line + 2 symmetric strategy toggles below
     ui.box(1112, 506, 560, 1, palette.hairline)
     if data.palPlanNote and data.palPlanNote ~= "" then
         ui.wrap(1112, 514, 560, 36, data.palPlanNote, 12, palette.muted)
@@ -1975,9 +2232,41 @@ local function drawGoalConsole(ui, data, en)
         12, palAutoOn and palette.good or palette.text,
         palAutoOn and palette.good or palette.border)
 
-    -- Card 2 — Alert Red (error) vs Amber (warn) Exceptions (x=1092, y=620, w=600, h=296 -> y=620..916)
+end
+
+local function drawAlerts(ui, data, en)
+    local lang = en and "en-US" or "zh-CN"
+    local isBuildSelected = data.selectedKind == "build" and type(data.selectedBuildId) == "string" and data.selectedBuildId ~= ""
+    -- Build, placement and facility feedback share the existing exception card.
     local exceptions = data.exceptions or {}
-    local hasCritical = (data.needsReview == true)
+    local pendingBuild = type(data.pendingBuild) == "table" and data.pendingBuild or nil
+    local feedback = type(data.buildFeedback) == "string" and data.buildFeedback or ""
+    local feedbackTone = data.buildFeedbackTone
+    if data.guestPending and feedback == "" then
+        feedback = en and "Check the order or stock at both bases before unlocking."
+            or "请先核对订单或两端据点的库存，再解除锁定。"
+        feedbackTone = "warn"
+    elseif pendingBuild then
+        if feedback == "" then
+            feedback = (en and "Pending build: %s · %s" or "待核验建造：%s · %s")
+                :format(tostring(data.pendingBuildCamp or pendingBuild.campId or ""),
+                    tostring(pendingBuild.buildId or ""))
+            feedbackTone = "warn"
+        end
+        feedback = (en and "Verify site and materials before clearing.\n"
+            or "核验工地与材料后再解除。\n") .. feedback
+    elseif feedback == "" and isBuildSelected and not data.selectedBuildCanAfford then
+        feedback = data.selectedBuildUnlocked == false and data.selectedReason or data.selectedBuildMaterials
+        feedbackTone = "warn"
+    end
+    for _, exc in ipairs(exceptions) do
+        if exc.isBuildAlert and not pendingBuild then feedback = ""; break end
+    end
+    local hasFeedback = type(feedback) == "string" and feedback ~= ""
+    local feedbackOk = hasFeedback and (feedbackTone == "good" or feedbackTone == "ok")
+        and not pendingBuild and not data.guestPending
+    local feedbackError = hasFeedback and (feedbackTone == "danger" or feedbackTone == "error")
+    local hasCritical = data.needsReview == true or feedbackError
     if not hasCritical then
         for i = 1, #exceptions do
             if exceptions[i] and exceptions[i].severity ~= "warn" then
@@ -1986,7 +2275,7 @@ local function drawGoalConsole(ui, data, en)
             end
         end
     end
-    local hasAlerts = (#exceptions > 0) or (data.needsReview == true)
+    local hasAlerts = #exceptions > 0 or data.needsReview == true or (hasFeedback and not feedbackOk)
     local card2Border = hasCritical and palette.danger or (hasAlerts and palette.warning or palette.border)
     local card2TitleColor = hasCritical and palette.danger or (hasAlerts and palette.warning or palette.text)
     ui.card(1092, 620, 600, 296, palette.surface, card2Border)
@@ -1998,13 +2287,14 @@ local function drawGoalConsole(ui, data, en)
     end
     ui.box(1112, 668, 560, 1, palette.hairline)
 
-    if not hasAlerts then
+    local maxExc = data.needsReview == true and 3 or 4
+    local visibleExceptions = math.min(maxExc, #exceptions)
+    if not hasAlerts and not hasFeedback then
         ui.box(1112, 686, 560, 76, palette.goodBg)
         ui.box(1112, 686, 3, 76, palette.good)
         ui.text(1130, 712, 526, 24, en and "✓ No alerts" or "✓ 暂无异常提醒", 14, palette.good)
     else
-        local maxExc = (data.needsReview == true) and 3 or 4
-        for i = 1, math.min(maxExc, #exceptions) do
+        for i = 1, visibleExceptions do
             local exc = exceptions[i]
             local ey = 680 + (i - 1) * 46
             local isWarn = (exc.severity == "warn")
@@ -2021,7 +2311,30 @@ local function drawGoalConsole(ui, data, en)
         end
     end
 
-    if data.needsReview == true then
+    if hasFeedback then
+        local fy = 680 + visibleExceptions * 46
+        local fh = math.min(76, (data.needsReview == true and 858 or 904) - fy)
+        local tone = feedbackError and palette.danger or (feedbackOk and palette.good or palette.warning)
+        local bg = feedbackError and palette.dangerBg or (feedbackOk and palette.goodBg or palette.warnBg)
+        ui.box(1112, fy, 560, fh, bg)
+        ui.box(1112, fy, 3, fh, tone)
+        ui.wrap(1126, fy + 3, pendingBuild and 376 or 530, fh - 6, feedback, 13, tone)
+        if pendingBuild then
+            local action = data.reviewingBuild == true and "confirmBuildReview" or "reviewBuild"
+            local label = data.reviewingBuild == true and "build_pending_confirm_btn" or "build_pending_review_btn"
+            ui.button(1510, fy + math.floor((fh - 32) / 2), 154, 32, palette.button, { action = action },
+                i18n.t(lang, label), 12, palette.warning, palette.warning)
+        end
+    end
+
+    if data.guestPending then
+        local confirm = data.guestConfirm == true
+        local label = confirm and (en and "Confirm unlock without resending" or "确认解锁，不重发")
+            or (en and "I've checked · Unlock" or "我已核对 · 解除锁定")
+        ui.button(1112, 860, 560, 38, confirm and palette.dangerBg or palette.warnBg,
+            { action = "guestAcknowledge", confirm = confirm }, label, 14, palette.text,
+            confirm and palette.dangerBorder or palette.warning)
+    elseif data.needsReview == true then
         local revCount = tonumber(data.reviewCount)
             or (type(data.reviewModal) == "table" and type(data.reviewModal.items) == "table" and #data.reviewModal.items or 0)
         local bannerLabel = revCount > 0
@@ -2182,7 +2495,9 @@ local function drawExceptionDetail(ui, exc, en)
 
     -- Footer Action Buttons (Re-plan & Retry + Close)
     ui.button(384, 720, 236, 42, palette.buttonGood, { action = "retryException" },
-        en and "↻ Re-plan & Retry" or "↻ 立即重规划并重试", 14, palette.text, palette.good)
+        exc.expeditionIssue and exc.expeditionIssue.other and (en and "Dispatch to alternate" or "改派至建议目的地")
+            or (exc.isBuildAlert or exc.expeditionIssue) and (en and "↻ Refresh status" or "↻ 重新核对状态")
+            or (en and "↻ Re-plan & Retry" or "↻ 立即重规划并重试"), 14, palette.text, palette.good)
     ui.button(1206, 720, 130, 42, palette.buttonClose, { action = "closeExceptionDetail" },
         i18n.t(lang, "btn_close"), 14, palette.text, palette.border)
 end
@@ -2672,7 +2987,7 @@ function M.show(context, view)
 
     if not view.loading then
         -- Progressive Disclosure: ONLY show external engine pill when external demands or reservations exist
-        if hasExternalDemands or activeResCount > 0 then
+        if not data.serverGuest and (hasExternalDemands or activeResCount > 0) then
             local pillLabel = i18n.t(lang, "inspector_btn_fmt"):format(math.floor(extDemandCount), math.floor(activeResCount))
             ui.button(1236, 16, 244, 36,
                 palette.sourceExtBg,
@@ -2689,8 +3004,16 @@ function M.show(context, view)
 
     if view.loading then
         ui.text(28, 95, 620, 36, en and "Reading base inventory…" or "正在读取据点库存…", 20, palette.muted)
+    elseif data.serverGuest then
+        drawGoalConsole(ui, data, en, context and context.currentCamp)
+        drawGuestSelection(ui, data, en)
+        -- Never revive a host review, inspector or pending order after a role change.
+        drawAlerts(ui, { buildFeedback = data.buildFeedback, buildFeedbackTone = data.buildFeedbackTone,
+            guestPending = data.guestPending, guestConfirm = data.guestConfirm }, en)
     else
         drawGoalConsole(ui, data, en)
+        drawFactoryStatus(ui, data, en)
+        drawAlerts(ui, data, en)
         local reviewModal = type(data.reviewModal) == "table" and data.reviewModal
             or (type(view.reviewModal) == "table" and view.reviewModal or nil)
         local excDetail = type(data.exceptionDetail) == "table" and data.exceptionDetail

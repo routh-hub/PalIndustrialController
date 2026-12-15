@@ -187,6 +187,12 @@ function M.newInputState(gameMod, logFn, envHooks)
         return pc:IsInputKeyDown(fkey)
     end
 
+    -- A short tap can begin and end within one HUD frame. APlayerController
+    -- (1.1 Engine.hpp:9071) retains the pressed edge for that frame.
+    local function justPressed(pc, fkey)
+        return pc.WasInputKeyJustPressed and pc:WasInputKeyJustPressed(fkey)
+    end
+
     function input.callIsControlDown(palUi)
         return palUi:IsControlDown_ForUI()
     end
@@ -311,6 +317,10 @@ function M.newInputState(gameMod, logFn, envHooks)
         local isDown = (down == true)
         local prev = st.prev
         st.prev = isDown
+        if keyName == "F10" and not isDown and prev == false then
+            local read, tapped = pcall(justPressed, pc, fkey)
+            return read and tapped == true
+        end
         return isDown and prev == false
     end
 
@@ -364,6 +374,8 @@ function M.newSelfHealState()
         stationMissingLogged = {},
         expSkipCount = 0,
         expBackoffUntil = 0,
+        expSkipCountById = {},
+        expBackoffUntilById = {},
         gathererCollectAt = {},
     }
 end

@@ -18,6 +18,7 @@ if not okPlanner or type(defaultPlanner) ~= "table" then
 end
 
 local journal = require("industrial_journal")
+local util = require("industrial_util")
 
 local M = {}
 
@@ -386,9 +387,16 @@ function M.candidateStatus(deps, item, availableMaterial, required, campId, curr
                     and (st.queueCount or 0) == 0 and not st.queueUnknown then
                     if st.collectBlockedReason then
                         blockedReason = blockedReason or st.collectBlockedReason
-                    elseif st.canTransportOut == false
-                        and not (snap.awaiting and snap.awaiting[item] == st.id) then
-                        blockedReason = blockedReason or (en and "Manual output (transport off)" or "残留未开启搬运的成品")
+                    elseif st.canTransportOut == false then
+                        local awaitEntry = util.awaitingEntryForStation(snap, st.id)
+                        local isTracked = (awaitEntry ~= nil and (type(awaitEntry) ~= "table" or awaitEntry.item == nil or awaitEntry.item == item))
+                            or (util.awaitingStationFor(snap, item, st.camp) == st.id)
+                            or (snap.awaiting and snap.awaiting[item] == st.id)
+                        if not isTracked then
+                            blockedReason = blockedReason or (en and "Manual output (transport off)" or "残留未开启搬运的成品")
+                        else
+                            hasUnblockedOutput = true
+                        end
                     else
                         hasUnblockedOutput = true
                     end
@@ -567,8 +575,14 @@ function M.findGoalCandidates(deps, context, needle, page, rowByItem, availableM
 
     local rawQuery = tostring(needle or "")
     local lang = cfg.language or "zh-CN"
+    local searchScope = ui.goalSearchScope
+    if searchScope ~= "item" and searchScope ~= "build" then searchScope = "all" end
+    local buildCatalog = type(deps.buildCatalog) == "table" and deps.buildCatalog or nil
+    local buildCount = buildCatalog and #buildCatalog or 0
     local cache = ui.candidateCache
     local sameScope = cache and cache.campId == goalCampId and cache.goalListVersion == goalListVersion
+        and cache.searchScope == searchScope and cache.buildCount == buildCount
+        and cache.buildCatalog == buildCatalog
     local ranks = (sameScope and cache.snapshot == snap) and cache.ranks
         or computeCandidateRanks(snap, goalList, goalCampId, goalMod)
 
@@ -585,27 +599,76 @@ function M.findGoalCandidates(deps, context, needle, page, rowByItem, availableM
         local useFuzzy = hasQuery and goalMod and type(goalMod.scoreSearchMatch) == "function"
         local lowerQ = trimmedQuery:lower()
         matches = {}
-        for item, rank in pairs(ranks) do
-            local name = resolveItemLabel(deps, context, item)
-            local score = 1
-            if hasQuery then
-                if useFuzzy then
-                    score = goalMod.scoreSearchMatch(normQuery or rawQuery, name, item) or 0
-                else
-                    local nl, il = name:lower(), item:lower()
-                    if nl == lowerQ or il == lowerQ then
-                        score = 100
-                    elseif nl:find(lowerQ, 1, true) or il:find(lowerQ, 1, true) then
-                        score = 60
+        if searchScope ~= "build" then
+            for item, rank in pairs(ranks) do
+                local name = resolveItemLabel(deps, context, item)
+                local score = 1
+                if hasQuery then
+                    if useFuzzy then
+                        score = goalMod.scoreSearchMatch(normQuery or rawQuery, name, item) or 0
                     else
-                        score = 0
+                        local nl, il = name:lower(), item:lower()
+                        if nl == lowerQ or il == lowerQ then
+                            score = 100
+                        elseif nl:find(lowerQ, 1, true) or il:find(lowerQ, 1, true) then
+                            score = 60
+                        else
+                            score = 0
+                        end
                     end
                 end
+                if score > 0 then
+                    matches[#matches + 1] = {
+                        id = item, kind = "item", label = name, rank = rank, score = score,
+                    }
+                end
             end
-            if score > 0 then
-                matches[#matches + 1] = {
-                    id = item, label = name, rank = rank, score = score,
-                }
+        end
+        if searchScope ~= "item" and buildCatalog then
+            for _, entry in ipairs(buildCatalog) do
+                if type(entry) == "table" and type(entry.buildId) == "string" and entry.buildId ~= "" then
+                    local bid = entry.buildId
+                    local name = (type(entry.label) == "string" and entry.label ~= "") and entry.label or bid
+                    local mid = type(entry.mapObjectId) == "string" and entry.mapObjectId or ""
+                    local score = 1
+                    if hasQuery then
+                        if useFuzzy then
+                            local s1 = goalMod.scoreSearchMatch(normQuery or rawQuery, name, bid) or 0
+                            local s2 = (mid ~= "" and mid ~= bid)
+                                and (goalMod.scoreSearchMatch(normQuery or rawQuery, name, mid) or 0) or 0
+                            score = math.max(s1, s2)
+                        else
+                            local nl, bl, ml = name:lower(), bid:lower(), mid:lower()
+                            if nl == lowerQ or bl == lowerQ or (ml ~= "" and ml == lowerQ) then
+                                score = 100
+                            elseif nl:find(lowerQ, 1, true) or bl:find(lowerQ, 1, true)
+                                or (ml ~= "" and ml:find(lowerQ, 1, true)) then
+                                score = 60
+                            else
+                                score = 0
+                            end
+                        end
+                    end
+                    if score > 0 then
+                        -- In "all" mode without a query, keep items above buildings; with a query or in "build" mode,
+                        -- matched buildings surface naturally by match score and unlock state.
+                        local bRank = (searchScope == "build" or hasQuery)
+                            and (entry.unlocked == true and 4 or 1)
+                            or (entry.unlocked == true and 0 or -1)
+                        matches[#matches + 1] = {
+                            id = "build:" .. bid,
+                            kind = "build",
+                            buildId = bid,
+                            label = name,
+                            isMod = entry.isMod == true,
+                            unlocked = entry.unlocked == true,
+                            category = entry.category,
+                            entry = entry,
+                            rank = bRank,
+                            score = score,
+                        }
+                    end
+                end
             end
         end
         table.sort(matches, function(a, b)
@@ -615,17 +678,22 @@ function M.findGoalCandidates(deps, context, needle, page, rowByItem, availableM
         end)
         local baseCounts = {}
         for _, m in ipairs(matches) do
-            baseCounts[m.label] = (baseCounts[m.label] or 0) + 1
+            local key = (m.kind or "item") .. ":" .. m.label
+            baseCounts[key] = (baseCounts[key] or 0) + 1
         end
         for _, m in ipairs(matches) do
-            if (baseCounts[m.label] or 0) > 1 then
-                m.label = m.label .. " · " .. m.id
+            local key = (m.kind or "item") .. ":" .. m.label
+            if (baseCounts[key] or 0) > 1 then
+                m.label = m.label .. " · " .. (m.buildId or m.id)
             end
         end
         ui.candidateCache = {
             snapshot = snap,
             ranks = ranks,
             campId = goalCampId,
+            searchScope = searchScope,
+            buildCatalog = buildCatalog,
+            buildCount = buildCount,
             query = rawQuery,
             goalListVersion = goalListVersion,
             language = lang,
@@ -643,32 +711,59 @@ function M.findGoalCandidates(deps, context, needle, page, rowByItem, availableM
     local matStock = availableMaterial or (snap and planner and type(planner.materialStock) == "function"
         and planner.materialStock(snap, goalList))
     local curCamp = type(context) == "table" and context.currentCamp or nil
+    local buildCampId = (goalCampId ~= "*" and snap and snap.campById and snap.campById[goalCampId]) and goalCampId
+        or (curCamp and snap and snap.campById and snap.campById[curCamp] and curCamp)
+        or (snap and snap.camps and snap.camps[1] and snap.camps[1].id)
+        or nil
+    local sharedOn = (cfg.sharedBaseStorage ~= false)
     for i = firstIdx, lastIdx do
         local m = matches[i]
-        local item = m.id
-        local liveStock = (goalMod and type(goalMod.campStock) == "function")
-            and goalMod.campStock(snap, goalCampId, item)
-            or ((snap and snap.stock and snap.stock[item]) or 0)
-        local liveHasRecipe = (snap and snap.recipeAvailability and snap.recipeAvailability[item] ~= nil)
-            or (snap and snap.recipesByOutput and snap.recipesByOutput[item] ~= nil) or false
-        local pend = (goalMod and type(goalMod.campPending) == "function")
-            and goalMod.campPending(snap, goalCampId, item)
-            or ((snap and snap.pending and snap.pending[item]) or 0)
-        local status, reason = M.candidateStatus(deps, item, matStock, nil, nil, curCamp, ranchSupply)
-        local matchedRow = rowByItem and rowByItem[item]
-        if matchedRow and matchedRow.productionStatus then
-            status = matchedRow.productionStatus
-            reason = matchedRow.exception and matchedRow.exception.message or reason
+        if m.kind == "build" then
+            local entry = m.entry
+            local unlocked = (entry ~= nil) and (entry.unlocked == true) or (entry == nil and m.unlocked == true)
+            local canAfford = false
+            if unlocked and entry and type(deps.checkBuildMaterials) == "function" then
+                local okM, aff = pcall(deps.checkBuildMaterials, snap, buildCampId, entry, sharedOn)
+                if okM then canAfford = (aff == true) end
+            end
+            local bStatus = (not unlocked) and "blocked" or (canAfford and "ready" or "materials")
+            out[#out + 1] = {
+                id = m.id,
+                kind = "build",
+                buildId = m.buildId,
+                label = m.label,
+                isMod = m.isMod == true,
+                unlocked = unlocked,
+                canAfford = canAfford,
+                status = bStatus,
+            }
+        else
+            local item = m.id
+            local liveStock = (goalMod and type(goalMod.campStock) == "function")
+                and goalMod.campStock(snap, goalCampId, item)
+                or ((snap and snap.stock and snap.stock[item]) or 0)
+            local liveHasRecipe = (snap and snap.recipeAvailability and snap.recipeAvailability[item] ~= nil)
+                or (snap and snap.recipesByOutput and snap.recipesByOutput[item] ~= nil) or false
+            local pend = (goalMod and type(goalMod.campPending) == "function")
+                and goalMod.campPending(snap, goalCampId, item)
+                or ((snap and snap.pending and snap.pending[item]) or 0)
+            local status, reason = M.candidateStatus(deps, item, matStock, nil, nil, curCamp, ranchSupply)
+            local matchedRow = rowByItem and rowByItem[item]
+            if matchedRow and matchedRow.productionStatus then
+                status = matchedRow.productionStatus
+                reason = matchedRow.exception and matchedRow.exception.message or reason
+            end
+            out[#out + 1] = {
+                id = item,
+                kind = "item",
+                label = m.label,
+                stock = liveStock,
+                hasRecipe = liveHasRecipe,
+                status = status,
+                reason = reason,
+                pending = pend,
+            }
         end
-        out[#out + 1] = {
-            id = item,
-            label = m.label,
-            stock = liveStock,
-            hasRecipe = liveHasRecipe,
-            status = status,
-            reason = reason,
-            pending = pend,
-        }
     end
     return out, p, pages, total
 end
@@ -792,6 +887,7 @@ function M.buildDispatchedPals(deps, arg1, arg2, arg3)
     end
 
     local function kindActiveLabel(kind)
+        if kind == "build" then return en and "Building" or "建造中" end
         if kind == "gather" then return en and "Gathering" or "采集中" end
         if kind == "farm" then return en and "Farming" or "农作中" end
         if kind == "ranch" then return en and "Ranching" or "牧场中" end
@@ -1083,7 +1179,7 @@ function M.describeResourceSupport(deps, arg1, arg2, arg3)
             end
         end
         local itemStr = itemId and resolveItemLabel(deps, context, itemId) or (en and "this material" or "该材料")
-        if reward > 0 then
+        if reward > 0 and ready == 0 then
             expText = en and "An expedition has finished. The station can dispatch again when its rewards have been collected."
                 or "远征已完成，奖励领完后可开始下一轮。"
             if expeditionAutoCollecting(deps) then
@@ -1103,7 +1199,7 @@ function M.describeResourceSupport(deps, arg1, arg2, arg3)
                 or "未自动派远征原因：当前已解锁的 %d 个远征目的地奖励中均不含「%s」（可能未解锁对应目的地，或该材料无法通过远征产出）。"):format(totalMissions, itemStr)
             expStepHint = (en and "Unlock a higher-tier expedition destination that drops %s, or gather/farm it manually."
                 or "请先解锁可产出「%s」的远征目的地，或直接手动采集/讨伐获取。"):format(itemStr)
-        elseif running > 0 then
+        elseif running > 0 and ready == 0 then
             local remStr = minRemain
                 and ((en and " (~%dm left)" or "（约剩 %d 分钟）"):format(math.max(1, math.ceil(minRemain / 60))))
                 or ""
@@ -1134,6 +1230,20 @@ function M.describeResourceSupport(deps, arg1, arg2, arg3)
                 or "未自动派远征原因：上次自动派遣未通过原版校验（%s；常见原因：队伍战力不足或不在远征所据点）。"):format(rt.lastExpeditionError)
             expStepHint = en and "Check Palbox firepower for the expedition or visit the expedition base, then click 'Re-plan & Retry'."
                 or "检查远征可用帕鲁战力或回到远征所据点后，点击「立即重规划并重试」。"
+        elseif ready > 0 and (running > 0 or reward > 0) then
+            local otherParts = {}
+            if running > 0 then
+                otherParts[#otherParts + 1] = en and ("%d running"):format(running) or ("%d 个远征中"):format(running)
+            end
+            if reward > 0 then
+                otherParts[#otherParts + 1] = en and ("%d awaiting reward"):format(reward) or ("%d 个待领奖"):format(reward)
+            end
+            local otherStr = table.concat(otherParts, en and ", " or "、")
+            expText = en
+                and ("%d idle expedition station(s) available (%s) with a matching unlocked destination; dispatch will be attempted on the next tick."):format(ready, otherStr)
+                or ("当前有 %d 个空闲远征所可派遣（另有 %s），已匹配到可产出该材料的远征目的地，将在下一轮调度或点击「立即重规划并重试」时尝试派遣。"):format(ready, otherStr)
+            expStepHint = en and "Click 'Re-plan & Retry' to trigger expedition dispatch immediately."
+                or "点击下方「立即重规划并重试」立即触发远征派遣尝试。"
         else
             expText = en and "A matching unlocked expedition destination is available and will be attempted on the next dispatch tick."
                 or "已匹配到可产出该材料的远征目的地，将在下一轮调度或点击「立即重规划并重试」时尝试派遣。"
@@ -1563,6 +1673,8 @@ function M.alertCategoryPrefix(deps, code, langOrEn)
     elseif code == "workforce" or code == "suitability" or code == "pal" then return en and "Pal · " or "缺帕鲁 · "
     elseif code == "transport" then return en and "Transfer · " or "调拨 · "
     elseif code == "fail" then return en and "Failed · " or "反复失败 · "
+    elseif code == "build" then return en and "Build · " or "建造 · "
+    elseif code == "facility" then return en and "Facility · " or "设施 · "
     end
     return en and "Alert · " or "异常 · "
 end
@@ -1607,6 +1719,303 @@ function M.classifyAlertSeverity(deps, code, phaseOrFallback, pending, isAutomat
         return phaseOrFallback
     end
     return "error"
+end
+
+local BUILD_WARN_CODES = {
+    not_enough_materials = true,
+    no_open_space = true,
+    terrain_unloaded = true,
+    locked = true,
+    technology = true,
+    no_blueprint = true,
+    exceed_max_in_camp = true,
+    exceed_max_in_camp_expedition = true,
+    building_limit = true,
+    exceed_player_limit = true,
+    camp_limit = true,
+    world_camp_limit = true,
+    pending = true,
+    submitted = true,
+    pending_reservation = true,
+    pending_build = true,
+    stock_held = true,
+    storage_unconfirmed = true,
+    no_craftable_missing = true,
+    need_indoor = true,
+    need_foundation = true,
+    need_wall = true,
+    need_ceil = true,
+    need_resource_node = true,
+    overlap = true,
+    intersect = true,
+    too_steep = true,
+    not_grounded = true,
+    floating = true,
+    lack_support = true,
+    not_connected = true,
+    invalid_surface = true,
+    facility_options_unavailable = true,
+    facility_mode_unavailable = true,
+    farm_options_unavailable = true,
+    farm_crop_unavailable = true,
+    use_build_button = true,
+}
+
+local BUILD_GEOMETRY_CODES = {
+    need_indoor = true,
+    need_foundation = true,
+    need_wall = true,
+    need_ceil = true,
+    need_resource_node = true,
+    too_steep = true,
+    not_grounded = true,
+    floating = true,
+    lack_support = true,
+    not_connected = true,
+    invalid_surface = true,
+    exceed_max_z = true,
+    under_ocean = true,
+    limit_volume = true,
+    in_dungeon = true,
+    raid_pvp = true,
+    raid_area = true,
+    raid_area_limit = true,
+    near_other_camp = true,
+    other_guild_camp = true,
+}
+
+local function pickLocalizedText(en, zhVal, enVal)
+    if en then
+        if type(enVal) == "string" and enVal ~= "" then return enVal end
+        if type(zhVal) == "string" and zhVal ~= "" then return zhVal end
+    else
+        if type(zhVal) == "string" and zhVal ~= "" then return zhVal end
+        if type(enVal) == "string" and enVal ~= "" then return enVal end
+    end
+    return nil
+end
+
+local function pickLocalizedSteps(en, zhSteps, enSteps)
+    local primary = en and enSteps or zhSteps
+    local secondary = en and zhSteps or enSteps
+    local chosen = (type(primary) == "table" and #primary > 0) and primary
+        or ((type(secondary) == "table" and #secondary > 0) and secondary or nil)
+    if not chosen then return nil end
+    local out = {}
+    for i = 1, math.min(4, #chosen) do
+        if type(chosen[i]) == "string" and chosen[i] ~= "" then
+            out[#out + 1] = chosen[i]
+        end
+    end
+    return #out > 0 and out or nil
+end
+
+local function inferBuildAlertSeverity(alert)
+    local sev = type(alert) == "table" and alert.severity or nil
+    if sev == "warn" or sev == "warning" then return "warn" end
+    if sev == "error" or sev == "danger" then return "error" end
+    local code = type(alert) == "table" and alert.code or nil
+    if type(code) == "string" and BUILD_WARN_CODES[code] then
+        return "warn"
+    end
+    return "error"
+end
+
+local function buildAlertTrace(alert, en, targetLabel, campStr, rawMsg)
+    local code = type(alert.code) == "string" and alert.code or ""
+    local isFacility = (alert.kind == "facility")
+    local statusText = (type(rawMsg) == "string" and rawMsg ~= "") and rawMsg
+        or (code ~= "" and code or (en and "Action failed" or "操作失败"))
+
+    local orderSummary = pickLocalizedText(en, alert.orderSummary, alert.orderSummaryEn)
+    if not orderSummary then
+        if isFacility then
+            orderSummary = (en and "Facility: %s | Camp: %s | Status: %s"
+                or "涉及设施：%s ｜ 目标据点：%s ｜ 当前状态：%s"):format(targetLabel, campStr, statusText)
+        else
+            orderSummary = (en and "Structure: %s | Camp: %s | Status: %s"
+                or "建造目标：%s ｜ 目标据点：%s ｜ 当前状态：%s"):format(targetLabel, campStr, statusText)
+        end
+    end
+
+    local customCause = pickLocalizedText(en, alert.cause, alert.causeEn)
+    local customSteps = pickLocalizedSteps(en, alert.steps, alert.stepsEn)
+    if customCause and customSteps then
+        return orderSummary, customCause, customSteps, customSteps[1]
+    end
+
+    local hasExtraMsg = (type(rawMsg) == "string" and rawMsg ~= "" and rawMsg ~= code)
+    local suffixZh = hasExtraMsg and ("（" .. rawMsg .. "）") or ""
+    local suffixEn = hasExtraMsg and (" (" .. rawMsg .. ")") or ""
+
+    local fallbackCause, fallbackSteps
+    if code == "not_enough_materials" then
+        fallbackCause = en
+            and ("Insufficient available materials at %s to construct %s" .. suffixEn .. "."):format(campStr, targetLabel)
+            or ("目标据点「%s」可用材料不足，无法建造「%s」" .. suffixZh .. "。"):format(campStr, targetLabel)
+        fallbackSteps = en and {
+            "If missing materials are craftable, click 'Queue Missing Materials' in the top bar to auto-produce them.",
+            "Auto Build can transfer missing items from accessible base chests when sharing is on.",
+            "Once materials are ready, click 'Auto Build' or 'Place' again.",
+        } or {
+            "若缺少可制造材料，点击上方「缺料 · 一键补产」将缺口加入生产队列。",
+            "开启资源互通后，一键建造可从其他据点有权限的箱子调入缺少的材料。",
+            "材料备齐后，点击「一键自动建造」或「手动摆放」。",
+        }
+    elseif code == "staging_stopped" or code == "staging_partial" or code == "staging_changed" or code == "stock_held" then
+        fallbackCause = statusText
+        fallbackSteps = en and {
+            "Check free chest slots at the target and protected stock at the source.",
+            "Verify any pending transfer. Items already moved remain at the destination.",
+            "Refresh status and click Auto Build again when ready.",
+        } or {
+            "检查目标据点的箱子空位，以及来源据点的库存保底和预留。",
+            "如有待核验的调拨，先核对两端库存。已调入的材料会留在目标据点。",
+            "重新核对状态，确认无误后再点击一键建造。",
+        }
+    elseif code == "no_open_space" or code == "overlap" or code == "intersect" then
+        fallbackCause = en
+            and ("No clear open ground was found inside %s to place %s" .. suffixEn .. "."):format(campStr, targetLabel)
+            or ("据点「%s」内未找到足够的平坦空地放置「%s」" .. suffixZh .. "。"):format(campStr, targetLabel)
+        fallbackSteps = en and {
+            "Clear nearby obstacles or open up a larger flat area inside the base.",
+            "Click 'Place' in the top bar to position the structure manually with the vanilla preview.",
+            "Or switch the target camp to another base with more open space and retry.",
+        } or {
+            "清理据点内多余杂物或预留更大的平坦空地。",
+            "点击上方「手动摆放」，使用原版建造预览亲自选定精确落点。",
+            "或切换上方目标据点至空间更充裕的据点后重试。",
+        }
+    elseif code == "terrain_unloaded" or code == "camp_unavailable" or code == "camp_not_found" then
+        fallbackCause = en
+            and ("The target base (%s) terrain is currently unloaded or inaccessible, so placement cannot be safely validated" .. suffixEn .. "."):format(campStr)
+            or ("目标据点「%s」地形当前未加载或不可访问，服务端无法安全校验地面与碰撞" .. suffixZh .. "。"):format(campStr)
+        fallbackSteps = en and {
+            ("Fast-travel or move near %s so its terrain and base structures finish loading."):format(campStr),
+            "Once loaded, click 'Auto Build' or 'Place' again.",
+        } or {
+            ("先传送或移动至据点「%s」附近，待地形与据点实体加载完成。"):format(campStr),
+            "加载完成后重新点击「自动建造」或「手动摆放」。",
+        }
+    elseif code == "exceed_max_in_camp" or code == "exceed_max_in_camp_expedition"
+        or code == "building_limit" or code == "exceed_player_limit"
+        or code == "camp_limit" or code == "world_camp_limit" then
+        fallbackCause = en
+            and ("%s has reached the vanilla building limit for %s" .. suffixEn .. "."):format(campStr, targetLabel)
+            or ("据点「%s」已达到「%s」或建筑总数的原版建造上限" .. suffixZh .. "。"):format(campStr, targetLabel)
+        fallbackSteps = en and {
+            "Dismantle an unused structure of the same type (or free up camp building slots).",
+            "Or switch the target camp to another guild base that still has remaining capacity.",
+        } or {
+            "先拆除据点内不再使用的同类建筑或多余建筑释放配额。",
+            "或切换上方目标据点，在尚未达上限的其他据点中建造。",
+        }
+    elseif code == "locked" or code == "technology" then
+        fallbackCause = en
+            and ("Structure %s is still locked in the Technology tree and cannot be built yet."):format(targetLabel)
+            or ("建筑「%s」尚未在科技树中解锁，当前无法建造或摆放。"):format(targetLabel)
+        fallbackSteps = en and {
+            ("Open the Technology tree (T) and unlock %s."):format(targetLabel),
+            "Re-open the F10 panel or click 'Refresh status' to refresh unlocked buildings.",
+        } or {
+            ("打开原版科技树（T）消耗科技点解锁「%s」。"):format(targetLabel),
+            "解锁后重新打开 F10 面板或点击下方「重新核对状态」刷新状态。",
+        }
+    elseif code == "no_blueprint" then
+        fallbackCause = en
+            and ("Building %s requires its blueprint item, which was not found in inventory."):format(targetLabel)
+            or ("建造「%s」需要对应设计图，但当前未检测到所需设计图。"):format(targetLabel)
+        fallbackSteps = en and {
+            ("Obtain the blueprint for %s and place it in your player inventory."):format(targetLabel),
+            "Retry 'Auto Build' or 'Place' once the blueprint is available.",
+        } or {
+            ("获取对应的「%s」设计图并放入角色背包。"):format(targetLabel),
+            "备齐设计图后重新点击「自动建造」或「手动摆放」。",
+        }
+    elseif code == "storage_unconfirmed" or code == "snapshot_incomplete"
+        or code == "journal_unavailable" or code == "before_request_rejected" then
+        fallbackCause = en
+            and ("Base storage or build journal state could not be verified" .. suffixEn .. "; the build request was aborted to protect your materials.")
+            or ("据点仓库或施工日志状态尚未完成核验" .. suffixZh .. "，为防止误扣材料或重复下单，系统已中止本次建造请求。")
+        fallbackSteps = en and {
+            "Wait a few seconds for base inventory sync to complete, or visit the base to verify chests.",
+            "Click 'Refresh status' below to refresh the snapshot, then retry building.",
+        } or {
+            "等待数秒让据点库存同步完成，或前往目标据点确认箱子状态正常。",
+            "点击下方「重新核对状态」刷新快照后再重新点击建造。",
+        }
+    elseif code == "stock_held" or code == "pending_reservation" or code == "pending_build" or code == "pending" or code == "submitted" then
+        fallbackCause = en
+            and ("An unconfirmed build or stock hold is currently active" .. suffixEn .. "; new build orders wait until confirmation completes.")
+            or ("当前存在尚未确认的建造或库存预留" .. suffixZh .. "，在确认完成前暂不可提交新的建造请求。")
+        fallbackSteps = en and {
+            "Inspect the base build site and chests to verify whether the previous build started.",
+            "If the pending build appears in Alerts, verify and clear the hold before ordering again.",
+        } or {
+            "检查据点现场工地与仓库材料是否已实际扣除或生成。",
+            "若右下角显示待核验建造，核验并确认解除锁定后再继续建造。",
+        }
+    elseif code == "authority" or code == "not_authority" or code == "no_guild_permission" then
+        fallbackCause = en
+            and ("This client lacks server/host authority or guild build permission required for automated construction" .. suffixEn .. ".")
+            or ("当前客户端没有服务端/房主权威权限或缺少公会建造权限，原版拒绝执行自动建造" .. suffixZh .. "。")
+        fallbackSteps = en and {
+            "Auto-build requires host/server authority; on multiplayer clients, click 'Place' for vanilla synced placement.",
+            "Verify your character belongs to the guild with base construction permissions.",
+        } or {
+            "单人存档或主机端可直接使用自动建造；联机客户端请改用「手动摆放」由原版同步。",
+            "确认角色已加入对应公会并具备据点建造权限。",
+        }
+    elseif code == "rpc_error" or code == "not_ready" or code == "missing_class"
+        or code == "unknown_build_id" or code == "player_cannot_spawn" or code == "build_module_unavailable" then
+        fallbackCause = en
+            and ("The native build interface did not succeed for %s" .. suffixEn .. "; this structure may require vanilla manual placement."):format(targetLabel)
+            or ("原版建造接口调用未成功（%s）" .. suffixZh .. "，该建筑可能需要手动摆放或当前状态受限。"):format(targetLabel)
+        fallbackSteps = en and {
+            "Click 'Place' in the top bar to place this structure with the vanilla placement preview.",
+            "If this is a MOD structure, verify the MOD is loaded and the base is accessible.",
+        } or {
+            "点击上方「手动摆放」尝试使用原版建造预览放置该建筑。",
+            "若为 MOD 建筑，确认该 MOD 已正确加载且当前据点状态正常。",
+        }
+    elseif BUILD_GEOMETRY_CODES[code] then
+        fallbackCause = en
+            and ("The auto-selected spot does not meet vanilla placement rules for %s" .. suffixEn .. "."):format(targetLabel)
+            or ("自动选点不满足「%s」的原版建造环境约束" .. suffixZh .. "，无法直接落点。"):format(targetLabel)
+        fallbackSteps = en and {
+            "Click 'Place' above to position the structure manually on a valid spot (e.g. foundation, indoors, wall, or resource node).",
+            "If inside a restricted or raid area, move to a valid base area before building.",
+        } or {
+            "点击上方「手动摆放」，在满足条件的位置（如地基、室内、墙面或资源点）手动放置。",
+            "若位于禁建区或突袭区域，请先移至合法据点范围内再建造。",
+        }
+    elseif isFacility or code:find("^facility_") or code:find("^farm_") then
+        fallbackCause = en
+            and ("Facility action for %s did not complete" .. suffixEn .. "."):format(targetLabel)
+            or ("设施「%s」模式/作物切换未生效" .. suffixZh .. "。"):format(targetLabel)
+        fallbackSteps = en and {
+            "Confirm the facility is in a loaded base and has not been dismantled or occupied.",
+            "Click 'Refresh status' below to refresh facility state, then try switching again.",
+        } or {
+            "确认该设施位于当前已加载据点内且未被拆除或占用。",
+            "点击下方「重新核对状态」刷新据点设施状态后再尝试切换。",
+        }
+    else
+        fallbackCause = en
+            and ("Build / facility action for %s did not complete: %s."):format(targetLabel, statusText)
+            or ("「%s」的建造/设施操作未完成：%s。"):format(targetLabel, statusText)
+        fallbackSteps = en and {
+            "Check base materials, open build space, and technology unlock status.",
+            "Try 'Place' manually or click 'Refresh status' below to refresh state.",
+        } or {
+            "检查据点材料库存、可建造空间与科技解锁状态。",
+            "可改用「手动摆放」或点击下方「重新核对状态」刷新状态后重试。",
+        }
+    end
+
+    local finalCause = customCause or fallbackCause
+    local finalSteps = customSteps or fallbackSteps
+    return orderSummary, finalCause, finalSteps, finalSteps and finalSteps[1] or nil
 end
 
 function M.buildGoalExceptions(deps, arg1, arg2, arg3, arg4)
@@ -1668,11 +2077,16 @@ function M.buildGoalExceptions(deps, arg1, arg2, arg3, arg4)
             entry.itemId = trace.itemId
             entry.campId = trace.campId
             entry.goalId = trace.goalId
+            if trace.buildId ~= nil then entry.buildId = trace.buildId end
+            if trace.isBuildAlert == true then entry.isBuildAlert = true end
+            if trace.expeditionIssue then entry.expeditionIssue = trace.expeditionIssue end
         end
         bucket[#bucket + 1] = entry
+        return entry
     end
 
-    if blockedVal then
+    -- The pending building has its own review control in this same card.
+    if blockedVal and (not deps.pendingBuildBlock or next(deliveries) ~= nil) then
         local manualCount, firstManualItem = 0, nil
         for key, rec in pairs(deliveries) do
             if type(rec) == "table" and ((key == false and (rec.manual or rec.kind == "T"))
@@ -1696,6 +2110,69 @@ function M.buildGoalExceptions(deps, arg1, arg2, arg3, arg4)
             blockedVal, hasManual, "error", {
                 orderSummary = summary, cause = cause, steps = steps, suggestion = suggestion,
                 itemId = firstManualItem,
+            })
+    end
+
+    local buildAlert = (type(ui) == "table" and type(ui.lastBuildAlert) == "table" and next(ui.lastBuildAlert) ~= nil and ui.lastBuildAlert)
+        or (type(deps.buildAlert) == "table" and next(deps.buildAlert) ~= nil and deps.buildAlert)
+        or nil
+    local buildAlertEntry = nil
+    if buildAlert then
+        local isFacility = (buildAlert.kind == "facility")
+        local alertCode = (type(buildAlert.code) == "string" and buildAlert.code ~= "")
+            and buildAlert.code
+            or (isFacility and "facility_error" or "build_error")
+        local targetLabel = (type(buildAlert.buildLabel) == "string" and buildAlert.buildLabel ~= "")
+            and buildAlert.buildLabel
+            or ((type(buildAlert.buildId) == "string" and buildAlert.buildId ~= "") and buildAlert.buildId
+                or (isFacility and (en and "Facility" or "设施") or (en and "Build" or "建造")))
+        local hasCamp = (type(buildAlert.campId) == "string" and buildAlert.campId ~= "" and buildAlert.campId ~= "*")
+        local campStr = hasCamp and resolveSafeCampLabel(localDeps, snap, buildAlert.campId, en)
+            or (en and "Current base" or "当前据点")
+        local rawMsg = pickLocalizedText(en, buildAlert.message, buildAlert.messageEn)
+            or pickLocalizedText(en, buildAlert.detail, buildAlert.detailEn)
+            or alertCode
+        local detail = pickLocalizedText(en, buildAlert.detail, buildAlert.detailEn) or rawMsg
+        if hasCamp and campStr ~= "" and not detail:find(campStr, 1, true) then
+            detail = detail .. " (" .. campStr .. ")"
+        end
+        local sev = inferBuildAlertSeverity(buildAlert)
+        local summary, cause, steps, suggestion = buildAlertTrace(buildAlert, en, targetLabel, campStr, rawMsg)
+        local excKey = (isFacility and "facility:" or "build:") .. alertCode .. ":" .. tostring(buildAlert.buildId or "")
+        local title = M.alertCategoryPrefix(localDeps, isFacility and "facility" or "build", en) .. targetLabel
+        buildAlertEntry = addExc(excKey, nil, nil, title, detail, false, sev, {
+            orderSummary = summary,
+            cause = cause,
+            steps = steps,
+            suggestion = suggestion,
+            campId = buildAlert.campId,
+            buildId = buildAlert.buildId,
+            isBuildAlert = true,
+        })
+    end
+
+    local issue = deps.expeditionIssue
+    if issue then
+        local base = resolveSafeCampLabel(localDeps, snap, issue.camp, en)
+        local team = issue.reason == "team_refused"
+        local cause = en and (team and "The available Pals or their strength did not meet the selected mission's requirements."
+            or "The game has not confirmed this expedition. Check the destination and the station.")
+            or issue.message
+        local first = en and "Check the selected destination, available Pals and team strength at the station."
+            or "请在这座远征所核对目的地、可用帕鲁和队伍战力。"
+        local second = en and "Refresh the status, then use Run Expedition to try again."
+            or "重新核对状态后，可点「立即派远征」再试。"
+        if issue.other then
+            second = (en and "You can send this station to %s instead. Other stations will not be changed."
+                or "也可以改派这座远征所前往战力要求较低的「%s」。其他队伍保持不变。"):format(issue.otherLabel or issue.other)
+        end
+        addExc("expedition:" .. issue.station, nil, nil,
+            en and "Expedition" or "远征 · 未出发",
+            (team and (en and "Team requirements unmet" or "队伍未满足远征要求") or (en and "Check destination" or "请核对目的地"))
+                .. " · " .. base, false, "warn", {
+                expeditionIssue=issue, campId=issue.camp,
+                orderSummary=(en and "Expedition station · " or "远征所 · ") .. base,
+                cause=cause, steps={first,second}, suggestion=second,
             })
     end
 
@@ -1822,6 +2299,28 @@ function M.buildGoalExceptions(deps, arg1, arg2, arg3, arg4)
     for _, e in ipairs(warnList) do
         if #exceptions >= 4 then break end
         exceptions[#exceptions + 1] = e
+    end
+    if buildAlertEntry then
+        local visibleCap = needsReview and 3 or 4
+        local inVisible = false
+        local existingIdx = nil
+        for i = 1, #exceptions do
+            if exceptions[i] == buildAlertEntry then
+                existingIdx = i
+                if i <= visibleCap then inVisible = true end
+                break
+            end
+        end
+        if not inVisible then
+            if existingIdx then
+                table.remove(exceptions, existingIdx)
+            end
+            local insertAt = math.min(visibleCap, #exceptions + 1)
+            table.insert(exceptions, insertAt, buildAlertEntry)
+            while #exceptions > 4 do
+                table.remove(exceptions)
+            end
+        end
     end
     return exceptions, needsReview
 end

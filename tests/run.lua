@@ -6492,6 +6492,7 @@ test("Goal Console UI overhaul: top bar, Row 1 qty label, Row 2 deduplication, b
         local function inspectLayout(payload)
             panel.show(ctx, payload)
             local labels, interactives, actions, texts = {}, {}, {}, {}
+            local facilityActions = {}
             local row1Controls = {}
             local qtySlot, targetSlot = nil, nil
             for _, s in ipairs(h.activeWidgets()) do
@@ -6527,6 +6528,9 @@ test("Goal Console UI overhaul: top bar, Row 1 qty label, Row 2 deduplication, b
                         w._pressed = false
                         if hit and hit.action then
                             actions[hit.action] = (actions[hit.action] or 0) + 1
+                            if hit.action == "cycleFarmCrop" or hit.action == "cycleFacilityMode" then
+                                facilityActions[hit.id] = hit.action
+                            end
                         end
                     end
                 end
@@ -6539,6 +6543,7 @@ test("Goal Console UI overhaul: top bar, Row 1 qty label, Row 2 deduplication, b
             end
             return {
                 labels = labels, interactives = interactives, actions = actions, texts = texts,
+                facilityActions = facilityActions,
                 qtySlot = qtySlot, targetSlot = targetSlot,
             }
         end
@@ -6672,6 +6677,216 @@ test("Goal Console UI overhaul: top bar, Row 1 qty label, Row 2 deduplication, b
         end
         equal(row2OffPagePicked, 1)
 
+        -- Facility controls use the same seven-row pages, outside the goal summary.
+        local mode = {
+            id = "configurable", kind = "multi_product", camp = "c1", masterId = "Mill",
+            productItem = "Ore", currentProductId = "mode2",
+            availableModes = {
+                { productId = "mode1", itemId = "Ore", label = "Ore A" },
+                { productId = "mode2", itemId = "Ore", label = "Ore B" },
+                { productId = "mode3", itemId = "Stone", label = "Stone" },
+            },
+        }
+        local farm = {
+            id = "farm", kind = "farm", camp = "c1", masterId = "Garden",
+            availableCrops = { { cropId = "a", itemId = "Berry" }, { cropId = "b", itemId = "Wheat" } },
+        }
+        snap.gatherers = {
+            { id = "single", kind = "farm", availableCrops = { { cropId = "a" } } },
+            { id = "bad", kind = "multi_product", availableModes = { {}, { productId = "p" }, { productId = "p" } } },
+        }
+        local function renderFacilities(rows, page)
+            local lookups = 0
+            local view = dashboard.goalConsole(snap, rows, {
+                lang = lang, page = page, facilityLabel = function(id)
+                    lookups = lookups + 1
+                    return "Label " .. id
+                end,
+            })
+            equal(view.summary.total, #rows)
+            return inspectLayout({ lang = lang, content = view }), view, lookups
+        end
+        local empty, v = renderFacilities({}, 1)
+        equal(#v.rows, 0)
+        equal(countExactText(empty.texts, i18n.t(lang, "goal_empty")), 1)
+        snap.gatherers[3], snap.gatherers[4] = mode, farm
+        local mixed = { table.unpack(goalRows) }
+        mixed[5] = { isBuildSite = true, siteId = "site1", state = "running" }
+        mixed[6] = { isBuildSite = true, siteId = "site2", state = "running" }
+        local first, pageOne, n = renderFacilities(mixed, 1)
+        equal(pageOne.summary.facilities, 2)
+        equal(pageOne.pages, 2)
+        equal(n, 1)
+        equal(first.actions.goalRemove, 4)
+        equal(first.actions.cancelBuildSite, 2)
+        equal(first.actions.nextPage, 1)
+        equal(first.facilityActions.configurable, "cycleFacilityMode")
+        equal(first.actions.cycleFarmCrop, nil)
+        equal(countExactText(first.texts, "Label Mill"), 1)
+        equal(countExactText(first.texts, i18n.t(lang, "build_facility_current_fmt"):format("Ore B")), 1)
+        equal(countExactText(first.texts, i18n.t(lang, "build_facility_next_fmt"):format("Stone")), 1)
+        local second = renderFacilities(mixed, 2)
+        equal(second.facilityActions.farm, "cycleFarmCrop")
+        equal(second.actions.goalRemove, nil)
+        equal(second.actions.goalToggle, nil)
+        equal(second.actions.cycleFacilityMode, nil)
+        equal(countExactText(second.texts, i18n.t(lang, "build_facility_next_fmt"):format("Berry")), 1)
+        farm.pendingSwitch = "Wheat"
+        local pending = renderFacilities({}, 2)
+        equal(pending.actions.cycleFarmCrop, nil)
+        equal(pending.facilityActions.configurable, "cycleFacilityMode")
+        equal(countExactText(pending.texts, i18n.t(lang, "goal_empty")), 1)
+        equal(countExactText(pending.texts, i18n.t(lang, "build_facility_pending")), 1)
+        equal(countExactText(pending.texts, i18n.t(lang, "build_facility_requested_fmt"):format("Wheat")), 1)
+        h.resetCounts()
+        renderFacilities({}, 1)
+        equal(h.counts.clearChildren, 0)
+        equal(h.counts.staticConstruct, 0)
+        local search
+        for _, slot in ipairs(pending.interactives) do
+            if slot.x == 48 and slot._widget._cls:find("EditableTextBox", 1, true) then search = slot._widget end
+        end
+        equal(search._hint, lang == "en-US" and "Search items or buildings" or "搜物品或建筑")
+        search:SetKeyboardFocus()
+        search:SetText(FText("正在选词"))
+        for i = 1, 49 do
+            snap.gatherers[i] = { id = "mill" .. i, kind = mode.kind, camp = mode.camp,
+                masterId = mode.masterId, availableModes = mode.availableModes }
+        end
+        for page = 1, 7 do
+            local grid, data, lookups = renderFacilities({}, page)
+            equal(data.pages, 7)
+            equal(lookups, 7)
+            equal(grid.actions.cycleFacilityMode, 7)
+            for i = data.first, data.last do equal(grid.facilityActions["mill" .. i], "cycleFacilityMode") end
+            equal(search._text, "正在选词")
+            equal(search:HasKeyboardFocus(), true)
+        end
+        snap.baseAvailability = { c1 = "unloaded_or_inaccessible" }
+        local unloaded = renderFacilities({}, 7)
+        equal(next(unloaded.facilityActions), nil)
+        snap.baseAvailability = nil
+        snap.incomplete = true
+        local syncing = renderFacilities({}, 1)
+        equal(next(syncing.facilityActions), nil)
+        panel.close(ctx)
+    end
+end)
+
+test("Multiplayer F10 separates one-time orders, transfers and two-step unlock without exposing host controls", function()
+    for _, lang in ipairs({ "zh-CN", "en-US" }) do
+        local en = lang == "en-US"
+        local h = newPanelHarness()
+        local panel, pawn = h.panel, h.makePawn("GuestPawn")
+        local ctx = { pc = h.makePC("GuestPC", pawn, false), pawn = pawn, currentCamp = "c1" }
+        local snap = { gatherers = {} }
+        for i = 1, 7 do
+            snap.gatherers[i] = { id = "mill" .. i, kind = "multi_product", camp = "c1",
+                availableModes = { { productId = "a" }, { productId = "b" } } }
+        end
+        local rows = { { id = "goal", target = 9 }, { isBuildSite = true, siteId = "site" } }
+        local state = {
+            lang = lang, serverGuest = true, candPages = 2, itemId = "Ore", selectedStock = 8,
+            targetDraft = "10", targetError = "Stale host input", guestCanOrder = true,
+            candidates = { { id = "Ore", stock = 8 }, { id = "build:Mill", kind = "build", unlocked = true } },
+            selectedBuildCanQueueMissing = true, stageBeforePlacement = true, expeditionActionKind = "start",
+            pendingBuild = {}, needsReview = true, reviewModal = {}, inspectorOpen = true, inspector = {},
+            exceptionDetail = {}, exceptions = { { canReview = true } }, externalDemandCount = 1,
+            buildFeedback = "Guest feedback", buildFeedbackTone = "warn",
+        }
+        local allowed = { close=true, toggleLanguage=true, goalCycleCamp=true, manualRefresh=true,
+            goalSearchItem=true, goalCycleSearchScope=true, goalPickItem=true, goalCandPrev=true,
+            goalCandNext=true, prevPage=true, nextPage=true }
+        local function render(expected, label)
+            local content = dashboard.goalConsole(snap, rows, state)
+            content.guestCanOrder = state.guestCanOrder
+            content.guestPending, content.guestConfirm = state.guestPending, state.guestConfirm
+            panel.show(ctx, { lang = lang, content = content })
+            local actions, captions, controls = {}, {}, {}
+            local search, target, notice, feedback
+            for _, s in ipairs(h.activeWidgets()) do
+                local w = s._widget
+                if w._cls:find("Button", 1, true) or w._cls:find("EditableTextBox", 1, true) then
+                    for _, o in ipairs(controls) do
+                        assert(s.x >= o.x + o.w or o.x >= s.x + s.w or s.y >= o.y + o.h or o.y >= s.y + s.h,
+                            "overlapping guest controls")
+                    end
+                    controls[#controls + 1] = s
+                end
+                if w._cls:find("Button", 1, true) then
+                    w._pressed = true
+                    local hit = assert(panel.hitTest(ctx))
+                    w._pressed = false
+                    assert(allowed[hit.action] or hit.action == expected, "unexpected guest action " .. tostring(hit.action))
+                    if hit.action == "guestAcknowledge" then assert(s.x >= 1092 and s.y >= 620) end
+                    actions[hit.action] = hit
+                elseif w._cls:find("EditableTextBox", 1, true) then
+                    if s.x == 48 then search = w else assert(not target); target = w end
+                elseif w._text == "Guest feedback" then
+                    assert(s.x >= 1092 and s.y >= 620 and not feedback)
+                    feedback = true
+                elseif w._text:find(en and "Synced stock only" or "仅已同步库存", 1, true) then
+                    notice = true
+                else
+                    captions[w._text] = true
+                end
+            end
+            for action in pairs(allowed) do assert(actions[action], action) end
+            assert(search and notice and (feedback or not state.buildFeedback))
+            assert(not captions["Stale host input"])
+            equal(target ~= nil, state.selectedKind ~= "build")
+            if expected then assert(actions[expected], expected) end
+            if label then assert(captions[label], label) end
+            return search, actions, target
+        end
+        local submit = en and "Submit to server" or "提交到服务器"
+        local unlock = en and "I've checked · Unlock" or "我已核对 · 解除锁定"
+        local search, global, target = render("guestOrder", submit)
+        equal(global.guestOrder.itemId, "Ore")
+        equal(global.guestOrder.campId, "*")
+        equal(global.guestOrder.currentCamp, "c1")
+        equal(panel.readTargetText(ctx), "10")
+        assert(panel.focusTarget(ctx))
+        target:SetText(FText("23"))
+        state.campId = "c1"
+        local _, here = render("guestOrder", submit)
+        equal(here.guestOrder.campId, "c1")
+        equal(panel.focusedInput(ctx), "target")
+        equal(panel.readTargetText(ctx), "23")
+        state.guestCanOrder = false
+        render()
+        state.campId = "c2"
+        local _, remote = render("guestTransfer", en and "Transfer to current base" or "调入当前据点")
+        equal(remote.guestTransfer.itemId, "Ore")
+        equal(remote.guestTransfer.campId, "c2")
+        equal(remote.guestTransfer.currentCamp, "c1")
+        equal(panel.readTargetText(ctx), "23")
+        state.guestPending = true
+        local _, pending = render("guestAcknowledge", unlock)
+        equal(pending.guestAcknowledge.confirm, false)
+        state.campId, state.guestCanOrder = "*", true
+        render("guestAcknowledge", unlock)
+        state.itemId, ctx.currentCamp, state.guestConfirm, state.buildFeedback = nil, nil, true, nil
+        local _, confirm = render("guestAcknowledge", en and "Confirm unlock without resending" or "确认解锁，不重发")
+        equal(confirm.guestAcknowledge.confirm, true)
+        state.guestPending, state.guestConfirm, state.buildFeedback = false, false, "Guest feedback"
+        state.itemId = "Ore"
+        render() -- no current base
+        ctx.currentCamp, state.itemId = "c1", nil
+        render() -- no selection
+        search:SetKeyboardFocus()
+        search:SetText(FText("正在选词"))
+        state.page, state.candPage = 2, 2
+        state.itemId, state.selectedKind, state.selectedBuildId = "build:Mill", "build", "Mill"
+        render() -- missing unlock evidence
+        state.selectedBuildUnlocked = false
+        render()
+        state.selectedBuildUnlocked, allowed.manualBuild = true, true
+        local sameSearch, actions = render()
+        equal(actions.manualBuild.buildId, "Mill")
+        equal(sameSearch, search)
+        equal(search._text, "正在选词")
+        equal(search:HasKeyboardFocus(), true)
         panel.close(ctx)
     end
 end)
@@ -6920,6 +7135,7 @@ test("Streamlined config: legacy config-*.tsv backwards-compatibility, lean writ
             goalHysteresisPct = true,
             palAutoDispatch = true,
             remoteDispatch = true,
+            sharedBaseStorage = true,
             experimentalRemoteDispatch = true,
             experimentalPalAutoAssign = true,
             experimentalAutoExpedition = true,
@@ -7315,10 +7531,13 @@ test("Single-screen Goal Console header exposes ONLY toggleLanguage & close (ZER
 
         equal(headerActions.toggleLanguage, 1)
         equal(headerActions.close, 1)
+        equal(headerActions.openBuildModal, nil)
+        equal(headerActions.toggleInspector, nil)
         for k in pairs(headerActions) do
             assert(k == "toggleLanguage" or k == "close",
                 ("header:%s unexpected button action: %s"):format(lang, k))
         end
+        equal(allActions.toggleInspector, nil)
         equal(allActions.enterAdvanced, nil)
         equal(allActions.enterConsole, nil)
         equal(allActions.manualRefresh, nil)
@@ -15470,6 +15689,38 @@ test("P2.1 Main harness: order completion, single-episode stall, decline telemet
     if not ok then error(err, 0) end
 end)
 
+test("One recipe index shared by forecasts and dispatch only within the prepared snapshot", function()
+    local snap, scans = chain(), 0
+    local goals = { { id = "b:Ingot", campId = "b", itemId = ingot, target = 6 } }
+    local oven = snap.stations[1]
+    setmetatable(oven.recipes, { __pairs = function(t)
+        scans = scans + 1
+        return next, t, nil
+    end })
+    snap.stock[ore], snap.campById.b.stock[ore] = 2, 2
+    planner.prepareRecipeIndex(snap)
+    equal(planner.collectMissingMaterials(snap, goals)[ore], 2)
+    equal(planner.simulateGoal(snap, goals[1]).craftableNow, 3)
+    local action = assert(planner.nextForGoals(snap, goals))
+    equal(action.station, oven)
+    equal(action.batches, 1)
+    snap.stock[ore], snap.campById.b.stock[ore] = 4, 4
+    planner.prepareRecipeIndex(snap)
+    equal(planner.collectMissingMaterials(snap, goals)[ore], nil)
+    equal(planner.simulateGoal(snap, goals[1]).craftableNow, 6)
+    equal(planner.nextForGoals(snap, goals).batches, 2)
+    equal(scans, 1)
+
+    snap.recipesByOutput = nil
+    planner.prepareRecipeIndex(snap)
+    equal(scans, 2)
+    local fresh = chain()
+    fresh.stock[ore], fresh.campById.b.stock[ore] = 4, 4
+    planner.prepareRecipeIndex(fresh)
+    equal(planner.nextForGoals(fresh, goals).station, fresh.stations[1])
+    equal(fresh.recipesByOutput[ingot][1].station, fresh.stations[1])
+end)
+
 test("P2.2 planner.simulateGoal: strict zero-mutation deep-equality, cycle/budget termination, multi-hop transfers, surplus crediting, confidence levels & in-flight pending ETA", function()
     -- 1. Multi-camp 3-camp chain (C has Ore -> B smelts Ingot x3 -> A crafts Product x2) + strict zero-mutation check
     local function mkChainSnap()
@@ -15669,7 +15920,12 @@ test("P2.2 dashboard.formatEtaHint (zh-CN & en-US) & Main harness draw(): visibl
     local origSim = planner.simulateGoal
     local simCallsInDraw = 0
     local simGoalItems = {}
+    local firstPreviewIndex, sharedPreviewIndex = nil, true
     planner.simulateGoal = function(snap, g, o)
+        if snap.displayOnly then
+            firstPreviewIndex = firstPreviewIndex or snap.recipesByOutput
+            sharedPreviewIndex = sharedPreviewIndex and firstPreviewIndex ~= nil and firstPreviewIndex == snap.recipesByOutput
+        end
         simCallsInDraw = simCallsInDraw + 1
         simGoalItems[#simGoalItems + 1] = g and (g.itemId or g.item) or "?"
         return origSim(snap, g, o)
@@ -15747,6 +16003,8 @@ test("P2.2 dashboard.formatEtaHint (zh-CN & en-US) & Main harness draw(): visibl
         h.pressKey("F10")
         h.runAllDelays()
         equal(h.panel.isOpen(), true)
+        assert(simCallsInDraw > 1 and firstPreviewIndex and sharedPreviewIndex,
+            "first preview must share one recipe index across visible rows")
 
         -- Reset counter & trigger a single steady draw via page/mode toggle or click
         simCallsInDraw = 0

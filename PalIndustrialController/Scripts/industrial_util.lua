@@ -275,6 +275,49 @@ function M.awaitingEntryStationId(entry)
     return nil
 end
 
+local function extractAwaitingStationId(entry)
+    local stId = M.awaitingEntryStationId(entry)
+    if stId then return stId end
+    if type(entry) == "table" then
+        local alt = entry.station or entry.first
+        if type(alt) == "string" and alt ~= "" then return alt end
+    end
+    return nil
+end
+
+function M.awaitingEntryForStation(snapshot, stationId)
+    if type(snapshot) ~= "table" or type(stationId) ~= "string" or stationId == "" then return nil end
+    if type(snapshot.awaitingStations) == "table" then
+        local entry = snapshot.awaitingStations[stationId]
+        if entry then return entry end
+    end
+    if type(snapshot.awaitingByCamp) == "table" then
+        for campId, cm in pairs(snapshot.awaitingByCamp) do
+            if type(cm) == "table" then
+                for itemId, val in pairs(cm) do
+                    if extractAwaitingStationId(val) == stationId then
+                        return type(val) == "table" and val or { stationId = stationId, camp = campId, item = itemId }
+                    end
+                end
+            end
+        end
+    end
+    if type(snapshot.awaiting) == "table" then
+        for itemId, val in pairs(snapshot.awaiting) do
+            if extractAwaitingStationId(val) == stationId then
+                local campId = (snapshot.awaitingCampByItem and snapshot.awaitingCampByItem[itemId])
+                    or (snapshot.stationIds and snapshot.stationIds[stationId] and snapshot.stationIds[stationId].camp)
+                return type(val) == "table" and val or { stationId = stationId, camp = campId, item = itemId }
+            end
+        end
+    end
+    return nil
+end
+
+function M.isStationAwaiting(snapshot, stationId)
+    return M.awaitingEntryForStation(snapshot, stationId) ~= nil
+end
+
 function M.awaitingStationFor(snapshot, itemId, campId)
     if type(snapshot) ~= "table" or not itemId then return nil end
     if type(snapshot.awaitingByCamp) == "table" then

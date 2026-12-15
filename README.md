@@ -1,60 +1,46 @@
 # 帕鲁工业总控 · Pal Industrial Controller
-**v1.0.1 稳定性更新**：实际游戏中验证了三类成品的生产与入箱。升级前备份存档与 MOD 账本；详见[发布说明与回滚方法](docs/RELEASE_V1.0.1.md)。
 
+**v1.0.4 · Windows Steam 1.1.0.106683**　[客户端安装与备份](PalIndustrialController/README.md) · [Windows 专服与共享仓储](server/README.md)
 
-《幻兽帕鲁》的 UE4SS Lua 工业总控 MOD。**v1.0.0** 提供 17 个工业服务 API、23 个事件主题、跨 MOD 需求与库存预留、跨据点同物并发生产、部分交付核验及据点状态检视器。
+**联机测试版**　玩家在本公会据点按 F10，选物品和数量。选择当前据点可向服务器提交单次生产，选择另一座已同步据点可调入一叠物资。调拨后先核对两端，再从右下角解除锁定。服务器维护同公会成员均可使用的普通箱链接。专服包 7 个脚本，与客户端同名，不能混装。无人在线时不自动补货。
 
-> 19 个发布脚本通过静态检查，181 项自动化回归通过。隔离存档已观察到原版远征队伍校验，完整自动领奖流程仍待实机验证。详见[测试报告](docs/TEST_REPORT.md)。
+适用于 Windows Steam 版和 UE4SS Experimental (Palworld)。安装时请保留 `enabled.txt` 和 `Scripts` 下全部 22 个 Lua 脚本。按 **F10** 打开总控，可以安排生产、查看据点库存与远征状态，也可以在当前据点建造。
 
----
+## 从 F10 开始
 
-## v1.0.0 核心特性
+- **生产**　搜索物品，选据点，填成品数量，点「设定并执行」。「单次制造」生产本次新增的数量，「维持库存」按目标库存补缺。总控会避开已有原版生产预留的设备。
+- **建造**　先到目标据点，在 F10 搜索栏切到「建筑」，选中已解锁的建筑并核对据点。房主可点「一键自动建造」让总控尝试选址并提交。想自己选址时，点「手动摆放」，需要调入材料时按钮会显示「备料后摆放」。目录可读取原版和部分 MOD 建筑，能搜到不代表一定能放置。
+- **设施与远征**　在「目标与设施」中按行切换产物或作物。显示「等待确认」时，等原版更新当前产物。多座远征所分别检查状态和可用任务，派遣仍需满足原版队伍要求。「远征自动」默认关闭。
+- **异常与核验**　看右下角「异常提醒」。缺料时可按提示补产。建造结果不明时，先查工地和材料，再解除锁定。解锁不会重发建造请求，请勿连续下单。
 
-- **19 个 Lua 5.4 模块**在 GameThread 上运行。界面刷新与切图清理由 `TickWorldHUDs` 和 `RegisterLoadMapPreHook` 驱动。详见[系统架构](docs/ARCHITECTURE.md)。
-- **自动远征**会后台刷新远征所状态。开启选项并继续运行后，完成奖励会尝试送入远征所所在据点的仓库。派遣仍须通过游戏的目的地和队伍战力检查。
-- **版本化工业服务与 `ModRef` JSON-RPC**：通过 `_G.PalIndustrialService` 与 16 槽位全原始类型 `ModRef` JSON-RPC（`json-modref-v1`）暴露 17 个标准方法与 23 个事件主题（64 槽位环形缓冲），支持 **PalWorld / PalEconomy / PalWar / PalEmpire** 等外部 MOD 零强依赖协同与热插拔降级。详见 [服务 API 参考](docs/SERVICE_API.md) 与 [外部 MOD 接入指南](docs/EXTERNAL_MOD_GUIDE.md)。
-- **多来源需求竞争与 7 桶战略预留**：`industrial_demand.lua` 统一编排玩家目标与外部 MOD 需求（零活跃外部需求时直通 `v0.8.0` 快速路径）；`industrial_reservation.lua` 按 `actual / safetyReserve / reserved / unconfirmedDelivery / available / inTransit / stationBuffered` 7 桶严谨核算，支持部分预留、优先级抢占与原子回滚、TTL 过期与实物减损调和（`reconcile`）。
-- **Journal v3 跨据点并发与部分交付**：`orders-<profile>.tsv` 升级至 15 列 `PalIndustrialJournal\t3`（无缝兼容读取 v1/v2），允许不同据点并发生产同一物品，同时严格保持同工位互斥与同据点同物串行，支持大批量订单单调部分交付推进需求进度。
-- **据点 4 态可用性与 `abstractSimHook`**：每轮识别 `player_present`、`loaded_remote`、`temporarily_blocked`（`manual_review` / `storage_error` / `power_outage`）与 `unloaded_or_inaccessible`（含 `streamed_out` 流式卸载识别），并对外提供只读隔离清洗的 `abstractSimHook` 顾问扩展点。
-- **Neutral Dark Slate UI 与渐进式披露**：`industrial_panel.lua` 采用深石板低疲劳语义设计系统，纯单人模式下零多余按钮；仅当存在外部需求或预留时在顶栏显示紫色胶囊入口，打开池化 **「工业引擎与据点状态检视器」**（稳态 0 重建、0 控件重叠、支持 DPI `SetRenderScale` 自适应缩放）。
-- **TSV 无缝升级与压力验收**：`goals` v1、`config` v1、`orders` v1/v2->v3 100% 向后兼容；`tests/bench.lua` 实测空闲 tick `P95=0.002 ms`、`500 demands × 50 bases` 全管线 `P95=0.812 ms`、`1,600 ModRef JSON-RPC` 突发 `5,614 RPC/s`。详见 [升级与故障排查](docs/UPGRADE_AND_TROUBLESHOOTING.md) 与 [测试报告](docs/TEST_REPORT.md)。
+**1.1 建造前可能先调入材料。** 原版即使已链接其他据点的储物箱，也未必能跨据点扣料。开启资源互通时，房主点击 F10 的两种建造按钮，都可能先把缺少的材料从其他据点调入当前据点的箱子。取消手动摆放或摆放受阻后，已调入的材料留在目标箱中。请在目标据点操作，总控不远程代放，也不为原版 `B` 菜单自动调拨。
 
----
+## 验证范围
 
-## 文档导航
+v1.0.4 已通过 430 项离线测试、13 项升级回滚检查。隔离单机再次确认 20 份水泥、10 块木板调入和远征所完工。联机操作与专服的实测范围见[测试报告](docs/TEST_REPORT.md)。
 
-- [安装、操作、快捷键与回滚（MOD 内置说明）](PalIndustrialController/README.md)
-- [系统架构文档（Journal v3、库存核算、UI 设计系统）](docs/ARCHITECTURE.md)
-- [工业服务 API 参考（17 方法、错误码、23 事件、`ModRef` JSON-RPC）](docs/SERVICE_API.md)
-- [外部 MOD 接入指南（发现、客户端、事件轮询、降级）](docs/EXTERNAL_MOD_GUIDE.md)
-- [升级、TSV 兼容与故障排查](docs/UPGRADE_AND_TROUBLESHOOTING.md)
-- [审查、性能基准与测试报告](docs/TEST_REPORT.md)
-- [开发交接清单](docs/HANDOFF.md)
-- [变更日志](CHANGELOG.md)
+v1.0.3 隔离单机实测识别 3 个据点、26 个箱子、52 条链接。生成器切换到木材。调入 20 份水泥和 10 块木板后取消手动摆放，随后一次自动建造收到回执并完工。两座远征所中，一队 20 只出发，另一队改派后战力仍不足。右下角同时显示未出发和再建缺 17 份水泥。补产两批各 10 份均入箱，进度 17/17，库存 23。未见 Lua 错误。387 项测试和 13 项迁移检查通过，见[测试报告](docs/TEST_REPORT.md)。
 
----
+## 文档与历史版本
 
-## 历史版本（v0.8.0 / v0.7.0）
-
-**v0.8.0**（2026-12-07）新增持续补货、目标优先级、共用前置合批、跨据点远程下单、据点分工、吞吐与 ETA，以及玩家订单冲突避让。默认允许远程生产，自动远征由玩家启用。[下载 v0.8.0](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.8.0) · [变更日志](CHANGELOG.md)
-
-**历史版本 v0.7.0**（2026-12-04）：落地 100% 单线程 GameThread `TickWorldHUDs` 运行时、零协程 11 阶段分片预览、裸 `F10` 单屏控制台与 2 个就地弹窗、6 级 UTF-8 容错模糊搜索与中英文切换。[下载 GitHub 正式版 v0.7.0](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.7.0) · 完整验证记录见 [测试报告](docs/TEST_REPORT.md)。
-
-**历史里程碑基线**（`v0.5.0-rc.1` / `v0.5.0-rc.2`，2026-11-29）：引入目标驱动式规划（`planner.nextForGoals`、`goals-<profile>.tsv`）与无崩溃公会实时帕鲁派工（`industrial_workforce.lua:scanLiveWorkers`）。
-
----
+- [安装、操作与快捷键](PalIndustrialController/README.md) · [历史升级与故障排查](docs/UPGRADE_AND_TROUBLESHOOTING.md)
+- [系统架构](docs/ARCHITECTURE.md) · [开发交接](docs/HANDOFF.md) · [变更日志](CHANGELOG.md)
+- 外部 MOD 可通过 `_G.PalIndustrialService` 或 `ModRef` JSON-RPC 提交需求、查询库存、预留物资和订阅事件。详见[服务 API](docs/SERVICE_API.md)与[外部 MOD 接入指南](docs/EXTERNAL_MOD_GUIDE.md)。
+- [v1.0.1 发布说明](docs/RELEASE_V1.0.1.md)记录该版生产入箱验证与回滚办法。v1.0.0 引入跨 MOD 工业服务、同物跨据点并发及部分交付核验。更早的版本见 [v0.8.0](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.8.0) 和 [v0.7.0](https://github.com/routh-hub/PalIndustrialController/releases/tag/v0.7.0)。
 
 ## English
 
-**PalIndustrialController v1.0.0** is a 19-module Lua 5.4 industrial controller and cross-mod service for Palworld. The mod runs on the GameThread.
+**v1.0.4 · Windows Steam 1.1.0.106683**. Multiplayer beta. Guests can request a single local batch or transfer a stack from a synced guild base. Check both chests before unlocking a transfer. The [Windows server](server/README.md) maintains links for guild-wide ordinary storage. No unattended server orders. Never merge the two packages.
 
-- **Versioned Service API & `ModRef` JSON-RPC**: Exposes **17 methods**, **23 EventBus topics** (64-slot ring buffer), and a **16-slot primitive-only `ModRef` JSON-RPC bridge** (`json-modref-v1`) alongside `_G.PalIndustrialService`, enabling zero-hard-dependency integration with external ecosystem mods (PalWorld, PalEconomy, PalWar, PalEmpire). See [docs/SERVICE_API.md](docs/SERVICE_API.md) and [docs/EXTERNAL_MOD_GUIDE.md](docs/EXTERNAL_MOD_GUIDE.md).
-- **Multi-Source Demands & 7-Bucket Reservations**: Competes player goals and external demands cleanly (preserving exact `v0.8.0` fast-path when no external demands are active), while `industrial_reservation.lua` enforces 7-bucket accounting (`actual`, `safetyReserve`, `reserved`, `unconfirmedDelivery`, `available`, `inTransit`, `stationBuffered`), priority preemption with atomic rollback, TTL expiry, and physical stock reconciliation.
-- **Journal v3 Cross-Camp Concurrency & Partial Delivery**: `PalIndustrialJournal\t3` (15 columns, seamlessly reading v1/v2) supports concurrent crafting of the same item across different bases while serializing same-camp same-item orders and reporting monotonic partial deliveries.
-- **4-State Base Availability & `abstractSimHook`**: Classifies bases into `player_present`, `loaded_remote`, `temporarily_blocked`, and `unloaded_or_inaccessible` (`streamed_out` detection), with an isolated sanitized `abstractSimHook` registry.
-- **Neutral Dark Slate UI & Progressive Disclosure**: Refactored `industrial_panel.lua` with calm semantic-only accents, zero extra header clutter in solo mode, an on-demand pooled Engine Inspector modal when external demands/reservations exist, zero steady-state rebuilds, and clamped DPI `SetRenderScale`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/UPGRADE_AND_TROUBLESHOOTING.md](docs/UPGRADE_AND_TROUBLESHOOTING.md).
-- **Auto-Expedition** refreshes station status in the background and attempts to store completed rewards at the station's base while automation is running. It is off by default, and game-native destination and team requirements still apply.
-- **Verification**. All 181 Lua regression cases passed. The earlier isolated build reached the game's team-strength check. Automatic reward collection still awaits a complete in-game run. See the [test report](docs/TEST_REPORT.md).
+1. Close the game. Back up the saves and the entire mod folder, including all ledger files. Use UE4SS Experimental (Palworld). Install `PalIndustrialController` under `Mods/NativeMods/UE4SS/Mods/` with `enabled.txt` and all 22 Lua scripts in `Scripts/`. To roll back, restore the matching backup of scripts, ledgers and saves together.
+2. Press **F10** and choose **中 / EN**. Search for an item, select **One-shot** for an additional quantity or **Maintain** for a stock target, then choose **Set & Run**. The controller skips stations with active native production reservations.
+3. Enter the target base, switch the search to **Build** and pick an unlocked building. **Auto Build** looks for a site and submits a request. **Place** opens the game's placement controls. If the host needs to bring in materials, the button reads **Prep & place**. The catalog can include modded buildings. Some may have their own placement rules.
+
+**Both buttons can move materials before placement.** In 1.1, linked chests do not guarantee that the game can consume materials across bases. With sharing enabled, a host's F10 action can transfer the shortfall into chests at the current base. If placement fails or you cancel, the materials stay there. The controller does not place buildings remotely or transfer materials automatically from the vanilla `B` menu.
+
+Check **Alerts** at the bottom right. Verify the site and inventory before clearing a pending build. Clearing it never resubmits the request. For a facility or farm, use **Switch Mode** or **Switch Crop** on its row and wait for confirmation. Each expedition station is checked separately for readiness and eligible missions. Auto-expedition is off by default.
+
+For cross-mod demands, reservations and events, see the [service API](docs/SERVICE_API.md) and [integration guide](docs/EXTERNAL_MOD_GUIDE.md).
 
 ## 许可证 · License
 
